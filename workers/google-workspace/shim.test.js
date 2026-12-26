@@ -158,7 +158,7 @@ test('unsupported requests never leave the guest', async () => {
   }).reply;
   assert.match(text(reply), /error/i);
   const refresh = await call('auth_refreshToken', {}).reply;
-  assert.ok(refresh.error || refresh.result.isError);
+  assert.match(JSON.stringify(refresh), /the guest has no network/);
   assert.equal(requests.length, 0);
 });
 

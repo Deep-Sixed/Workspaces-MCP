@@ -145,6 +145,12 @@ https.request = (url, options, onResponse) => {
   return request;
 };
 
+// The server only uses this to refresh its login, which the guest never has.
+// Without a network it would fail anyway, but tests may run with one.
+globalThis.fetch = async () => {
+  throw new Error('the guest has no network');
+};
+
 registerHooks({
   resolve(specifier, context, next) {
     if (specifier !== 'keytar') return next(specifier, context);
