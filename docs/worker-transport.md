@@ -4,10 +4,27 @@ The local Podman/krun backend uses `--network=none` and one dedicated pair of st
 
 ## Protocol requirements
 
-- Use bounded, newline-delimited UTF-8 JSON envelopes with a channel, correlation ID and payload. Reserve `mcp` for MCP traffic and `api_proxy` for provider operations. Diagnostics belong on stderr. Reject malformed, stray, oversized or ambiguous frames and unexpected IDs.
+- Use bounded, newline-delimited UTF-8 JSON envelopes with a channel, correlation ID and payload. Reserve `mcp` for MCP traffic, `api_proxy` for provider operations and `control` for startup and shutdown. Diagnostics belong on stderr. Reject malformed, stray, oversized or ambiguous frames and unexpected IDs.
 - Bind the workspace, policy and lease generation to the controller's pipe at launch. Never select an identity from guest input. Reauthorize each operation, including after revocation. Keep Google credentials on the host. Map approved operations to fixed provider requests. Reject arbitrary URLs, redirects, headers and unapproved methods.
 - Read continuously while calls are pending. Bound in-flight requests, queues and deadlines. Never wait for a provider response while holding the only reader or writer lock.
 - On cancellation revoke access first, cancel pending work and ask the guest to exit over the pipe. Enforce a bounded stop with forced termination if needed. Check cleanup before releasing the slot. Reconcile uncertain writes before retrying.
+
+## Frames
+
+Every line is `{"channel": ..., "id": <integer>, "payload": {...}}`. Unknown or repeated envelope fields are errors. The guest must exit when its input ends.
+
+| Channel | Direction | Payload |
+|---|---|---|
+| `control`, id 0 | to guest | `{"type": "init", "protocol": 1, "lease": "..."}` first, `{"type": "shutdown"}` last |
+| `control`, id 0 | to controller | `{"ready": 1}`, once |
+| `mcp` | to guest | A JSON-RPC `tools/call` request whose id equals the envelope id, or `notifications/cancelled` |
+| `mcp` | to controller | One JSON-RPC response for each request, including cancelled ones |
+| `api_proxy` | to controller | `{"call": <mcp id>, "lease": "...", "operation": "...", "params": {...}}` |
+| `api_proxy` | to guest | `{"status": 200, "body": {...}}` with the request's id |
+
+The pipe decides the workspace. The lease is a second check. `call` names the MCP call that needs the data, so a cancelled call loses access at once and an operation outside that tool's manifest entry is refused.
+
+A bad frame closes the worker and fails its calls. A refused operation returns 403 and leaves it running. A cancelled call keeps its slot until the guest answers. If the guest does not answer within the grace period, the worker is removed, which also fails any other calls it was serving.
 
 ## Synthetic acceptance
 

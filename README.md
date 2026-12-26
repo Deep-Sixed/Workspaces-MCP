@@ -2,11 +2,11 @@
 
 Workspaces MCP aims to let an assistant use several Google accounts at once, with a separate MCP endpoint and isolated worker for each account.
 
-**Design stage.** This repository contains the initial plan. No runtime or Google integration is available yet.
+**Synthetic stage.** The Rust controller runs with mock workers and made-up data. There is no Google integration yet, and no real credentials should be used.
 
 ## First use case
 
-An assistant can read two calendars in parallel while keeping each response associated with the correct account. A request with a missing, unknown or unauthorized workspace must fail before a worker receives credentials.
+An assistant can read two calendars in parallel while keeping each response associated with the correct account. A request with a missing, unknown or unauthorized workspace must fail before a worker starts. Workers never receive Google credentials.
 
 ## Lightweight Rust controller
 
@@ -28,8 +28,58 @@ Measure provider runtimes and microVMs separately so the full cost of each activ
 
 - Bind each endpoint to one account and capability profile. Check authorization on every call, including calls made after tool discovery.
 - Serve approved tool schemas without launching workers. Start a disposable Podman microVM using krun on the first authorized call and retire it after idle sessions drain.
-- Keep refresh tokens outside workers. Validate that the Google adapter can use short-lived credentials before connecting live accounts.
-- Use MCP over stdio inside each worker. Evaluate Streamable HTTP for gateway integration.
+- Keep all Google credentials on the host. A worker names an approved operation over its pipe and the controller performs it. Validate that the Google adapter works this way before connecting live accounts.
+- Use MCP over stdio inside each worker. Clients reach an endpoint through its private Unix socket or the `connect` command. Evaluate Streamable HTTP for gateway integration.
+
+## Try the controller
+
+Build it, then copy `workspaces.example.toml` to `workspaces.toml` and edit the paths:
+
+```bash
+cargo build --release
+```
+
+```bash
+target/release/workspaces-mcp serve --config workspaces.toml
+```
+
+An MCP client that starts servers over stdio can use one entry per account:
+
+```bash
+target/release/workspaces-mcp connect alpha --config workspaces.toml
+```
+
+The configuration file is the live access policy. The controller reads it for every authorization decision, so setting `enabled = false` or removing an operation takes effect on the next check. Send `SIGHUP` to stop workers that lost access at once. If the file is missing, invalid or writable by other users, access is denied. Changing an image, adapter or limit needs a restart.
+
+Run the tests, which need no Podman:
+
+```bash
+cargo test
+```
+
+On a host with Podman and krun, build the synthetic worker image and check real microVMs:
+
+```bash
+rustup target add x86_64-unknown-linux-musl
+```
+
+```bash
+cargo build --release --example mock_worker --target x86_64-unknown-linux-musl
+```
+
+```bash
+podman build -t localhost/workspaces-mcp-mock:1 -f examples/Containerfile .
+```
+
+```bash
+python3 scripts/check_microvm.py --image localhost/workspaces-mcp-mock:1
+```
+
+```bash
+python3 scripts/measure_idle.py --image localhost/workspaces-mcp-mock:1
+```
+
+See [how the controller works](docs/controller.md) for its structure, limits and dependencies.
 
 ## First validation
 
