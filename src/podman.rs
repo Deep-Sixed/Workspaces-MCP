@@ -2,12 +2,22 @@
 
 use crate::config::Config;
 use std::io::Read;
+use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 const LABEL: &str = "io.workspaces-mcp.instance";
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_OUTPUT: u64 = 256 * 1024;
+
+/// Every Podman command gets its own process group. Ctrl-C or a closing
+/// terminal signals the controller's whole group, and must not kill Podman
+/// before the controller has stopped its workers in order.
+fn podman(config: &Config) -> Command {
+    let mut command = Command::new(&config.podman.path);
+    command.process_group(0);
+    command
+}
 
 /// Wait for a child without blocking forever. Only used while stopping or
 /// during short management commands, never while a worker is idle.
@@ -55,7 +65,7 @@ fn run(mut command: Command) -> Result<(i32, String), String> {
 }
 
 pub fn run_command(config: &Config, workspace: &str, image: &str, name: &str) -> Command {
-    let mut c = Command::new(&config.podman.path);
+    let mut c = podman(config);
     c.arg(format!("--runtime={}", config.podman.runtime))
         .args(["run", "--rm", "--interactive", "--pull=never"])
         .arg(format!("--name={name}"))
@@ -86,10 +96,10 @@ pub fn run_command(config: &Config, workspace: &str, image: &str, name: &str) ->
 
 /// Force-remove a container and confirm that it is gone.
 pub fn remove(config: &Config, name: &str) -> Result<(), String> {
-    let mut rm = Command::new(&config.podman.path);
+    let mut rm = podman(config);
     rm.args(["rm", "--force", "--ignore", "--time=0", name]);
     run(rm)?;
-    let mut exists = Command::new(&config.podman.path);
+    let mut exists = podman(config);
     exists.args(["container", "exists", name]);
     match run(exists)?.0 {
         1 => Ok(()),
@@ -104,7 +114,7 @@ pub fn remove(config: &Config, name: &str) -> Result<(), String> {
 /// caller must hold the instance lock.
 pub fn remove_leftovers(config: &Config) -> Result<usize, String> {
     let list = || {
-        let mut ps = Command::new(&config.podman.path);
+        let mut ps = podman(config);
         ps.args(["ps", "--all", "--format={{.Names}}"])
             .arg(format!("--filter=label={LABEL}={}", config.instance));
         match run(ps)? {

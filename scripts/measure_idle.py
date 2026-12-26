@@ -126,7 +126,7 @@ def main():
         size = os.path.getsize(a.binary)
         report = {
             "commit": a.commit or output_or("unknown", "git", "rev-parse", "HEAD"),
-            "uncommitted_changes": None if a.commit else bool(output_or("unknown", "git", "status", "--porcelain")),
+            "uncommitted_changes": None if a.commit else bool(output_or("", "git", "status", "--porcelain")),
             "toolchain": a.toolchain or output_or("unknown", "rustc", "--version"),
             "platform": platform.platform(),
             "podman": a.podman,

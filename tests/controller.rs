@@ -7,6 +7,7 @@ use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::os::unix::net::UnixStream;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -86,6 +87,7 @@ impl Rig {
             .args(["serve", "--config"])
             .arg(self.config())
             .stderr(Stdio::piped())
+            .process_group(0)
             .spawn()
             .unwrap();
         let mut log = BufReader::new(child.stderr.take().unwrap());
@@ -345,6 +347,21 @@ fn revocation_applies_to_calls_already_running() {
     );
     rig.signal("-HUP");
     wait_for("both workers to stop", || rig.containers().is_empty());
+}
+
+#[test]
+fn signals_to_the_controllers_group_do_not_reach_podman() {
+    // A closing terminal, or Ctrl-C, signals the whole foreground group.
+    let rig = Rig::two("");
+    let mut c = rig.connect("alpha");
+    c.events();
+    let before = rig.containers();
+    let group = format!("-{}", rig.controller.as_ref().unwrap().id());
+    let sent = Command::new("kill").args(["-HUP", "--", &group]).status();
+    assert!(sent.unwrap().success());
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(data(&c.events())["status"], 200);
+    assert_eq!(rig.containers(), before, "the worker was replaced");
 }
 
 #[test]
