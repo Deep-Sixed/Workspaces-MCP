@@ -39,7 +39,7 @@ Each workspace states its `provider`. `synthetic` answers with made-up data. `na
 - **Policy.** A stored login must grant exactly what the policy allows. After any change to a workspace's permissions, run the login command again. Removing the login file, disabling the workspace or signing in again closes its worker at the next call or `SIGHUP`. This does not revoke the login at Google; do that in the Google account's security settings.
 - **Relay.** A worker can open connections to port 443 of the API hosts for its allowed operations and of the extension's token service, and only while a call is active. TLS runs from the worker to Google, so the controller cannot read or restrict what is sent. Each worker can have 16 connections, with one unacknowledged piece of data in each direction.
 
-Six accounts at once need `max_workers = 6`. Raise `max_connections` too if clients together open more than 16 connections.
+Six accounts at once need `max_workers = 6`. On the test laptop, starting six workers in the same moment took about 17 seconds, so also raise `start_timeout_ms` and `call_timeout_ms`, for example to 60000. One worker alone takes about five. Raise `max_connections` too if clients together open more than 16 connections.
 
 ## Managed mode
 
