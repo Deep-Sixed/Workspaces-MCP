@@ -8,6 +8,22 @@ Workspaces MCP aims to let an assistant use several Google accounts at once, wit
 
 An assistant can read two calendars in parallel while keeping each response associated with the correct account. A request with a missing, unknown or unauthorized workspace must fail before a worker receives credentials.
 
+## Lightweight Rust controller
+
+The controller must ship as one native Rust executable. It starts workers only for authorized calls and retires them after use. Tool discovery must work without starting a microVM.
+
+Initial engineering targets follow RunnerPool's controller budget. Measurements are pending.
+
+| Controller metric | Target |
+|---|---:|
+| Stripped release executable | Under 10 MiB |
+| Peak sampled idle RSS | Under 20 MiB |
+| Average idle CPU | Under 0.5% of one logical core |
+| Workers after idle retirement | 0 |
+| Required extra controller daemons | 0 |
+
+Measure provider runtimes and microVMs separately so the full cost of each active workspace is visible. See [engineering requirements and measurement procedure](AGENTS.md).
+
 ## Proposed design
 
 - Bind each endpoint to one account and capability profile. Check authorization on every call, including calls made after tool discovery.
