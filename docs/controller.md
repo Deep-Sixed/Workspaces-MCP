@@ -39,7 +39,7 @@ Each workspace states its `provider`. `synthetic` answers with made-up data. `na
 - **Policy.** A stored login must grant exactly what the policy allows. After any change to a workspace's permissions, run the login command again. Removing the login file, disabling the workspace or signing in again closes its worker at the next call or `SIGHUP`. This does not revoke the login at Google; do that in the Google account's security settings.
 - **Relay.** A worker can open connections to port 443 of the API hosts for its allowed operations and of the extension's token service, and only while a call is active. TLS runs from the worker to Google, so the controller cannot read or restrict what is sent. Each worker can have 16 connections, with one unacknowledged piece of data in each direction.
 
-Six accounts at once need `max_workers = 6`. On the test laptop, starting six workers in the same moment took about 17 seconds, so also raise `start_timeout_ms` and `call_timeout_ms`, for example to 60000. One worker alone takes about five. Raise `max_connections` too if clients together open more than 16 connections.
+Six accounts at once need `max_workers = 6`. On the test laptop, starting six workers in the same moment took about 17 seconds and one alone about five. The default start and call timeouts of 60 seconds allow for that. Raise `max_connections` too if clients together open more than 16 connections.
 
 ## Managed mode
 
@@ -51,7 +51,9 @@ Six accounts at once need `max_workers = 6`. On the test laptop, starting six wo
 
 ## Worker lifecycle
 
-A worker starts on the first authorized call, serves several calls at once, and is retired after the idle timeout. When `max_workers` is reached, the longest-idle worker is retired to make room. If removal cannot be confirmed, its slot stays taken and removal is retried on the next call.
+A worker starts on the first authorized call, serves several calls at once, and is retired after the idle timeout. When `max_workers` is reached, the longest-idle worker is retired to make room. A workspace with `always_on = true` gets its worker when the controller starts and keeps it. Its worker is never retired for being idle or to make room. If it stops, it is started again, after a pause that grows from one second to five minutes while it keeps failing. It stays stopped while the workspace is disabled or not signed in; after changing that, send `SIGHUP` or make a call. `max_workers` must cover every such workspace, plus one if there are others. Changing `always_on` needs a restart. Each such worker keeps its memory, about 240 MB for the Google worker, in exchange for skipping the start of about five seconds.
+
+If removal cannot be confirmed, its slot stays taken and removal is retried on the next call.
 
 Startup takes a lock on the instance name and then removes every container labelled with that instance. Two hosts or users may reuse a name, but one Podman store must not be shared by two runtime directories with the same instance name.
 

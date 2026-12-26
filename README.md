@@ -25,7 +25,7 @@ Native mode signs in through the extension's own Google application and its toke
 
 ## Lightweight Rust controller
 
-The controller must ship as one native Rust executable. It starts workers only for authorized calls and retires them after use. Tool discovery must work without starting a microVM, including on first launch: tool schemas come from reviewed manifests shipped with the controller.
+The controller must ship as one native Rust executable. It starts workers only for authorized calls and retires them after use, unless a workspace is set to `always_on`. Tool discovery must work without starting a microVM, including on first launch: tool schemas come from reviewed manifests shipped with the controller.
 
 Initial engineering targets follow RunnerPool's controller budget. Measurements are pending.
 
@@ -64,7 +64,9 @@ An MCP client that starts servers over stdio can use one entry per account:
 target/release/workspaces-mcp connect alpha --config workspaces.toml
 ```
 
-The configuration file is the live access policy. The controller reads it for every authorization decision, so setting `enabled = false` or removing an operation takes effect on the next check. Send `SIGHUP` to stop workers that lost access at once. If the file is missing, invalid or writable by other users, access is denied. Changing an image, adapter or limit needs a restart.
+Set `always_on = true` on a workspace to keep its worker running and skip the start of a few seconds. The [example configuration](workspaces.example.toml) shows the limits for six accounts.
+
+The configuration file is the live access policy. The controller reads it for every authorization decision, so setting `enabled = false` or removing an operation takes effect on the next check. Send `SIGHUP` to stop workers that lost access at once. If the file is missing, invalid or writable by other users, access is denied. Changing an image, adapter, limit or `always_on` needs a restart.
 
 To add a Google account in native mode, add a workspace with `provider = "native"` and sign in. The command prints an address to open in a browser on the same computer:
 

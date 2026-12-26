@@ -179,6 +179,7 @@ fn serve(path: &Path) -> Result<(), String> {
         std::thread::spawn(move || endpoint::listen(listener, c, index, n));
     }
     log("ready");
+    controller.apply_policy(); // Starts the always-on workspaces.
 
     for signal in signals.forever() {
         if signal != SIGHUP {

@@ -260,6 +260,39 @@ fn logins_are_separate_and_can_be_replaced_or_removed() {
 }
 
 #[test]
+fn an_always_on_worker_waits_for_a_login() {
+    let echo = Echo::start();
+    let rig = echo.rig("");
+    let text = fs::read_to_string(rig.config()).unwrap();
+    let text = text.replace("id='alpha'\n", "id='alpha'\nalways_on=true\n");
+    fs::write(rig.config(), text).unwrap();
+    let mut rig = rig;
+    rig.signal("-TERM");
+    assert!(rig.controller.take().unwrap().wait().unwrap().success());
+    rig.start();
+    let log = || fs::read_to_string(rig.dir.join("log")).unwrap_or_default();
+    wait_for("the reason", || log().contains("alpha stays stopped"));
+    assert!(rig.containers().is_empty());
+    // Signing in must not start always-on workers of its own.
+    let sign_in = begin_sign_in(&rig);
+    assert_eq!(rig.containers().len(), 1);
+    sign_in.redirect(&answer("access-erin", &format!("{GMAIL} {CALENDAR}")));
+    let (good, text) = sign_in.finish();
+    assert!(good, "{text}");
+    rig.signal("-HUP");
+    wait_for("alpha to start", || rig.containers().len() == 1);
+    let first = rig.containers();
+    // A new login moves it to a new worker without a call.
+    write_login(&rig, "alpha", "two", &[CALENDAR, GMAIL]);
+    rig.signal("-HUP");
+    wait_for("a new worker", || {
+        let now = rig.containers();
+        now.len() == 1 && now != first
+    });
+    assert_eq!(token(&mut rig.connect("alpha")), "token-alpha-two");
+}
+
+#[test]
 fn renewed_logins_outlive_workers_and_the_controller() {
     let echo = Echo::start();
     let mut rig = signed_in(&echo);

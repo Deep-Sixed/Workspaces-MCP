@@ -2,7 +2,8 @@
 //!
 //! All lifecycle state sits behind one mutex and one condition variable. The
 //! supervisor thread is the only place that stops a running worker, and it
-//! sleeps until something changes or the next idle deadline is due.
+//! sleeps until something changes or the next deadline is due. It also has
+//! workers of `always_on` workspaces started again.
 
 use crate::config::{Config, ProviderKind, Workspace};
 use crate::manifest::{self, Manifest, Tool};
@@ -16,6 +17,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
+
+/// Pause after the first failure of an always-on worker, doubled each time.
+const FIRST_RETRY: Duration = Duration::from_secs(1);
+const LAST_RETRY: Duration = Duration::from_secs(300);
+/// A worker that lasted this long did not fail to start.
+const STEADY: Duration = Duration::from_secs(60);
 
 pub struct Controller {
     pub config: Config,
@@ -38,6 +45,10 @@ struct Slot {
     waiting: usize,
     idle_since: Instant,
     evict: bool,
+    /// Only for `always_on`: when to start a worker without a call. Absent
+    /// while one is running, or while the workspace has no access.
+    start_at: Option<Instant>,
+    failures: u32,
 }
 
 enum Phase {
@@ -92,6 +103,8 @@ impl Controller {
                 waiting: 0,
                 idle_since: Instant::now(),
                 evict: false,
+                start_at: None,
+                failures: 0,
             })
             .collect();
         let controller = Arc::new(Self {
@@ -396,9 +409,13 @@ impl Controller {
         let idle = state
             .slots
             .iter_mut()
-            .filter(|s| matches!(s.phase, Phase::Running(_)) && s.active == 0 && s.waiting == 0)
-            .min_by_key(|s| s.idle_since);
-        if let Some(slot) = idle {
+            .zip(&self.config.workspaces)
+            .filter(|(s, ws)| {
+                let idle = s.active == 0 && s.waiting == 0;
+                idle && !ws.always_on && matches!(s.phase, Phase::Running(_))
+            })
+            .min_by_key(|(s, _)| s.idle_since);
+        if let Some((slot, _)) = idle {
             slot.evict = true;
             self.changed.notify_all();
         }
@@ -436,18 +453,31 @@ impl Controller {
             let shutdown = state.shutdown;
             for (index, slot) in state.slots.iter_mut().enumerate() {
                 let Phase::Running(worker) = &slot.phase else {
+                    let stopped = matches!(slot.phase, Phase::Empty | Phase::Dirty(_));
+                    let Some(at) = slot.start_at.filter(|_| stopped && !shutdown) else {
+                        continue;
+                    };
+                    if now >= at {
+                        slot.start_at = None;
+                        let controller = self.clone();
+                        std::thread::spawn(move || controller.keep(index));
+                    } else {
+                        next = Some(next.map_or(at, |n| n.min(at)));
+                    }
                     continue;
                 };
                 if slot.active > 0 {
                     continue;
                 }
+                let kept = self.config.workspaces[index].always_on;
                 let due = slot.idle_since + idle;
-                if shutdown || slot.evict || now >= due || worker.closed().is_some() {
+                let retired = !kept && now >= due;
+                if shutdown || slot.evict || retired || worker.closed().is_some() {
                     let worker = worker.clone();
                     slot.phase = Phase::Stopping;
                     let controller = self.clone();
                     std::thread::spawn(move || controller.retire(index, &worker));
-                } else {
+                } else if !kept {
                     next = Some(next.map_or(due, |n| n.min(due)));
                 }
             }
@@ -458,11 +488,52 @@ impl Controller {
         }
     }
 
+    /// Start the worker of an always-on workspace.
+    fn keep(self: Arc<Self>, index: usize) {
+        let id = &self.config.workspaces[index].id;
+        if let Err(e) = self.native_login(index) {
+            // The next call or SIGHUP after access returns starts it.
+            if let CallError::Denied(reason) = e {
+                crate::log(&format!("workspace {id} stays stopped: {reason}"));
+            }
+            return;
+        }
+        let limits = &self.config.limits;
+        // It may first have to wait for another worker to make room.
+        let deadline = Instant::now() + limits.start_timeout() + limits.call_timeout();
+        let started = self.acquire(index, deadline, &AtomicBool::new(false));
+        // Access may have changed during the start, when `apply_policy` could
+        // not see this worker yet.
+        if let Ok(worker) = &started
+            && self.current(worker).is_err()
+        {
+            worker.close(&self, "workspace access was revoked");
+        }
+        let mut state = self.state.lock().unwrap();
+        let slot = &mut state.slots[index];
+        match started {
+            Ok(_) => {
+                slot.active -= 1;
+                slot.idle_since = Instant::now();
+            }
+            Err(_) => {
+                slot.failures += 1;
+                slot.start_at = Some(Instant::now() + pause(slot.failures));
+            }
+        }
+        self.changed.notify_all();
+    }
+
     fn retire(&self, index: usize, worker: &Worker) {
+        let steady = worker.age() >= STEADY;
         let clean = worker.stop(self);
         let mut state = self.state.lock().unwrap();
         let slot = &mut state.slots[index];
         slot.evict = false;
+        if self.config.workspaces[index].always_on {
+            slot.failures = if steady { 0 } else { slot.failures + 1 };
+            slot.start_at = Some(Instant::now() + pause(slot.failures));
+        }
         if clean {
             slot.phase = Phase::Empty;
             state.workers -= 1;
@@ -480,9 +551,20 @@ impl Controller {
         running.collect()
     }
 
-    /// Apply a policy change now instead of at the next call.
+    /// Apply the policy now instead of at the next call. Always-on workspaces
+    /// that have access get their workers.
     pub fn apply_policy(&self) {
-        let running = Self::running(&self.state.lock().unwrap());
+        let running = {
+            let mut state = self.state.lock().unwrap();
+            for (slot, ws) in state.slots.iter_mut().zip(&self.config.workspaces) {
+                if ws.always_on && matches!(slot.phase, Phase::Empty | Phase::Dirty(_)) {
+                    slot.failures = 0;
+                    slot.start_at = Some(Instant::now());
+                }
+            }
+            self.changed.notify_all();
+            Self::running(&state)
+        };
         for worker in running {
             if self.current(&worker).is_err() {
                 worker.close(self, "workspace access was revoked");
@@ -521,6 +603,13 @@ impl Controller {
                 .unwrap()
                 .0;
         }
+    }
+}
+
+fn pause(failures: u32) -> Duration {
+    match failures {
+        0 => Duration::ZERO,
+        n => LAST_RETRY.min(FIRST_RETRY * 2u32.pow((n - 1).min(16))),
     }
 }
 

@@ -86,13 +86,14 @@ def main():
     operations = {ws: CALENDAR + (GMAIL if n % 2 == 0 else []) for n, ws in enumerate(names)}
     scopes = {ws: [SCOPES["calendar"]] + ([SCOPES["gmail"]] if n % 2 == 0 else []) for n, ws in enumerate(names)}
 
-    def configure(disabled=(), idle_ms=60_000):
+    def configure(disabled=(), idle_ms=60_000, always_on=()):
         text = f"instance = '{instance}'\nruntime_dir = '{root}/run'\n[limits]\nworker_memory_mib = {a.memory}\n"
         text += f"max_workers = {a.accounts}\nmax_connections = {8 * a.accounts}\nstart_timeout_ms = 60000\ncall_timeout_ms = 60000\nidle_timeout_ms = {idle_ms}\n"
         text += f"[podman]\npath = '{a.podman}'\nruntime = '{a.runtime}'\n{google.settings}"
         for ws in names:
             text += (
                 f"[[workspace]]\nid = '{ws}'\nenabled = {str(ws not in disabled).lower()}\nadapter = 'google-workspace'\n"
+                f"always_on = {str(ws in always_on).lower()}\n"
                 f"adapter_version = '{VERSION}'\nimage = '{a.image}'\nprovider = 'native'\n"
                 f"credentials = '{root}/{ws}.json'\noperations = {json.dumps(operations[ws])}\n"
             )
@@ -262,6 +263,26 @@ def main():
             (google.root / f"revoked-{first}").unlink()
             again = sign_in(a.binary, config, first, scopes[first])
             checks["signing_in_again_restores_it"] = again[0] and each(works)
+
+            # One workspace always on, the others on demand.
+            controller.send_signal(signal.SIGTERM)
+            controller.wait(90)
+            configure(idle_ms=2000, always_on=(first,))
+            controller = serve()
+
+            def only_first():
+                running = workers()
+                return len(running) == 1 and f"-{first}-" in running[0]
+
+            starts = log.read_text().count(" started (")
+            began = wait_for(lambda: log.read_text().count(" started (") > starts, 60)
+            kept = workers()
+            checks["an_always_on_worker_starts_by_itself"] = began and only_first()
+            checks["only_the_others_retire"] = each(works) and wait_for(only_first) and workers() == kept
+            output(a.podman, "rm", "--force", "--time=0", kept[0])
+            checks["an_always_on_worker_comes_back"] = (
+                wait_for(lambda: only_first() and workers() != kept, 60) and works(first)
+            )
 
             controller.send_signal(signal.SIGTERM)
             controller.wait(90)

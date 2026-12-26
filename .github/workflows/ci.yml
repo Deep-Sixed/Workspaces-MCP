@@ -1,0 +1,43 @@
+# Everything here uses made-up accounts and a fake Google server. Real microVMs
+# need a krun host, so scripts/check_microvm.py is not run here.
+name: CI
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal --component clippy,rustfmt && rustup default stable
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets --locked -- -D warnings
+      - run: cargo test --locked --no-fail-fast
+
+  workers:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: cargo build --release --locked --bins --examples
+      - name: Build the Google worker and run its tests without a network
+        run: podman build -t localhost/workspaces-mcp-google:0.0.8-089927e -f workers/google-workspace/Containerfile .
+      - name: Two accounts at once in native mode
+        run: python3 scripts/check_native.py --runtime crun --accounts 2
+      - name: Six accounts at once in native mode
+        run: python3 scripts/check_native.py --runtime crun --accounts 6
+      - name: Managed mode
+        run: python3 scripts/check_google_worker.py --runtime crun --fake-google target/release/examples/fake_google

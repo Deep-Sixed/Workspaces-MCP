@@ -52,7 +52,7 @@ The server reports provider failures as ordinary tool text containing an error, 
 
 ## Memory
 
-Set `worker_memory_mib = 512`. The server also works with the default 256 MiB, but the first response took about twice as long on the test host, about 10 seconds against a 15 second start timeout. Measure your own host with `scripts/check_google_worker.py --memory <MiB>`.
+Set `worker_memory_mib = 512`. The server also works with the default 256 MiB, but the first response took about twice as long on the test host, about 10 seconds. Measure your own host with `scripts/check_google_worker.py --memory <MiB>`.
 
 ## Updating the server
 

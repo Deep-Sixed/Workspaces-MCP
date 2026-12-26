@@ -45,6 +45,7 @@ pub struct Worker {
     native: Option<Native>,
     child: Mutex<Child>,
     state: Mutex<State>,
+    began: Instant,
 }
 
 struct Native {
@@ -174,6 +175,7 @@ impl Worker {
                 ready: Some(ready_tx),
                 ..State::default()
             }),
+            began: Instant::now(),
         });
 
         std::thread::spawn(move || outbox.write_to(stdin));
@@ -243,6 +245,10 @@ impl Worker {
     /// The sign-in that a native worker was started with.
     pub fn generation(&self) -> Option<&str> {
         self.native.as_ref().map(|n| n.session.generation.as_str())
+    }
+
+    pub fn age(&self) -> Duration {
+        self.began.elapsed()
     }
 
     pub fn overslept(&self) -> bool {

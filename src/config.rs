@@ -44,6 +44,9 @@ pub struct Workspace {
     /// The account's Google login, written by the `login` command. Modes
     /// keep different content there.
     pub credentials: Option<PathBuf>,
+    /// Keep a worker running instead of starting one for each burst of calls.
+    #[serde(default)]
+    pub always_on: bool,
     /// Provider operations this workspace may use. Empty means none.
     #[serde(default)]
     pub operations: Vec<String>,
@@ -95,8 +98,9 @@ impl Default for Limits {
             max_connections: 16,
             max_frame_bytes: 1024 * 1024,
             worker_memory_mib: 256,
-            call_timeout_ms: 30_000,
-            start_timeout_ms: 15_000,
+            // Several workers starting at once can each take much longer.
+            call_timeout_ms: 60_000,
+            start_timeout_ms: 60_000,
             stop_grace_ms: 2_000,
             idle_timeout_ms: 60_000,
         }
@@ -220,6 +224,14 @@ impl Config {
         {
             return Err("google.test_server must be a loopback address".into());
         }
+        let kept = self.workspaces.iter().filter(|w| w.always_on).count();
+        let others = usize::from(kept < self.workspaces.len());
+        if kept > 0 && kept + others > self.limits.max_workers {
+            return Err(
+                "limits.max_workers must cover every always_on workspace, plus one for the others"
+                    .into(),
+            );
+        }
         let mut seen = HashSet::new();
         let mut logins = HashSet::new();
         for ws in &self.workspaces {
@@ -338,6 +350,14 @@ mod tests {
         assert!(google(&test("127.0.0.1:1"), "credentials='/x'").is_ok());
         assert!(google(&test("192.0.2.1:1"), "credentials='/x'").is_err());
         assert!(google("[google]\ntest_server='127.0.0.1:1'", "credentials='/x'").is_err());
+        let kept = |max: u32, second: &str| {
+            let text = format!(
+                "always_on=true\n[[workspace]]\nid='b'\nadapter='mock'\nadapter_version='1'\nimage='i'\nprovider='synthetic'\n{second}"
+            );
+            parse(&format!("[limits]\nmax_workers={max}"), &text).is_ok()
+        };
+        assert!(kept(2, "always_on=true") && kept(2, ""));
+        assert!(!kept(1, "always_on=true") && !kept(1, ""));
         let native = |extra: &str| {
             let text = format!(
                 "instance='t'\nruntime_dir='/run/t'\n{extra}\n[[workspace]]\nid='a'\nadapter='mock'\nadapter_version='1'\nimage='i'\nprovider='native'\ncredentials='/x'"
