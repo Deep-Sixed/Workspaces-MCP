@@ -2,12 +2,14 @@
 """Run the Google Workspace worker image behind the controller.
 
 Provider data is synthetic and no real credentials are involved. With
---fake-google the controller also signs in and makes its requests over TLS. Two
-workspaces run at once, and one of them may not use Gmail. Reports time to the first tool
+--fake-google the controller also signs in and makes its requests over TLS, and
+a third workspace signs in with the Gemini extension's flow. Two workspaces run
+at once, and one of them may not use Gmail. Reports time to the first tool
 response and the peak memory of each worker.
 """
 
 import argparse
+import base64
 import json
 import os
 import pathlib
@@ -15,6 +17,8 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.parse
+import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
 from measure_idle import Client, FakeGoogle, output, output_or
@@ -49,6 +53,13 @@ def main():
         text += (
             f"[[workspace]]\nid = '{ws}'\nenabled = true\nadapter = 'google-workspace'\n"
             f"adapter_version = '{VERSION}'\nimage = '{a.image}'\n{provider}operations = {json.dumps(operations)}\n"
+        )
+    if google:
+        text += (
+            f"[[workspace]]\nid = 'gamma'\nenabled = true\nadapter = 'google-workspace'\n"
+            f"adapter_version = '{VERSION}'\nimage = '{a.image}'\nprovider = 'google'\n"
+            f"login = 'gemini-extension'\ncredentials = '{google.root}/gamma.json'\n"
+            f"operations = {json.dumps(CALENDAR)}\n"
         )
     config.write_text(text)
     config.chmod(0o600)
@@ -93,6 +104,25 @@ def main():
         tool(client, "calendar_list")
         return client, good, first, round((time.monotonic() - began) * 1000)
 
+    def extension_login():
+        """Sign in while playing the browser and the extension's token service."""
+        login = subprocess.Popen(
+            [a.binary, "login", "gamma", "--config", str(config)], stdout=subprocess.PIPE, text=True
+        )
+        url = next((line.strip() for line in login.stdout if line.startswith("https://")), "")
+        asked = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(url).query))
+        if not asked:
+            return False
+        state = json.loads(base64.b64decode(asked["state"]))
+        tokens = {
+            "access_token": "access-gamma-0", "refresh_token": "extension-gamma",
+            "scope": asked["scope"], "state": state["csrf"],
+        }
+        direct = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        direct.open(state["uri"] + "?" + urllib.parse.urlencode(tokens), timeout=10).read()
+        said = login.stdout.read()
+        return login.wait(10) == 0 and "signed in as gamma@example.test" in said and workers() == []
+
     checks = {}
     report = {"checks": checks, "worker_memory_limit_mib": a.memory}
     with open(log, "w") as sink:
@@ -103,6 +133,10 @@ def main():
             if controller.poll() is not None or time.monotonic() > deadline:
                 sys.exit("controller did not start:\n" + log.read_text())
             time.sleep(0.05)
+        if google:
+            began = time.monotonic()
+            checks["extension_sign_in"] = extension_login()
+            report["extension_sign_in_ms"] = round((time.monotonic() - began) * 1000)
         with ThreadPoolExecutor() as pool:
             (alpha, a_good, *a_ms), (beta, b_good, *b_ms) = pool.map(calendar, ("alpha", "beta"))
         checks["parallel_calendars_keep_their_own_data"] = a_good and b_good
@@ -137,12 +171,16 @@ def main():
             checks["one_request_per_provider_error"] = (
                 (google.root / "requests").read_text().count("missing%40example.test") == 1
             )
+        if google:
+            gamma = Client(root / "run" / "gamma.sock")
+            listed = tool(gamma, "calendar_list")
+            checks["extension_account_is_used"] = json.loads(listed)[0]["id"] == "gamma@example.test"
         names = workers()
-        checks["one_worker_each"] = len(names) == 2
+        checks["one_worker_each"] = len(names) == (3 if google else 2)
         report["peak_worker_memory_bytes"] = [peak_memory(n) for n in names]
         controller.terminate()
         checks["clean_shutdown"] = (
-            controller.wait(90) == 0 and workers() == [] and log.read_text().count("(cooperative") == 2
+            controller.wait(90) == 0 and workers() == [] and log.read_text().count("(cooperative") == len(names)
         )
     finally:
         if controller.poll() is None:

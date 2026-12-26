@@ -1,6 +1,8 @@
 //! Synthetic guest for tests and microVM validation. It speaks the worker
 //! protocol from docs/worker-transport.md and misbehaves on request.
 
+use base64::Engine;
+use base64::prelude::BASE64_STANDARD;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, Write};
@@ -165,6 +167,36 @@ impl Guest {
     }
 }
 
+/// The address that the real server builds. `MOCK_LOGIN_EDIT` holds a piece of
+/// it and a replacement, separated by a space.
+fn login_url(init: &Value) -> String {
+    let uri = format!("http://127.0.0.1:{}/oauth2callback", init["port"]);
+    let state = json!({"uri": uri, "manual": false, "csrf": "0123456789abcdef".repeat(4)});
+    let state = BASE64_STANDARD.encode(state.to_string());
+    let scopes: Vec<_> = init["scopes"].as_array().unwrap().iter().collect();
+    let scopes: Vec<_> = scopes.iter().map(|s| s.as_str().unwrap()).collect();
+    let encode = |text: &str| {
+        text.replace(':', "%3A")
+            .replace('/', "%2F")
+            .replace('=', "%3D")
+            .replace('+', "%2B")
+    };
+    let url = format!(
+        "https://accounts.google.com/o/oauth2/v2/auth?redirect_uri={}&access_type=offline&scope={}&state={}&prompt=consent&response_type=code&client_id=fake.apps.googleusercontent.com",
+        encode("https://google-workspace-extension.geminicli.com"),
+        encode(&scopes.join("%20")),
+        encode(&state),
+    );
+    match std::env::var("MOCK_LOGIN_EDIT") {
+        Ok(edit) => {
+            let (from, to) = edit.split_once(' ').unwrap();
+            assert!(url.contains(from));
+            url.replace(from, to)
+        }
+        Err(_) => url,
+    }
+}
+
 fn main() {
     let stubborn = std::env::var_os("MOCK_IGNORE_SHUTDOWN").is_some();
     let guest = Arc::new(Guest::default());
@@ -179,6 +211,9 @@ fn main() {
             "control" if payload["type"] == "init" => {
                 *guest.lease.lock().unwrap() = payload["lease"].as_str().unwrap().to_owned();
                 send("control", 0, json!({"ready": payload["protocol"]}));
+            }
+            "control" if payload["type"] == "login" => {
+                send("control", 0, json!({"login_url": login_url(&payload)}));
             }
             "control" if hanging.is_empty() && !stubborn => return,
             "control" => {}

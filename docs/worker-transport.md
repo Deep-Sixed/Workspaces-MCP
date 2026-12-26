@@ -17,6 +17,8 @@ Every line is `{"channel": ..., "id": <integer>, "payload": {...}}`. Unknown or 
 |---|---|---|
 | `control`, id 0 | to guest | `{"type": "init", "protocol": 1, "lease": "...", "max_frame": <bytes>}` first, `{"type": "shutdown"}` last |
 | `control`, id 0 | to controller | `{"ready": 1}`, once |
+| `control`, id 0 | to a sign-in guest | `{"type": "login", "protocol": 1, "max_frame": <bytes>, "port": <host port>, "scopes": [...]}`, the only frame |
+| `control`, id 0 | from a sign-in guest | `{"login_url": "..."}`, the only frame. See [the controller](controller.md#signing-in-with-the-gemini-extensions-client) |
 | `mcp` | to guest | A JSON-RPC `tools/call` request whose id equals the envelope id, or `notifications/cancelled` |
 | `mcp` | to controller | One JSON-RPC response for each request, including cancelled ones |
 | `api_proxy` | to controller | `{"call": <mcp id>, "lease": "...", "operation": "...", "params": {...}}` |

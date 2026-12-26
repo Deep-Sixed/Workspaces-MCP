@@ -9,6 +9,7 @@
 'use strict';
 
 const { AsyncLocalStorage } = require('node:async_hooks');
+const childProcess = require('node:child_process');
 const { EventEmitter } = require('node:events');
 const https = require('node:https');
 const { registerHooks } = require('node:module');
@@ -45,6 +46,7 @@ const pending = new Map();
 let nextRequest = 0;
 let lease;
 let maxFrame;
+let loginOnly = false;
 
 function send(channel, id, payload) {
   const line = JSON.stringify({ channel, id, payload });
@@ -167,7 +169,14 @@ const adapterOutput = new Writable({
     }
     if (message.id === INIT_ID && message.result) {
       deliver({ jsonrpc: '2.0', method: 'notifications/initialized' });
-      send('control', 0, { ready: 1 });
+      if (loginOnly) {
+        const name = process.env.WORKSPACE_FEATURE_OVERRIDES.includes('calendar.read:off') ? 'gmail_listLabels' : 'calendar_list';
+        deliver({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: {} } });
+      } else {
+        send('control', 0, { ready: 1 });
+      }
+    } else if (loginOnly) {
+      if (message.id === 1) process.exit(1); // It answered without offering a login.
     } else if (typeof message.id === 'number' && !message.method) {
       const { result, error } = message;
       answer(message.id, error ? { error: { code: error.code, message: error.message } } : { result });
@@ -189,14 +198,41 @@ function cancel(id) {
   }
 }
 
+/**
+ * Without a stored login, the server's first call opens a browser at the
+ * extension's sign-in address. Hand that address to the controller, which
+ * receives the redirect on this port of the host. No token comes back here.
+ */
+function offerLogin(init, off) {
+  for (const name of ['calendar', 'gmail']) {
+    if (!init.scopes.some((scope) => scope.endsWith(`/${name}.readonly`))) off.push(`${name}.read:off`);
+  }
+  // The server gives up at once where these say there is no browser.
+  for (const name of ['BROWSER', 'CI', 'DEBIAN_FRONTEND']) delete process.env[name];
+  Object.assign(process.env, {
+    DISPLAY: ':0',
+    OAUTH_CALLBACK_HOST: '127.0.0.1',
+    OAUTH_CALLBACK_PORT: String(init.port),
+  });
+  require('./keytar.js').deletePassword(null, 'main-account');
+  childProcess.execFile = (_command, args) => {
+    send('control', 0, { login_url: args[0] });
+    const browser = new EventEmitter();
+    process.nextTick(() => browser.emit('exit', 0));
+    return browser;
+  };
+}
+
 function start(init) {
   if (init.protocol !== 1) throw new Error('unsupported worker protocol');
+  loginOnly = init.type === 'login';
   lease = init.lease;
   maxFrame = init.max_frame - ENVELOPE_BYTES;
   // Read-only Calendar and Gmail. The controller enforces this as well.
   const off = ['docs', 'drive', 'chat', 'slides', 'sheets', 'tasks']
     .flatMap((s) => [`${s}.read:off`, `${s}.write:off`]);
   off.push('calendar.write:off', 'gmail.write:off', 'people.read:off', 'time.read:off');
+  if (loginOnly) offerLogin(init, off);
   process.env.WORKSPACE_FEATURE_OVERRIDES = off.join(',');
   require(ADAPTER);
   const clientInfo = { name: 'workspaces-mcp', version: '1' };
@@ -207,7 +243,7 @@ function start(init) {
 
 function receive({ channel, id, payload }) {
   if (channel === 'control') {
-    if (payload.type === 'init') start(payload);
+    if (payload.type === 'init' || payload.type === 'login') start(payload);
     else process.exit(0);
   } else if (channel === 'api_proxy') {
     pending.get(id)?.respond(payload.status, payload.body);

@@ -41,6 +41,8 @@ pub struct Workspace {
     pub provider: ProviderKind,
     /// The account's Google login, written by the `login` command.
     pub credentials: Option<PathBuf>,
+    /// How the account signs in. The default is `own-client`.
+    pub login: Option<LoginKind>,
     /// Provider operations this workspace may use. Empty means none.
     #[serde(default)]
     pub operations: Vec<String>,
@@ -52,6 +54,16 @@ pub enum ProviderKind {
     /// Made-up data. No network and no credentials.
     Synthetic,
     Google,
+}
+
+/// Whose OAuth client the account's login belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum LoginKind {
+    /// A desktop client from the user's own Google Cloud project.
+    OwnClient,
+    /// The Gemini Workspace extension's published client and token service.
+    GeminiExtension,
 }
 
 /// Test settings. They send every Google request to a fake server on this
@@ -248,6 +260,17 @@ impl Config {
                     ));
                 }
             }
+            if ws.login.is_some() && ws.provider != ProviderKind::Google {
+                return Err(format!("workspace {} has a login but no account", ws.id));
+            }
+            // Google's terms tie a client to its own application. Remove this
+            // only once the extension's owners have agreed to this use.
+            if ws.login_kind() == LoginKind::GeminiExtension && self.google.test_server.is_none() {
+                return Err(format!(
+                    "workspace {}: the gemini-extension login only works with google.test_server until its owners authorize this use",
+                    ws.id
+                ));
+            }
             for op in &ws.operations {
                 if crate::provider::operation(op).is_none() {
                     return Err(format!("workspace {} lists unknown operation {op}", ws.id));
@@ -259,6 +282,10 @@ impl Config {
 }
 
 impl Workspace {
+    pub fn login_kind(&self) -> LoginKind {
+        self.login.unwrap_or(LoginKind::OwnClient)
+    }
+
     /// Whether a running endpoint may keep using this record without a restart.
     pub fn same_binding(&self, other: &Workspace) -> bool {
         self.id == other.id
@@ -267,6 +294,7 @@ impl Workspace {
             && self.image == other.image
             && self.provider == other.provider
             && self.credentials == other.credentials
+            && self.login == other.login
     }
 }
 
@@ -317,6 +345,11 @@ mod tests {
         assert!(google(&test("127.0.0.1:1"), "credentials='/x'").is_ok());
         assert!(google(&test("192.0.2.1:1"), "credentials='/x'").is_err());
         assert!(google("[google]\ntest_server='127.0.0.1:1'", "credentials='/x'").is_err());
+        let extension = "credentials='/x'\nlogin='gemini-extension'";
+        assert!(google(&test("127.0.0.1:1"), extension).is_ok());
+        assert!(google("", extension).unwrap_err().contains("authorize"));
+        assert!(google("", "credentials='/x'\nlogin='own-client'").is_ok());
+        assert!(parse("", "login='own-client'").is_err());
         let second = "credentials='/x'\n[[workspace]]\nid='b'\nadapter='mock'\nadapter_version='1'\nimage='i'\nprovider='google'\ncredentials='/x'";
         assert!(google("", second).is_err());
         for bad in ["", "../x", "A", "-a", "a/b"] {

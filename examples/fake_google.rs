@@ -1,10 +1,12 @@
-//! A fake Google for tests. It serves the three host names the controller uses
+//! A fake Google for tests. It serves the host names the controller uses, with
+//! the token service of the Gemini Workspace extension among them,
 //! over TLS, on a loopback port, with a certificate from a new authority.
 //!
 //!   fake_google <directory>
 //!
 //! It writes `ca.pem` and then `port` there, and appends one line per request
-//! to `requests`. A refresh token `refresh-<name>` signs in as account <name>.
+//! to `requests`. A refresh token `refresh-<name>` signs in as account <name>,
+//! and `extension-<name>` does so through the extension's service.
 //! Files change its behavior: `revoked` refuses refresh tokens, `expire`
 //! (removed when used) rejects one access token, `status` holds an error code
 //! to answer with, and `redirect`, `garbage`, `huge` and `slow` do what they say.
@@ -22,10 +24,12 @@ use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-const HOSTS: [&str; 3] = [
+const EXTENSION: &str = "google-workspace-extension.geminicli.com";
+const HOSTS: [&str; 4] = [
     "gmail.googleapis.com",
+    EXTENSION,
     "oauth2.googleapis.com",
     "www.googleapis.com",
 ];
@@ -106,6 +110,29 @@ impl Fake {
         (200, answer)
     }
 
+    /// Like the extension's cloud function, which adds its own client secret.
+    fn extension(&self, body: &str) -> (u16, Value) {
+        let body: Value = serde_json::from_str(body).unwrap();
+        let account = body["refresh_token"].as_str().unwrap();
+        let Some(account) = account.strip_prefix("extension-") else {
+            return (400, json!({"error": "invalid_grant"}));
+        };
+        if self.flag("revoked") {
+            return (400, json!({"error": "invalid_grant"}));
+        }
+        let n = self.tokens.fetch_add(1, Ordering::SeqCst);
+        self.log(&format!("extension {account}"));
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+        let lifetime = if self.flag("short") { 1000 } else { 3_600_000 };
+        let answer = json!({
+            "access_token": format!("access-{account}-{n}"),
+            "expiry_date": now.as_millis() as u64 + lifetime,
+            "token_type": "Bearer",
+            "scope": "https://www.googleapis.com/auth/calendar.readonly",
+        });
+        (200, answer)
+    }
+
     fn api(&self, account: &str, path: &str) -> (u16, Value) {
         if self.flag("expire") {
             fs::remove_file(self.dir.join("expire")).unwrap();
@@ -133,6 +160,7 @@ impl Fake {
             Some("/users/me/calendarList") => {
                 json!({"items": [{"id": id, "summary": account, "primary": true}]})
             }
+            Some("/calendars/primary") => json!({"id": id}),
             Some("/freeBusy") => json!({"calendars": {id: {"busy": [
                 {"start": "2030-01-01T09:00:00Z", "end": "2030-01-01T10:00:00Z"},
             ]}}}),
@@ -143,6 +171,7 @@ impl Fake {
             None if path.ends_with("/messages") => {
                 json!({"messages": [{"id": format!("{account}-message-1"), "threadId": "t"}]})
             }
+            None if path.ends_with("/profile") => json!({"emailAddress": id}),
             None if path.ends_with("/labels") => {
                 json!({"labels": [{"id": format!("{account}-label-1"), "name": account}]})
             }
@@ -177,6 +206,8 @@ impl Fake {
         let host = headers.get("host").map_or("", String::as_str);
         let (status, answer) = if host == "oauth2.googleapis.com" && path == "/token" {
             self.token(std::str::from_utf8(&body).unwrap())
+        } else if host == EXTENSION && path == "/refreshToken" {
+            self.extension(std::str::from_utf8(&body).unwrap())
         } else {
             let token = headers.get("authorization").map_or("", String::as_str);
             let account = token
@@ -189,7 +220,7 @@ impl Fake {
         let mut text = answer.to_string();
         let mut extra = "";
         let mut status = status;
-        if host != "oauth2.googleapis.com" {
+        if host != "oauth2.googleapis.com" && host != EXTENSION {
             if self.flag("garbage") {
                 text = "<html>".into();
             }

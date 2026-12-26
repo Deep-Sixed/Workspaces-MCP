@@ -169,6 +169,34 @@ test('an oversized result fails only its own call', async () => {
   assert.ok((await call('gmail_listLabels', {}).reply).result);
 });
 
+test('a sign-in guest offers the address for exactly the scopes it was given', async () => {
+  for (const names of [['calendar'], ['gmail'], ['calendar', 'gmail']]) {
+    const scopes = names.map((n) => `https://www.googleapis.com/auth/${n}.readonly`);
+    const login = spawn(process.execPath, [path.join(__dirname, 'shim.js')], { stdio: ['pipe', 'pipe', 'inherit'] });
+    const init = { type: 'login', protocol: 1, max_frame: MAX_FRAME, port: 4321, scopes };
+    login.stdin.write(JSON.stringify({ channel: 'control', id: 0, payload: init }) + '\n');
+    const line = await new Promise((resolve, reject) => {
+      login.stdout.once('data', resolve);
+      login.once('exit', () => reject(new Error('no address')));
+    });
+    login.kill();
+    const { channel, id, payload } = JSON.parse(line);
+    assert.deepEqual([channel, id, Object.keys(payload)], ['control', 0, ['login_url']]);
+    const url = new URL(payload.login_url);
+    assert.equal(url.origin + url.pathname, 'https://accounts.google.com/o/oauth2/v2/auth');
+    const { client_id: client, state, scope, ...rest } = Object.fromEntries(url.searchParams);
+    assert.match(client, /\.apps\.googleusercontent\.com$/);
+    assert.deepEqual(scope.split(' ').sort(), scopes);
+    assert.deepEqual(rest, {
+      redirect_uri: 'https://google-workspace-extension.geminicli.com',
+      access_type: 'offline', prompt: 'consent', response_type: 'code',
+    });
+    const { csrf, ...target } = JSON.parse(Buffer.from(state, 'base64'));
+    assert.match(csrf, /^[0-9a-f]{64}$/);
+    assert.deepEqual(target, { uri: 'http://127.0.0.1:4321/oauth2callback', manual: false });
+  }
+});
+
 test('the guest exits when its input ends', async () => {
   const exited = new Promise((resolve) => guest.on('exit', resolve));
   guest.stdin.end();

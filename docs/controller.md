@@ -13,6 +13,7 @@ One process runs everything on the host. It uses threads and blocking I/O, with 
 | `src/provider.rs` | The fixed table of provider operations, their addresses and synthetic data |
 | `src/google.rs` | Google logins, access tokens and requests |
 | `src/login.rs` | The `login` command |
+| `src/extension.rs` | The Gemini extension's sign-in address |
 | `src/manifest.rs` | Reviewed tool schemas compiled into the executable |
 
 ## Access
@@ -32,6 +33,25 @@ Each workspace states its `provider`. `synthetic` answers with made-up data. `go
 - **Requests** use a fixed address per operation, always verify certificates against Mozilla's roots, and ignore redirects and proxy variables. Permission is checked again after a token refresh, right before sending.
 - **Limits.** A response may be as large as `max_frame_bytes`. A request ends after 30 seconds or the call timeout, whichever is shorter. A rejected access token is replaced once. Other failures are passed on for the guest's client to retry.
 
+### Signing in with the Gemini extension's client
+
+`login = "gemini-extension"` in a workspace uses the OAuth client that the [Gemini Workspace extension](https://github.com/gemini-cli-extensions/workspace) publishes, so nobody has to set up a Google Cloud project. The default, `own-client`, is the flow described above and is unchanged.
+
+**This only works with `test_server`, and the controller refuses it otherwise.** [Google's API terms](https://developers.google.com/terms) say that a client id identifies its developer's own application and that an application may not mask its identity. The extension's repository neither offers its client to other applications nor rules that out. Get its owners' agreement before removing the check in `src/config.rs`.
+
+1. `workspaces-mcp login <workspace> --config <file>` starts a one-time guest without a network from the workspace's image. The unmodified upstream code builds the sign-in address there, and the guest is removed.
+2. The controller accepts only the exact address it expects: Google's sign-in page, the extension's service as the redirect target, this workspace's read-only scopes and no others, and this command's own loopback port.
+3. After sign-in, the extension's service redirects the browser to that port with the tokens. The controller checks the `state` value, refuses any scope beyond those requested, looks up which account signed in, and stores the login with mode 0600. No guest receives a token.
+
+It is weaker than `own-client` in these ways, which are part of the upstream design:
+
+- The extension's service sees the refresh token at sign-in and at every refresh, about once an hour while in use. Its owners can change it or turn it off.
+- There is no PKCE, and the tokens appear in a loopback address, which the browser may keep in its history.
+- Google's page names the extension, not this project. It may pick an account without asking, so check the address that the command prints.
+- If the user declines, the service does not redirect back, and the command waits for its five-minute limit.
+
+A login file of one kind is refused by a workspace configured for the other.
+
 `[google] test_server` and `test_ca` send all of this to `examples/fake_google.rs` instead. Only a loopback address is accepted.
 
 ## Worker lifecycle
@@ -44,7 +64,7 @@ After a crash, a `podman run` that was still starting could finish after the cle
 
 ## Dependencies
 
-The executable is about 2.8 MiB, up from 0.8 MiB before Google access. Approximate shares of the earlier 616 KiB code section, from `cargo-bloat` on x86-64 Linux:
+The executable is about 2.9 MiB, up from 0.8 MiB before Google access. Approximate shares of the earlier 616 KiB code section, from `cargo-bloat` on x86-64 Linux:
 
 | Crate | Need | Code |
 |---|---|---:|
