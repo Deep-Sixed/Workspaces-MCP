@@ -10,7 +10,7 @@ use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 #[test]
 fn discovery_starts_no_workers_and_shows_only_allowed_tools() {
@@ -249,20 +249,22 @@ fn timeouts_and_queues_are_bounded() {
 }
 
 #[test]
-fn idle_workers_retire_and_make_room() {
-    let rig = Rig::two("max_workers=1\nidle_timeout_ms=500");
+fn an_idle_worker_makes_room_for_another() {
+    // The default idle timeout is longer than a call may wait for a worker.
+    let rig = Rig::two("max_workers=1");
     let (mut a, mut b) = (rig.connect("alpha"), rig.connect("beta"));
     assert_eq!(data(&a.events())["status"], 200);
-    let began = Instant::now();
-    assert_eq!(data(&b.events())["status"], 200); // Evicts alpha's idle worker.
-    assert!(
-        began.elapsed() < Duration::from_millis(450),
-        "waited for the idle timeout"
-    );
+    assert_eq!(data(&b.events())["status"], 200);
     assert_eq!(rig.containers().len(), 1);
+}
+
+#[test]
+fn idle_workers_retire_but_active_calls_finish() {
+    let rig = Rig::two("idle_timeout_ms=500");
+    let mut a = rig.connect("alpha");
+    assert_eq!(data(&a.events())["status"], 200);
     wait_for("idle retirement", || rig.containers().is_empty());
 
-    // An active call outlives the idle timeout.
     let r = a.scenario("sleep", json!({"ms": 900}));
     assert_eq!(data(&r)["slept"], true);
 }
@@ -272,8 +274,9 @@ fn a_restart_after_a_crash_removes_leftover_workers() {
     let mut rig = Rig::two("");
     fs::write(rig.dir.join("stubborn"), "").unwrap();
     let mut c = rig.connect("alpha");
+    // A guest that is still starting would exit by itself after the crash.
+    assert_eq!(data(&c.events())["status"], 200);
     c.begin_scenario("sleep", json!({"ms": 30_000}));
-    wait_for("a worker", || rig.containers().len() == 1);
     // Belongs to another controller instance, so it must survive.
     let mut other = Command::new("sleep").arg("60").spawn().unwrap();
     let foreign = rig.dir.join("containers/other-worker");
