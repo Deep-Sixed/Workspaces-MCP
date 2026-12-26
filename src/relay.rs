@@ -246,4 +246,22 @@ mod tests {
         }
         assert_eq!(started.load(Ordering::SeqCst), MAX_RUNNING);
     }
+
+    #[test]
+    fn a_guest_that_does_not_wait_is_an_error() {
+        // Accepts connections but never reads, so writing to it soon blocks.
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = server.local_addr().unwrap();
+        let outbox = Arc::new(Outbox::default());
+        let relay = Arc::new(Relay::new(outbox.clone(), 64 * 1024, Some(address)));
+        let reading = outbox.clone();
+        std::thread::spawn(move || reading.write_to(std::io::sink()));
+        let open = r#"{"open":{"host":"example.test","port":443}}"#;
+        relay.handle(1, open, |_, _| true).unwrap();
+        let data = json!({"data": BASE64_STANDARD.encode([0; MAX_CHUNK])}).to_string();
+        let error = (0..10_000).find_map(|_| relay.handle(1, &data, |_, _| true).err());
+        assert_eq!(error, Some("worker did not wait for its connection"));
+        relay.close_all("done");
+        outbox.close();
+    }
 }
