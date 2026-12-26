@@ -5,6 +5,8 @@ mod config;
 mod controller;
 mod endpoint;
 mod frame;
+mod google;
+mod login;
 mod manifest;
 mod podman;
 mod provider;
@@ -12,6 +14,7 @@ mod worker;
 
 use config::Config;
 use controller::Controller;
+use provider::Provider;
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 use std::fs::{self, DirBuilder, File, Permissions};
 use std::io::{self, Read, Write};
@@ -29,6 +32,8 @@ usage: workspaces-mcp <command> --config <file>
   serve                run the controller
   connect <workspace>  bridge standard input and output to a workspace endpoint
   check                validate the configuration
+  login <workspace> --client <file>
+                       sign in to Google and store the login on this host
 ";
 
 /// Lifecycle messages only. Never pass request, response or guest content.
@@ -45,6 +50,9 @@ fn main() -> ExitCode {
             connect(Path::new(path), ws)
         }
         ["check", "--config", path] => check(Path::new(path)),
+        ["login", ws, "--client", client, "--config", path] => {
+            login::run(Path::new(path), ws, Path::new(client))
+        }
         ["--version"] => {
             println!("workspaces-mcp {}", env!("CARGO_PKG_VERSION"));
             Ok(())
@@ -76,12 +84,23 @@ fn check(path: &Path) -> Result<(), String> {
                 ws.id, ws.adapter, ws.adapter_version
             ));
         }
+        Provider::new(&config, ws)?;
+        if let Some(file) = &ws.credentials
+            && let Err(e) = google::Credentials::load(file)
+        {
+            println!("workspace {} cannot sign in to Google yet: {e}", ws.id);
+        }
     }
     println!(
         "configuration is valid ({} workspaces)",
         config.workspaces.len()
     );
     Ok(())
+}
+
+pub fn current_uid() -> Result<u32, String> {
+    let meta = fs::metadata("/proc/self").map_err(|e| e.to_string())?;
+    Ok(meta.uid())
 }
 
 /// Create the runtime directory, or refuse one that other users can enter.
@@ -93,8 +112,7 @@ fn private_dir(dir: &Path) -> Result<(), String> {
         _ => {}
     }
     let meta = fs::symlink_metadata(dir).map_err(|e| e.to_string())?;
-    let me = fs::metadata("/proc/self").map_err(|e| e.to_string())?.uid();
-    if !meta.is_dir() || meta.uid() != me || meta.mode() & 0o077 != 0 {
+    if !meta.is_dir() || meta.uid() != current_uid()? || meta.mode() & 0o077 != 0 {
         return Err(format!(
             "{} must be a directory owned by this user with mode 0700",
             dir.display()
@@ -106,6 +124,14 @@ fn private_dir(dir: &Path) -> Result<(), String> {
 fn serve(path: &Path) -> Result<(), String> {
     let config = Config::load(path)?;
     let path = path.canonicalize().map_err(|e| e.to_string())?;
+    let providers = config
+        .workspaces
+        .iter()
+        .map(|ws| Provider::new(&config, ws))
+        .collect::<Result<Vec<_>, _>>()?;
+    if config.google.test_server.is_some() {
+        log("using a fake Google server for testing");
+    }
     private_dir(&config.runtime_dir)?;
 
     // Leftover removal is only safe while no other controller has this instance.
@@ -136,7 +162,7 @@ fn serve(path: &Path) -> Result<(), String> {
         fs::set_permissions(&socket, Permissions::from_mode(0o600)).map_err(|e| e.to_string())?;
         listeners.push((socket, listener));
     }
-    let controller = Controller::new(config, path);
+    let controller = Controller::new(config, providers, path);
     let connections = Arc::new(AtomicUsize::new(0));
     let mut sockets = Vec::new();
     for (index, (socket, listener)) in listeners.into_iter().enumerate() {

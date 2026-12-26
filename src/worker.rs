@@ -353,7 +353,7 @@ impl Worker {
             Err("message is too large") => self.send(
                 Channel::ApiProxy,
                 id,
-                &json!({"status": 502, "body": {"error": "provider response is too large"}}),
+                &json!({"status": 413, "body": {"error": "provider response is too large"}}),
             ),
             other => other,
         }
@@ -370,7 +370,12 @@ impl Worker {
         else {
             return denied;
         };
-        let response = provider::execute(&self.workspace_id, operation, &request.params);
+        let response = controller.providers[self.workspace].execute(
+            &self.workspace_id,
+            operation,
+            &request.params,
+            &permitted,
+        );
         // Access may have been withdrawn while the provider was working.
         if permitted() { response } else { denied }
     }

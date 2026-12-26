@@ -65,6 +65,42 @@ def sample(pid, settle, seconds):
     }
 
 
+class FakeGoogle:
+    """The fake_google example, with one made-up login per workspace."""
+
+    def __init__(self, binary, root, workspaces):
+        self.root = root / "google"
+        self.root.mkdir()
+        for ws in workspaces:
+            login = {
+                "type": "authorized_user", "client_id": "test-client",
+                "client_secret": "test-secret", "refresh_token": f"refresh-{ws}",
+            }
+            path = self.root / f"{ws}.json"
+            path.write_text(json.dumps(login))
+            path.chmod(0o600)
+        self.process = subprocess.Popen([binary, str(self.root)], stderr=subprocess.DEVNULL)
+        deadline = time.monotonic() + 10
+        while not (self.root / "port").exists():
+            if self.process.poll() is not None or time.monotonic() > deadline:
+                self.process.kill()
+                sys.exit("the fake Google did not start")
+            time.sleep(0.05)
+        port = (self.root / "port").read_text()
+        self.settings = f"[google]\ntest_server = '127.0.0.1:{port}'\ntest_ca = '{self.root}/ca.pem'\n"
+
+    def provider(self, ws):
+        return f"provider = 'google'\ncredentials = '{self.root}/{ws}.json'\n"
+
+    def data_requests(self):
+        path = self.root / "requests"
+        return sum(" www.googleapis.com/" in r for r in path.read_text().splitlines()) if path.exists() else 0
+
+    def stop(self):
+        self.process.kill()
+        self.process.wait()
+
+
 class Client:
     def __init__(self, path):
         self.socket = socket.socket(socket.AF_UNIX)
@@ -90,6 +126,7 @@ def main():
     p.add_argument("--image", required=True, help="synthetic worker image")
     p.add_argument("--commit", help="commit of the binary, if this is not a Git checkout")
     p.add_argument("--toolchain", help="compiler of the binary, if it was built elsewhere")
+    p.add_argument("--fake-google", help="fake_google binary; provider requests then use TLS")
     p.add_argument("--cycles", type=int, default=100)
     p.add_argument("--settle", type=int, default=30)
     p.add_argument("--seconds", type=int, default=180)
@@ -100,10 +137,13 @@ def main():
     config = root / "workspaces.toml"
     text = f"instance = '{instance}'\nruntime_dir = '{root}/run'\n"
     text += f"[limits]\nidle_timeout_ms = 100\n[podman]\npath = '{a.podman}'\nruntime = '{a.runtime}'\n"
+    google = FakeGoogle(a.fake_google, root, ("alpha", "beta")) if a.fake_google else None
+    text += google.settings if google else ""
     for ws in ("alpha", "beta"):
+        provider = google.provider(ws) if google else "provider = 'synthetic'\n"
         text += (
             f"[[workspace]]\nid = '{ws}'\nenabled = true\nadapter = 'mock'\nadapter_version = '1'\n"
-            f"image = '{a.image}'\noperations = ['calendar.events.list']\n"
+            f"image = '{a.image}'\n{provider}operations = ['calendar.events.list']\n"
         )
     config.write_text(text)
     config.chmod(0o600)
@@ -144,7 +184,9 @@ def main():
         for _ in range(a.cycles):
             for client in clients:
                 began = time.monotonic()
-                client.request("tools/call", {"name": "calendar_list_events", "arguments": {}})
+                result = client.request("tools/call", {"name": "calendar_list_events", "arguments": {}})
+                if result["structuredContent"]["status"] != 200:
+                    sys.exit(f"provider request failed: {result}")
                 first_call.append(time.monotonic() - began)
             deadline = time.monotonic() + 60
             while workers():
@@ -156,6 +198,7 @@ def main():
             client.socket.close()
         report["cycles"] = a.cycles
         report["workers_started"] = started
+        report["tls_requests"] = google.data_requests() if google else 0
         report["cold_call_ms_max"] = round(1000 * max(first_call), 1)
         report["after_cycles"] = sample(controller.pid, a.settle, a.seconds)
         report["workers_after_retirement"] = workers()
@@ -167,12 +210,15 @@ def main():
             and report["workers_after_discovery"] == 0
             and report["workers_after_retirement"] == 0
             and started >= 2 * a.cycles
+            and (google is None or report["tls_requests"] >= 2 * a.cycles)
         )
         sys.exit(0 if passed else "budget or lifecycle check failed")
     finally:
         controller.terminate()
         controller.wait(60)
         log.close()
+        if google:
+            google.stop()
 
 
 if __name__ == "__main__":

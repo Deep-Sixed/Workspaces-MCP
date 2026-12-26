@@ -33,7 +33,7 @@ def main():
     for ws in ("alpha", "beta"):
         text += (
             f"[[workspace]]\nid = '{ws}'\nenabled = true\nadapter = 'mock'\nadapter_version = '1'\n"
-            f"image = '{a.image}'\noperations = ['calendar.events.list']\n"
+            f"image = '{a.image}'\nprovider = 'synthetic'\noperations = ['calendar.events.list']\n"
         )
     config.write_text(text)
     config.chmod(0o600)

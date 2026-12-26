@@ -7,10 +7,19 @@ description = "Isolated per-account MCP endpoints behind one native controller"
 publish = false
 
 [dependencies]
+# Already part of rustls. Used directly for one SHA-256 hash.
+aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys"] }
+base64 = { version = "0.23", default-features = false, features = ["std"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
 signal-hook = { version = "0.4", default-features = false, features = ["iterator"] }
 toml = { version = "1", default-features = false, features = ["parse", "serde", "std"] }
+# No default features: that leaves out cookies and compression.
+ureq = { version = "3.6", default-features = false, features = ["rustls"] }
+
+[dev-dependencies]
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std", "tls12"] }
 
 # A panic must not leave a half-working policy process. The next start removes
 # any workers that an aborted controller left behind.

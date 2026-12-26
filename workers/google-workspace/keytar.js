@@ -7,7 +7,10 @@
 const scope = ['calendar.readonly', 'gmail.readonly']
   .map((name) => `https://www.googleapis.com/auth/${name}`)
   .join(' ');
-const token = { accessToken: 'placeholder', refreshToken: 'placeholder', tokenType: 'Bearer', scope };
+// Without a distant expiry the server answers any refusal by trying to refresh
+// this login, and its failure to do so hides the reason for the refusal.
+const expiresAt = Date.UTC(2100, 0);
+const token = { accessToken: 'placeholder', refreshToken: 'placeholder', tokenType: 'Bearer', scope, expiresAt };
 const entries = new Map([
   ['main-account', JSON.stringify({ serverName: 'main-account', token, updatedAt: 0 })],
 ]);

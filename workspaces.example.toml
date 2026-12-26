@@ -18,6 +18,7 @@ enabled = true
 adapter = "mock"
 adapter_version = "1"
 image = "localhost/workspaces-mcp-mock:1"
+provider = "synthetic"
 operations = ["calendar.events.list"]
 
 [[workspace]]
@@ -26,6 +27,7 @@ enabled = true
 adapter = "mock"
 adapter_version = "1"
 image = "localhost/workspaces-mcp-mock:1"
+provider = "synthetic"
 operations = ["calendar.events.list", "gmail.messages.list"]
 
 # The Google Workspace server, still with synthetic data. It starts
@@ -36,4 +38,10 @@ operations = ["calendar.events.list", "gmail.messages.list"]
 # adapter = "google-workspace"
 # adapter_version = "0.0.8-089927e"
 # image = "localhost/workspaces-mcp-google:0.0.8-089927e"
+# provider = "synthetic"
 # operations = ["calendar.calendarList.list", "calendar.events.list", "calendar.events.get", "calendar.freebusy.query"]
+#
+# To use a Google account, replace the provider line and then run the login
+# command. Keep the file outside this repository.
+# provider = "google"
+# credentials = "/home/user/.config/workspaces-mcp/gamma.json"
