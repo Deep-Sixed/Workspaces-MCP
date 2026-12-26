@@ -11,8 +11,12 @@ One process runs everything on the host. It uses threads and blocking I/O, with 
 | `src/worker.rs` | One worker's pipes, calls and provider requests |
 | `src/podman.rs` | Container options, removal and leftover cleanup |
 | `src/provider.rs` | The fixed table of provider operations, their addresses and synthetic data |
-| `src/google.rs` | Google logins, access tokens and requests |
-| `src/login.rs` | The `login` command |
+| `src/native.rs` | Native mode: stored logins, permissions and allowed hosts |
+| `src/relay.rs` | Native mode: a worker's connections to those hosts |
+| `src/outbox.rs` | Frames waiting to be written to a worker |
+| `src/google.rs` | Managed mode: Google logins, access tokens and requests |
+| `src/login.rs` | The `login` command for both modes |
+| `src/private.rs` | Files that only their owner may read |
 | `src/manifest.rs` | Reviewed tool schemas compiled into the executable |
 
 ## Access
@@ -24,15 +28,25 @@ One process runs everything on the host. It uses threads and blocking I/O, with 
 
 ## Google
 
-Each workspace states its `provider`. `synthetic` answers with made-up data. `google` needs a `credentials` path, and two workspaces cannot share one.
+Each workspace states its `provider`. `synthetic` answers with made-up data. `native` and `google` (managed mode) need a `credentials` path, and two workspaces cannot share one. `[google] test_server` and `test_ca` send everything to `examples/fake_google.rs` instead. Only a loopback address is accepted.
+
+## Native mode
+
+- **Login.** `workspaces-mcp login <workspace> --config <file>` starts a worker for the sign-in. The extension supplies the address. The controller shows it only if it leads to Google, returns to this command, and asks for exactly the read-only permissions that the workspace's operations need. The browser's answer goes to the worker, which renews the login once to prove that renewal works. Only then is the old login replaced.
+- **Storage.** The extension's two files, a key and an encrypted login, are kept in one file per workspace with mode 0600. The key is beside the login, so any program running as this user can read it. A worker gets its own workspace's files at startup and nothing is mounted. The extension derives its encryption from the worker's host name, so that is always the workspace name.
+- **Renewal.** The extension renews its login by itself. The worker continues only once the controller has stored the result. If its service is briefly out of reach, the call fails and the login is kept. If Google refuses the login, the extension deletes it and the workspace needs a new sign-in.
+- **Policy.** A stored login must grant exactly what the policy allows. After any change to a workspace's permissions, run the login command again. Removing the login file, disabling the workspace or signing in again closes its worker at the next call or `SIGHUP`. This does not revoke the login at Google; do that in the Google account's security settings.
+- **Relay.** A worker can open connections to port 443 of the API hosts for its allowed operations and of the extension's token service, and only while a call is active. TLS runs from the worker to Google, so the controller cannot read or restrict what is sent. Each worker can have 16 connections, with one unacknowledged piece of data in each direction.
+
+Six accounts at once need `max_workers = 6`. Raise `max_connections` too if clients together open more than 16 connections.
+
+## Managed mode
 
 - **Login.** `workspaces-mcp login <workspace> --client <file> --config <file>` runs Google's desktop sign-in with PKCE and a one-time loopback listener. It asks only for the read-only scopes that the workspace's operations need, plus the address used to show which account signed in. The client file is the one Google Cloud offers for a desktop application.
 - **Storage.** The login is a file in Google's `authorized_user` format with mode 0600. The controller refuses one that other users can access. The file is not encrypted, so any program running as this user can read it.
 - **Access tokens** exist only in the controller's memory. The login file is read again for every request, so removing or replacing it applies at once.
 - **Requests** use a fixed address per operation, always verify certificates against Mozilla's roots, and ignore redirects and proxy variables. Permission is checked again after a token refresh, right before sending.
 - **Limits.** A response may be as large as `max_frame_bytes`. A request ends after 30 seconds or the call timeout, whichever is shorter. A rejected access token is replaced once. Other failures are passed on for the guest's client to retry.
-
-`[google] test_server` and `test_ca` send all of this to `examples/fake_google.rs` instead. Only a loopback address is accepted.
 
 ## Worker lifecycle
 
@@ -44,7 +58,7 @@ After a crash, a `podman run` that was still starting could finish after the cle
 
 ## Dependencies
 
-The executable is about 2.8 MiB, up from 0.8 MiB before Google access. Approximate shares of the earlier 616 KiB code section, from `cargo-bloat` on x86-64 Linux:
+The executable is about 2.9 MiB, up from 0.8 MiB before Google access. Approximate shares of the earlier 616 KiB code section, from `cargo-bloat` on x86-64 Linux:
 
 | Crate | Need | Code |
 |---|---|---:|
@@ -59,6 +73,8 @@ Google access added about 2.0 MiB together:
 | `ureq`, with `rustls` and Mozilla's root certificates | HTTPS without an async runtime |
 | `aws-lc-rs` | Cryptography for `rustls`, and SHA-256 for PKCE. The smaller `ring` is deprecated by `rustls` |
 | `base64` | OAuth encodings. `ureq` already includes it |
+
+Native mode added no dependencies and about 0.1 MiB.
 
 `ureq` marks its resolver interface, which the test server setting uses, as unstable. `Cargo.lock` pins the version.
 

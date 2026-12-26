@@ -42,6 +42,8 @@ operations = ["calendar.events.list", "gmail.messages.list"]
 # operations = ["calendar.calendarList.list", "calendar.events.list", "calendar.events.get", "calendar.freebusy.query"]
 #
 # To use a Google account, replace the provider line and then run the login
-# command. Keep the file outside this repository.
-# provider = "google"
+# command. Keep the file outside this repository. In native mode the extension
+# signs in by itself. "google" is managed mode, which needs your own OAuth
+# client; see README.md. Native mode needs [google] test_server for now.
+# provider = "native"
 # credentials = "/home/user/.config/workspaces-mcp/gamma.json"

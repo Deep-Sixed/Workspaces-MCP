@@ -8,11 +8,15 @@ mod frame;
 mod google;
 mod login;
 mod manifest;
+mod native;
+mod outbox;
 mod podman;
+mod private;
 mod provider;
+mod relay;
 mod worker;
 
-use config::Config;
+use config::{Config, ProviderKind};
 use controller::Controller;
 use provider::Provider;
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
@@ -32,8 +36,8 @@ usage: workspaces-mcp <command> --config <file>
   serve                run the controller
   connect <workspace>  bridge standard input and output to a workspace endpoint
   check                validate the configuration
-  login <workspace> --client <file>
-                       sign in to Google and store the login on this host
+  login <workspace>    sign in to Google and store the login on this host;
+                       managed mode also needs --client <file>
 ";
 
 /// Lifecycle messages only. Never pass request, response or guest content.
@@ -51,8 +55,9 @@ fn main() -> ExitCode {
         }
         ["check", "--config", path] => check(Path::new(path)),
         ["login", ws, "--client", client, "--config", path] => {
-            login::run(Path::new(path), ws, Path::new(client))
+            login::run(Path::new(path), ws, Some(Path::new(client)))
         }
+        ["login", ws, "--config", path] => login::run(Path::new(path), ws, None),
         ["--version"] => {
             println!("workspaces-mcp {}", env!("CARGO_PKG_VERSION"));
             Ok(())
@@ -85,9 +90,12 @@ fn check(path: &Path) -> Result<(), String> {
             ));
         }
         Provider::new(&config, ws)?;
-        if let Some(file) = &ws.credentials
-            && let Err(e) = google::Credentials::load(file)
-        {
+        let login = match (ws.provider, &ws.credentials) {
+            (ProviderKind::Google, Some(file)) => google::Credentials::load(file).map(|_| ()),
+            (ProviderKind::Native, Some(file)) => native::Login::load(file).map(|_| ()),
+            _ => Ok(()),
+        };
+        if let Err(e) = login {
             println!("workspace {} cannot sign in to Google yet: {e}", ws.id);
         }
     }

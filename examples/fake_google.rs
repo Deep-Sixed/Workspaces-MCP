@@ -1,11 +1,13 @@
-//! A fake Google for tests. It serves the three host names the controller uses
-//! over TLS, on a loopback port, with a certificate from a new authority.
+//! A fake Google for tests. It serves the host names that both Google modes
+//! use, including the service of the Google Workspace extension, over TLS, on a loopback port, with a certificate from a new authority.
 //!
 //!   fake_google <directory>
 //!
 //! It writes `ca.pem` and then `port` there, and appends one line per request
-//! to `requests`. A refresh token `refresh-<name>` signs in as account <name>.
-//! Files change its behavior: `revoked` refuses refresh tokens, `expire`
+//! to `requests`. A refresh token `refresh-<name>` signs in as account <name>,
+//! and `native-<name>` does so through the extension's service.
+//! Files change its behavior: `revoked` refuses refresh tokens, `down` makes
+//! the extension's service fail, `expire`
 //! (removed when used) rejects one access token, `status` holds an error code
 //! to answer with, and `redirect`, `garbage`, `huge` and `slow` do what they say.
 
@@ -22,13 +24,17 @@ use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-const HOSTS: [&str; 3] = [
+const EXTENSION: &str = "google-workspace-extension.geminicli.com";
+const HOSTS: [&str; 4] = [
     "gmail.googleapis.com",
+    EXTENSION,
     "oauth2.googleapis.com",
     "www.googleapis.com",
 ];
+
+type Tls = BufReader<StreamOwned<ServerConnection, TcpStream>>;
 
 struct Fake {
     dir: PathBuf,
@@ -106,6 +112,40 @@ impl Fake {
         (200, answer)
     }
 
+    /// Like the extension's cloud function, which adds its own client secret.
+    fn extension(&self, body: &str) -> (u16, Value) {
+        let body: Value = serde_json::from_str(body).unwrap();
+        let account = body["refresh_token"].as_str().unwrap();
+        self.log(&format!("renew {account}"));
+        if self.flag("down") {
+            return (500, json!("An error occurred during token refresh."));
+        }
+        let Some(account) = account.strip_prefix("native-") else {
+            return (400, json!({"error": "invalid_grant"}));
+        };
+        if self.flag("revoked") || self.flag(&format!("revoked-{account}")) {
+            return (400, json!({"error": "invalid_grant"}));
+        }
+        let n = self.tokens.fetch_add(1, Ordering::SeqCst);
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+        // The extension renews five minutes before the end, so a short one is
+        // due again after three seconds.
+        let lifetime = if self.flag("short") {
+            303_000
+        } else {
+            3_600_000
+        };
+        let answer = json!({
+            "access_token": format!("access-{account}-{n}"),
+            "expiry_date": now.as_millis() as u64 + lifetime,
+            "token_type": "Bearer",
+            // The real service passes on the scopes that were granted.
+            "scope": fs::read_to_string(self.dir.join(format!("scope-{account}")))
+                .unwrap_or("https://www.googleapis.com/auth/calendar.readonly".into()),
+        });
+        (200, answer)
+    }
+
     fn api(&self, account: &str, path: &str) -> (u16, Value) {
         if self.flag("expire") {
             fs::remove_file(self.dir.join("expire")).unwrap();
@@ -156,8 +196,16 @@ impl Fake {
     fn serve(&self, stream: TcpStream, tls: Arc<ServerConfig>) -> std::io::Result<()> {
         let connection = ServerConnection::new(tls).unwrap();
         let mut reader = BufReader::new(StreamOwned::new(connection, stream));
+        // Like Google, keep the connection open for more requests.
+        while self.answer(&mut reader)? {}
+        Ok(())
+    }
+
+    fn answer(&self, reader: &mut Tls) -> std::io::Result<bool> {
         let mut start = String::new();
-        reader.read_line(&mut start)?;
+        if reader.read_line(&mut start)? == 0 {
+            return Ok(false);
+        }
         let mut headers = HashMap::new();
         loop {
             let mut line = String::new();
@@ -177,6 +225,8 @@ impl Fake {
         let host = headers.get("host").map_or("", String::as_str);
         let (status, answer) = if host == "oauth2.googleapis.com" && path == "/token" {
             self.token(std::str::from_utf8(&body).unwrap())
+        } else if host == EXTENSION && path == "/refreshToken" {
+            self.extension(std::str::from_utf8(&body).unwrap())
         } else {
             let token = headers.get("authorization").map_or("", String::as_str);
             let account = token
@@ -189,7 +239,7 @@ impl Fake {
         let mut text = answer.to_string();
         let mut extra = "";
         let mut status = status;
-        if host != "oauth2.googleapis.com" {
+        if host != "oauth2.googleapis.com" && host != EXTENSION {
             if self.flag("garbage") {
                 text = "<html>".into();
             }
@@ -200,12 +250,11 @@ impl Fake {
         }
         write!(
             reader.get_mut(),
-            "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\n{extra}content-length: {}\r\nconnection: close\r\n\r\n{text}",
+            "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\n{extra}content-length: {}\r\n\r\n{text}",
             text.len()
         )?;
-        let stream = reader.get_mut();
-        stream.conn.send_close_notify();
-        stream.flush()
+        reader.get_mut().flush()?;
+        Ok(true)
     }
 }
 

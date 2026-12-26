@@ -4,8 +4,9 @@
 //! supervisor thread is the only place that stops a running worker, and it
 //! sleeps until something changes or the next idle deadline is due.
 
-use crate::config::{Config, Workspace};
+use crate::config::{Config, ProviderKind, Workspace};
 use crate::manifest::{self, Manifest, Tool};
+use crate::native::{self, Login, Session};
 use crate::podman;
 use crate::provider::Provider;
 use crate::worker::{Event, Worker, random_hex};
@@ -164,6 +165,48 @@ impl Controller {
             .ok_or(CallError::UnknownTool)
     }
 
+    /// The stored login of a native workspace. It must grant exactly what the
+    /// policy allows now, because the worker holds it and could use all of it.
+    fn native_login(&self, index: usize) -> Result<Option<Login>, CallError> {
+        let ws = self.authorize(index)?;
+        if ws.provider != ProviderKind::Native {
+            return Ok(None);
+        }
+        let login = Login::load(ws.credentials.as_deref().expect("checked on load"))
+            .ok()
+            .filter(|login| login.files.signed_in())
+            .ok_or(CallError::Denied(
+                "this workspace is not signed in to Google; run the login command",
+            ))?;
+        if login.scopes != native::scopes(&ws.operations) {
+            return Err(CallError::Denied(
+                "this workspace's permissions changed; run the login command again",
+            ));
+        }
+        Ok(Some(login))
+    }
+
+    /// Whether a worker still matches the policy and its workspace's login.
+    fn current(&self, worker: &Worker) -> Result<(), CallError> {
+        if worker.signing_in() {
+            return self.authorize(worker.workspace).map(|_| ());
+        }
+        let login = self.native_login(worker.workspace)?;
+        if login.as_ref().map(|l| l.generation.as_str()) == worker.generation() {
+            Ok(())
+        } else {
+            Err(CallError::Denied("this workspace signed in again"))
+        }
+    }
+
+    /// Asked before each connection of a native worker.
+    pub fn may_reach(&self, worker: &Worker, host: &str, port: u16) -> bool {
+        self.current(worker).is_ok()
+            && self
+                .authorize(worker.workspace)
+                .is_ok_and(|ws| native::may_reach(&ws.operations, host, port))
+    }
+
     pub fn call(
         self: &Arc<Self>,
         index: usize,
@@ -173,6 +216,8 @@ impl Controller {
         events: &Receiver<Event>,
     ) -> Result<Value, CallError> {
         self.authorize_tool(index, tool)?;
+        self.drop_outdated(index);
+        self.native_login(index)?;
         let deadline = Instant::now() + self.config.limits.call_timeout();
         let worker = self.acquire(index, deadline, &cancel.flag)?;
         let result = self.call_worker(&worker, tool, arguments, cancel, events, deadline);
@@ -229,12 +274,24 @@ impl Controller {
 
     /// Authorize again and revoke the worker if its workspace lost access.
     fn recheck(&self, worker: &Worker, tool: &str) -> Result<&'static Tool, CallError> {
-        self.authorize_tool(worker.workspace, tool)
+        self.current(worker)
+            .and_then(|()| self.authorize_tool(worker.workspace, tool))
             .inspect_err(|e| {
                 if matches!(e, CallError::Denied(_)) {
                     worker.close(self, "workspace access was revoked");
                 }
             })
+    }
+
+    /// Close a worker that lost access or whose login was replaced.
+    fn drop_outdated(&self, index: usize) {
+        let running = match &self.state.lock().unwrap().slots[index].phase {
+            Phase::Running(worker) => worker.clone(),
+            _ => return,
+        };
+        if self.current(&running).is_err() {
+            running.close(self, "workspace access was revoked");
+        }
     }
 
     /// Wait for a usable worker, starting one if needed, and take a call slot.
@@ -350,7 +407,11 @@ impl Controller {
         let suffix = random_hex(6).map_err(|_| None)?;
         let name = format!("wsmcp-{}-{ws}-{suffix}", self.config.instance);
         let began = Instant::now();
-        match Worker::start(self, index, name.clone()) {
+        let session = self.native_login(index).map_err(|_| None)?.map(|login| {
+            let file = self.config.workspaces[index].credentials.clone();
+            Session::serve(login, file.expect("checked on load"))
+        });
+        match Worker::start(self, index, name.clone(), session) {
             Ok(worker) => {
                 let ms = began.elapsed().as_millis();
                 crate::log(&format!("worker {name} started ({ms} ms)"));
@@ -420,7 +481,7 @@ impl Controller {
     pub fn apply_policy(&self) {
         let running = Self::running(&self.state.lock().unwrap());
         for worker in running {
-            if self.authorize(worker.workspace).is_err() {
+            if self.current(&worker).is_err() {
                 worker.close(self, "workspace access was revoked");
             }
         }

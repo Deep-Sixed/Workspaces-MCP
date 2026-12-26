@@ -4,8 +4,8 @@ The local Podman/krun backend uses `--network=none` and one dedicated pair of st
 
 ## Protocol requirements
 
-- Use bounded, newline-delimited UTF-8 JSON envelopes with a channel, correlation ID and payload. Reserve `mcp` for MCP traffic, `api_proxy` for provider operations and `control` for startup and shutdown. Diagnostics belong on stderr. Reject malformed, stray, oversized or ambiguous frames and unexpected IDs.
-- Bind the workspace, policy and lease generation to the controller's pipe at launch. Never select an identity from guest input. Reauthorize each operation, including after revocation. Keep Google credentials on the host. Map approved operations to fixed provider requests. Reject arbitrary URLs, redirects, headers and unapproved methods.
+- Use bounded, newline-delimited UTF-8 JSON envelopes with a channel, correlation ID and payload. Reserve `mcp` for MCP traffic, `api_proxy` for provider operations, `relay` for a native worker's connections and `control` for startup, logins and shutdown. Diagnostics belong on stderr. Reject malformed, stray, oversized or ambiguous frames and unexpected IDs.
+- Bind the workspace, policy and lease generation to the controller's pipe at launch. Never select an identity from guest input. Reauthorize each operation, including after revocation. In managed mode, keep Google credentials on the host. Map approved operations to fixed provider requests. Reject arbitrary URLs, redirects, headers and unapproved methods.
 - Read continuously while calls are pending. Bound in-flight requests, queues and deadlines. Never wait for a provider response while holding the only reader or writer lock.
 - On cancellation revoke access first, cancel pending work and ask the guest to exit over the pipe. Enforce a bounded stop with forced termination if needed. Check cleanup before releasing the slot. Reconcile uncertain writes before retrying.
 
@@ -21,6 +21,18 @@ Every line is `{"channel": ..., "id": <integer>, "payload": {...}}`. Unknown or 
 | `mcp` | to controller | One JSON-RPC response for each request, including cancelled ones |
 | `api_proxy` | to controller | `{"call": <mcp id>, "lease": "...", "operation": "...", "params": {...}}` |
 | `api_proxy` | to guest | `{"status": 200, "body": {...}}` with the request's id |
+
+Native mode adds these. From any other worker they are errors.
+
+| Channel | Direction | Payload |
+|---|---|---|
+| `control`, id 0 | to guest | `init` also has `native`: `scopes`, `files`, the sign-in `port` and a `test_ca` |
+| `control`, id 0 | to controller, then to guest | `{"login_url": "..."}`, answered by `{"type": "callback", "query": "..."}` |
+| `control` | to controller, then to guest | `{"save": {"name": "key" or "token", "data": <base64 or null>}}`, answered by `{"type": "saved"}` |
+| `relay` | to controller | `{"open": {"host": "...", "port": 443}}`, `{"data": <base64>}`, `{"close": {}}` |
+| `relay` | to guest | `{"data": <base64>}`, `{"written": {}}`, `{"end": {}}`, `{"closed": "<reason>"}` |
+
+Relay ids name connections and must increase. The guest sends the next piece of a connection only after `written`. A host that is not allowed gets `closed`, and the worker keeps running.
 
 The pipe decides the workspace. The lease is a second check. `call` names the MCP call that needs the data, so a cancelled call loses access at once and an operation outside that tool's manifest entry is refused.
 

@@ -10,12 +10,12 @@ RUN git init -q \
 RUN npm ci --ignore-scripts --no-audit --no-fund && npm run build --workspace workspace-server
 COPY manifests/google-workspace-0.0.8-089927e.json /repo/manifests/
 COPY workers/google-workspace/*.js /repo/workers/google-workspace/
-RUN --network=none WORKSPACE_ADAPTER=/app/workspace-server/dist/index.js node --test /repo/workers/google-workspace/shim.test.js
+RUN --network=none WORKSPACE_ADAPTER=/app/workspace-server/dist/index.js node --test /repo/workers/google-workspace/*.test.js
 
 FROM docker.io/library/node:22.24.0-alpine@sha256:83d923b3c7447fd998cbada9d918d67f64efc7375a104f4ce681f0e8cd496400
 COPY --from=build /app/LICENSE /app/gemini-extension.json /app/
 COPY --from=build /app/workspace-server/dist/index.js /app/workspace-server/dist/
-COPY workers/google-workspace/shim.js workers/google-workspace/keytar.js /shim/
+COPY workers/google-workspace/shim.js workers/google-workspace/native.js workers/google-workspace/keytar.js /shim/
 # The server creates this directory at startup, and the image is read-only.
 RUN mkdir /app/logs
 ENTRYPOINT ["node", "/shim/shim.js"]

@@ -1,8 +1,9 @@
 #!/usr/bin/env node
 // Runs the unmodified Google Workspace MCP server behind the worker protocol
-// in docs/worker-transport.md. It replaces the server's stdin, stdout, HTTPS
-// client and keychain, then loads it in this same process, so that async
-// context can tell which MCP call each Google request belongs to.
+// in docs/worker-transport.md. It replaces the server's stdin and stdout and
+// loads it in this same process. In managed mode it also replaces the HTTPS
+// client and keychain, and async context tells which MCP call each Google
+// request belongs to. For native mode see native.js.
 //
 // Nothing here is a security boundary. The guest is untrusted, and the
 // controller checks every operation this file asks for.
@@ -15,6 +16,7 @@ const { registerHooks } = require('node:module');
 const path = require('node:path');
 const { Readable, Writable } = require('node:stream');
 const { pathToFileURL } = require('node:url');
+const { prepare } = require('./native.js');
 
 const ADAPTER = process.env.WORKSPACE_ADAPTER || '/app/workspace-server/dist/index.js';
 const INIT_ID = 'shim-init';
@@ -37,6 +39,11 @@ const ROUTES = [
 }));
 const LIST_PARAMS = new Set(['eventTypes', 'labelIds']);
 
+// The server's HTTP client would send everything through a configured proxy.
+for (const name of Object.keys(process.env)) {
+  if (/^(https?|all|no|node_use_env)_proxy$/i.test(name)) delete process.env[name];
+}
+
 const stdin = process.stdin;
 const stdout = process.stdout;
 const currentCall = new AsyncLocalStorage();
@@ -45,6 +52,7 @@ const pending = new Map();
 let nextRequest = 0;
 let lease;
 let maxFrame;
+let native;
 
 function send(channel, id, payload) {
   const line = JSON.stringify({ channel, id, payload });
@@ -55,6 +63,8 @@ function send(channel, id, payload) {
 
 function answer(id, outcome) {
   if (!openCalls.delete(id)) return; // Cancelled, and already answered.
+  const reason = native?.explain(outcome.error?.message ?? outcome.result?.content?.[0]?.text);
+  if (reason) outcome = { error: { code: -32001, message: reason } };
   if (!send('mcp', id, { jsonrpc: '2.0', id, ...outcome })) {
     send('mcp', id, { jsonrpc: '2.0', id, error: { code: -32603, message: 'result is too large' } });
   }
@@ -139,25 +149,28 @@ class ProviderRequest extends Writable {
   }
 }
 
-https.request = (url, options, onResponse) => {
-  const request = new ProviderRequest(new URL(url), (options.method || 'GET').toUpperCase());
-  if (onResponse) request.once('response', onResponse);
-  return request;
-};
+/** Managed mode: turn the server's requests into operations for the controller. */
+function replaceProvider() {
+  https.request = (url, options, onResponse) => {
+    const request = new ProviderRequest(new URL(url), (options.method || 'GET').toUpperCase());
+    if (onResponse) request.once('response', onResponse);
+    return request;
+  };
 
-// The server only uses this to refresh its login, which the guest never has.
-// Without a network it would fail anyway, but tests may run with one.
-globalThis.fetch = async () => {
-  throw new Error('the guest has no network');
-};
+  // The server only uses this to refresh its login, which the guest never has.
+  // Without a network it would fail anyway, but tests may run with one.
+  globalThis.fetch = async () => {
+    throw new Error('the guest has no network');
+  };
 
-registerHooks({
-  resolve(specifier, context, next) {
-    if (specifier !== 'keytar') return next(specifier, context);
-    const url = pathToFileURL(path.join(__dirname, 'keytar.js')).href;
-    return { url, format: 'commonjs', shortCircuit: true };
-  },
-});
+  registerHooks({
+    resolve(specifier, context, next) {
+      if (specifier !== 'keytar') return next(specifier, context);
+      const url = pathToFileURL(path.join(__dirname, 'keytar.js')).href;
+      return { url, format: 'commonjs', shortCircuit: true };
+    },
+  });
+}
 
 const adapterInput = Object.assign(new EventEmitter(), { pause() {}, resume() {} });
 const adapterOutput = new Writable({
@@ -199,11 +212,26 @@ function start(init) {
   if (init.protocol !== 1) throw new Error('unsupported worker protocol');
   lease = init.lease;
   maxFrame = init.max_frame - ENVELOPE_BYTES;
+  if (init.native) {
+    const failCall = (message) => {
+      const id = currentCall.getStore();
+      const ids = id === undefined ? [...openCalls] : [id];
+      for (const each of ids) answer(each, { error: { code: -32001, message } });
+    };
+    native = prepare(ADAPTER, init, { send, failCall });
+    load();
+    return;
+  }
+  replaceProvider();
   // Read-only Calendar and Gmail. The controller enforces this as well.
   const off = ['docs', 'drive', 'chat', 'slides', 'sheets', 'tasks']
     .flatMap((s) => [`${s}.read:off`, `${s}.write:off`]);
   off.push('calendar.write:off', 'gmail.write:off', 'people.read:off', 'time.read:off');
   process.env.WORKSPACE_FEATURE_OVERRIDES = off.join(',');
+  load();
+}
+
+function load() {
   require(ADAPTER);
   const clientInfo = { name: 'workspaces-mcp', version: '1' };
   const params = { protocolVersion: '2025-06-18', capabilities: {}, clientInfo };
@@ -214,7 +242,11 @@ function start(init) {
 function receive({ channel, id, payload }) {
   if (channel === 'control') {
     if (payload.type === 'init') start(payload);
+    else if (payload.type === 'saved') native.saved(id);
+    else if (payload.type === 'callback') native.callback(payload.query);
     else process.exit(0);
+  } else if (channel === 'relay') {
+    native.receive(id, payload);
   } else if (channel === 'api_proxy') {
     pending.get(id)?.respond(payload.status, payload.body);
   } else if (payload.method === 'notifications/cancelled') {

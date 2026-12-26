@@ -15,6 +15,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 LIMITS = {"size": 10 * 2**20, "rss": 20 * 2**20, "cpu": 0.5}
@@ -101,6 +102,51 @@ class FakeGoogle:
         self.process.wait()
 
 
+class Echo:
+    """Where native workers' connections lead: a server that sends data back."""
+
+    def __init__(self, root, workspaces):
+        self.root = root
+        self.count = 0
+        self.listener = socket.create_server(("127.0.0.1", 0))
+        threading.Thread(target=self.accept, daemon=True).start()
+        (root / "ca.pem").write_text("unused by the synthetic worker")
+        for ws in workspaces:
+            login = {
+                "type": "native_extension", "generation": "idle",
+                "scopes": ["https://www.googleapis.com/auth/calendar.readonly"],
+                "files": {"key": "a2V5", "token": "dG9rZW4="},
+            }
+            path = root / f"{ws}.json"
+            path.write_text(json.dumps(login))
+            path.chmod(0o600)
+        port = self.listener.getsockname()[1]
+        self.settings = f"[google]\ntest_server = '127.0.0.1:{port}'\ntest_ca = '{root}/ca.pem'\n"
+
+    def accept(self):
+        while True:
+            stream = self.listener.accept()[0]
+            self.count += 1
+            threading.Thread(target=self.echo, args=(stream,), daemon=True).start()
+
+    def echo(self, stream):
+        with stream:
+            try:
+                while data := stream.recv(65536):
+                    stream.sendall(data)
+            except OSError:
+                pass
+
+    def provider(self, ws):
+        return f"provider = 'native'\ncredentials = '{self.root}/{ws}.json'\n"
+
+    def data_requests(self):
+        return self.count
+
+    def stop(self):
+        pass
+
+
 class Client:
     def __init__(self, path):
         self.socket = socket.socket(socket.AF_UNIX)
@@ -127,6 +173,7 @@ def main():
     p.add_argument("--commit", help="commit of the binary, if this is not a Git checkout")
     p.add_argument("--toolchain", help="compiler of the binary, if it was built elsewhere")
     p.add_argument("--fake-google", help="fake_google binary; provider requests then use TLS")
+    p.add_argument("--native", action="store_true", help="use native mode, with relayed connections and saved logins")
     p.add_argument("--cycles", type=int, default=100)
     p.add_argument("--settle", type=int, default=30)
     p.add_argument("--seconds", type=int, default=180)
@@ -137,7 +184,11 @@ def main():
     config = root / "workspaces.toml"
     text = f"instance = '{instance}'\nruntime_dir = '{root}/run'\n"
     text += f"[limits]\nidle_timeout_ms = 100\n[podman]\npath = '{a.podman}'\nruntime = '{a.runtime}'\n"
-    google = FakeGoogle(a.fake_google, root, ("alpha", "beta")) if a.fake_google else None
+    google = None
+    if a.native:
+        google = Echo(root, ("alpha", "beta"))
+    elif a.fake_google:
+        google = FakeGoogle(a.fake_google, root, ("alpha", "beta"))
     text += google.settings if google else ""
     for ws in ("alpha", "beta"):
         provider = google.provider(ws) if google else "provider = 'synthetic'\n"
@@ -181,12 +232,19 @@ def main():
             client.request("tools/list", {})
         report["workers_after_discovery"] = workers()
         first_call = []
+        calls = [("calendar_list_events", {}, {"status": 200})]
+        if a.native:
+            calls = [
+                ("mock_scenario", {"scenario": "relay_echo", "size": 100_000}, {"echoed": 100_000}),
+                ("mock_scenario", {"scenario": "renew", "token": "bmV3"}, {"saved": True}),
+            ]
         for _ in range(a.cycles):
             for client in clients:
                 began = time.monotonic()
-                result = client.request("tools/call", {"name": "calendar_list_events", "arguments": {}})
-                if result["structuredContent"]["status"] != 200:
-                    sys.exit(f"provider request failed: {result}")
+                for tool, arguments, answer in calls:
+                    result = client.request("tools/call", {"name": tool, "arguments": arguments})
+                    if result["structuredContent"] | answer != result["structuredContent"]:
+                        sys.exit(f"call failed: {result}")
                 first_call.append(time.monotonic() - began)
             deadline = time.monotonic() + 60
             while workers():
@@ -198,7 +256,7 @@ def main():
             client.socket.close()
         report["cycles"] = a.cycles
         report["workers_started"] = started
-        report["tls_requests"] = google.data_requests() if google else 0
+        report["provider_connections"] = google.data_requests() if google else 0
         report["cold_call_ms_max"] = round(1000 * max(first_call), 1)
         report["after_cycles"] = sample(controller.pid, a.settle, a.seconds)
         report["workers_after_retirement"] = workers()
@@ -210,7 +268,7 @@ def main():
             and report["workers_after_discovery"] == 0
             and report["workers_after_retirement"] == 0
             and started >= 2 * a.cycles
-            and (google is None or report["tls_requests"] >= 2 * a.cycles)
+            and (google is None or report["provider_connections"] >= 2 * a.cycles)
         )
         sys.exit(0 if passed else "budget or lifecycle check failed")
     finally:

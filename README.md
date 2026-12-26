@@ -2,11 +2,26 @@
 
 Workspaces MCP aims to let an assistant use several Google accounts at once, with a separate MCP endpoint and isolated worker for each account.
 
-**Synthetic stage.** The Rust controller runs the unmodified Google Workspace MCP server in isolated workers and can sign in to Google and make its requests. This has only been tested against a fake Google with made-up accounts. Do not connect a real account until the first validation below reaches step 3.
+**Synthetic stage.** Each account gets its own microVM running the unmodified Google Workspace extension, with its own login. A small Rust controller starts these workers on demand. This has only been tested against a fake Google with made-up accounts. Do not connect a real account until the first validation below reaches step 3.
 
 ## First use case
 
-An assistant can read two calendars in parallel while keeping each response associated with the correct account. A request with a missing, unknown or unauthorized workspace must fail before a worker starts. Workers never receive Google credentials.
+An assistant can read two calendars in parallel while keeping each response associated with the correct account. A request with a missing, unknown or unauthorized workspace must fail before a worker starts. One worker can never use another account's login.
+
+## Two modes
+
+Both use the same worker image, and each workspace chooses its own mode.
+
+| | Native mode (recommended) | Managed mode (advanced) |
+|---|---|---|
+| Setup per account | One `login` command | A Google Cloud project with your own OAuth client, then one `login` command |
+| Who talks to Google | The extension, through an encrypted relay | The controller, one approved operation at a time |
+| Where the login is used | Inside that account's own microVM | Only on the host |
+| What limits a compromised worker | Google's permissions for that login, and a list of allowed hosts | Every operation is checked by the controller |
+
+In native mode, **the permissions granted at sign-in are the real limit**. The relay decides which hosts a worker may reach but cannot see what is sent to them. A compromised worker could use, or leak through Google's own services, the login of its own account. The controller therefore asks only for read-only permissions and refuses a login that grants anything else. Use managed mode where that is not enough.
+
+Native mode signs in through the extension's own Google application and its token service. Check that its terms allow your use before connecting a real account.
 
 ## Lightweight Rust controller
 
@@ -28,7 +43,7 @@ Measure provider runtimes and microVMs separately so the full cost of each activ
 
 - Bind each endpoint to one account and capability profile. Check authorization on every call, including calls made after tool discovery.
 - Serve approved tool schemas without launching workers. Start a disposable Podman microVM using krun on the first authorized call and retire it after idle sessions drain.
-- Keep all Google credentials on the host. A worker names an approved operation over its pipe and the controller performs it. The [Google worker](docs/google-worker.md) runs this way without a fork.
+- Give workers no network. In native mode the controller relays a worker's encrypted connections to the few hosts it needs. In managed mode a worker names an approved operation and the controller performs it. The [Google worker](docs/google-worker.md) runs both ways without a fork.
 - Use MCP over stdio inside each worker. Clients reach an endpoint through its private Unix socket or the `connect` command. Evaluate Streamable HTTP for gateway integration.
 
 ## Try the controller
@@ -50,6 +65,14 @@ target/release/workspaces-mcp connect alpha --config workspaces.toml
 ```
 
 The configuration file is the live access policy. The controller reads it for every authorization decision, so setting `enabled = false` or removing an operation takes effect on the next check. Send `SIGHUP` to stop workers that lost access at once. If the file is missing, invalid or writable by other users, access is denied. Changing an image, adapter or limit needs a restart.
+
+To add a Google account in native mode, add a workspace with `provider = "native"` and sign in. The command prints an address to open in a browser on the same computer:
+
+```bash
+target/release/workspaces-mcp login alpha --config workspaces.toml
+```
+
+Repeat for each account. During the synthetic stage the controller refuses native mode unless `[google] test_server` is set, so this cannot reach Google yet.
 
 Run the tests, which need no Podman:
 
@@ -90,6 +113,22 @@ python3 scripts/check_google_worker.py
 ```
 
 Add `--fake-google target/release/examples/fake_google` to also exercise sign-in and TLS, after building it with `cargo build --release --examples`.
+
+Check native mode with two made-up accounts, then with six:
+
+```bash
+python3 scripts/check_native.py --accounts 2
+```
+
+```bash
+python3 scripts/check_native.py --accounts 6
+```
+
+Repeat the idle measurement with relayed connections and saved logins:
+
+```bash
+python3 scripts/measure_idle.py --native --image localhost/workspaces-mcp-mock:1
+```
 
 See [how the controller works](docs/controller.md) for its structure, limits and dependencies.
 

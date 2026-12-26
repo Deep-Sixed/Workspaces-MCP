@@ -1,0 +1,321 @@
+//! Native mode. The unmodified Google Workspace extension signs in, renews its
+//! login and calls Google itself, inside its worker. This file keeps the login
+//! on the host between runs, as the extension encrypted it, and decides which
+//! hosts a workspace may reach.
+
+use crate::login::query;
+use crate::{private, provider};
+use base64::Engine;
+use base64::prelude::BASE64_STANDARD;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+use std::fs::File;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::mpsc::Sender;
+
+/// The extension's own service. It holds the client secret, completes the
+/// sign-in and renews access tokens.
+const SERVICE: &str = "google-workspace-extension.geminicli.com";
+const AUTH_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth?";
+const MAX_STORED: usize = 12 * 1024;
+
+#[derive(Clone, Copy, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Kind {
+    NativeExtension,
+}
+
+/// The two files that the extension keeps. Their content is not interpreted.
+#[derive(Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Files {
+    key: Option<String>,
+    token: Option<String>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Login {
+    #[serde(rename = "type")]
+    kind: Kind,
+    /// New for every sign-in. A worker started with an older one loses access.
+    pub generation: String,
+    /// What the user granted.
+    pub scopes: BTreeSet<String>,
+    pub files: Files,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Save {
+    name: FileName,
+    /// Absent once the extension has deleted the file.
+    data: Option<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum FileName {
+    Key,
+    Token,
+}
+
+fn known(operations: &[String]) -> impl Iterator<Item = &'static provider::Operation> {
+    operations.iter().filter_map(|op| provider::operation(op))
+}
+
+/// The least access that covers the workspace's operations.
+pub fn scopes(operations: &[String]) -> BTreeSet<String> {
+    known(operations).map(|op| op.scope.to_owned()).collect()
+}
+
+pub fn may_reach(operations: &[String], host: &str, port: u16) -> bool {
+    port == 443 && known(operations).any(|op| op.host() == host || host == SERVICE)
+}
+
+impl Files {
+    pub fn signed_in(&self) -> bool {
+        self.key.is_some() && self.token.is_some()
+    }
+
+    fn set(&mut self, save: Save) {
+        match save.name {
+            FileName::Key => self.key = save.data,
+            FileName::Token => self.token = save.data,
+        }
+    }
+}
+
+impl Login {
+    pub fn new(generation: String, scopes: BTreeSet<String>, files: Files) -> Self {
+        Self {
+            kind: Kind::NativeExtension,
+            generation,
+            scopes,
+            files,
+        }
+    }
+
+    pub fn load(path: &Path) -> Result<Self, String> {
+        // The parse error could quote the file, so it is not repeated.
+        serde_json::from_slice(&private::read(path)?)
+            .map_err(|_| format!("{} is not a native Google login", path.display()))
+    }
+
+    pub fn store(&self, path: &Path) -> Result<(), String> {
+        let _lock = lock(path)?;
+        private::write(path, self).map_err(|e| format!("cannot write {}: {e}", path.display()))
+    }
+}
+
+/// Signing in again and a worker saving a renewed login must not overlap.
+fn lock(path: &Path) -> Result<File, String> {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".lock");
+    let file = private::open_lock(Path::new(&name))?;
+    file.lock().map_err(|e| e.to_string())?;
+    Ok(file)
+}
+
+/// What one native worker holds: the login it was started with.
+pub struct Session {
+    pub generation: String,
+    pub scopes: BTreeSet<String>,
+    files: Mutex<Files>,
+    purpose: Purpose,
+}
+
+enum Purpose {
+    Serve(PathBuf),
+    /// Nothing is stored until the whole sign-in has succeeded.
+    SignIn {
+        port: u16,
+        address: Mutex<Option<Sender<String>>>,
+    },
+}
+
+impl Session {
+    pub fn serve(login: Login, path: PathBuf) -> Self {
+        Self {
+            generation: login.generation,
+            scopes: login.scopes,
+            files: Mutex::new(login.files),
+            purpose: Purpose::Serve(path),
+        }
+    }
+
+    pub fn sign_in(
+        generation: String,
+        scopes: BTreeSet<String>,
+        port: u16,
+        address: Sender<String>,
+    ) -> Self {
+        Self {
+            generation,
+            scopes,
+            files: Mutex::default(),
+            purpose: Purpose::SignIn {
+                port,
+                address: Mutex::new(Some(address)),
+            },
+        }
+    }
+
+    pub fn signing_in(&self) -> bool {
+        matches!(self.purpose, Purpose::SignIn { .. })
+    }
+
+    pub fn port(&self) -> Option<u16> {
+        match self.purpose {
+            Purpose::Serve(_) => None,
+            Purpose::SignIn { port, .. } => Some(port),
+        }
+    }
+
+    pub fn files(&self) -> Files {
+        self.files.lock().unwrap().clone()
+    }
+
+    /// The guest reports where the user should sign in, once.
+    pub fn offer(&self, url: String) -> Result<(), &'static str> {
+        const UNEXPECTED: &str = "worker sent an unexpected sign-in address";
+        let Purpose::SignIn { address, .. } = &self.purpose else {
+            return Err(UNEXPECTED);
+        };
+        let waiting = address.lock().unwrap().take().ok_or(UNEXPECTED)?;
+        let _ = waiting.send(url);
+        Ok(())
+    }
+
+    pub fn save(&self, save: Save) -> Result<(), &'static str> {
+        if save.data.as_ref().is_some_and(|d| d.len() > MAX_STORED) {
+            return Err("worker sent an oversized login");
+        }
+        let mut files = self.files.lock().unwrap();
+        files.set(save);
+        let Purpose::Serve(path) = &self.purpose else {
+            return Ok(());
+        };
+        let store = || {
+            let _lock = lock(path)?;
+            let mut login = Login::load(path)?;
+            if login.generation != self.generation {
+                return Err("the workspace signed in again".into());
+            }
+            login.files = files.clone();
+            private::write(path, &login).map_err(|e| e.to_string())
+        };
+        store().map_err(|e: String| {
+            crate::log(&format!("cannot store a renewed login: {e}"));
+            "the renewed login could not be stored"
+        })
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct State {
+    uri: String,
+    manual: bool,
+    csrf: String,
+}
+
+/// The guest is untrusted, so only show the user the exact address that is
+/// expected. Returns the value that the redirect must carry as `state`.
+pub fn check_address(url: &str, scopes: &BTreeSet<String>, port: u16) -> Option<String> {
+    let text = url.strip_prefix(AUTH_URL)?;
+    if !text.bytes().all(|b| b.is_ascii_graphic() && b != b'#') {
+        return None;
+    }
+    let mut found = query(text);
+    if found.len() != text.split('&').count() {
+        return None; // A repeated or malformed parameter.
+    }
+    let mut take = |name: &str| found.remove(name);
+    let client = take("client_id")?;
+    let asked = take("scope")?;
+    let state = BASE64_STANDARD.decode(take("state")?).ok()?;
+    let state: State = serde_json::from_slice(&state).ok()?;
+    let good = client.ends_with(".apps.googleusercontent.com")
+        && take("redirect_uri")? == format!("https://{SERVICE}")
+        && take("response_type")? == "code"
+        && take("access_type")? == "offline"
+        && take("prompt")? == "consent"
+        && found.is_empty()
+        && exactly(&asked, scopes)
+        && state.uri == format!("http://127.0.0.1:{port}/oauth2callback")
+        && !state.manual
+        && state.csrf.len() >= 32
+        && state.csrf.bytes().all(|b| b.is_ascii_hexdigit());
+    good.then_some(state.csrf)
+}
+
+/// Whether a space-separated list names these scopes and nothing else.
+pub fn exactly(list: &str, scopes: &BTreeSet<String>) -> bool {
+    let list: Vec<&str> = list.split(' ').collect();
+    list.len() == scopes.len() && scopes.iter().all(|s| list.contains(&s.as_str()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn set(names: &[&str]) -> BTreeSet<String> {
+        names.iter().map(ToString::to_string).collect()
+    }
+
+    #[test]
+    fn hosts_follow_the_allowed_operations() {
+        let calendar = ["calendar.events.list".to_owned()];
+        assert!(may_reach(&calendar, "www.googleapis.com", 443));
+        assert!(may_reach(&calendar, SERVICE, 443));
+        for (host, port) in [
+            ("gmail.googleapis.com", 443),
+            ("www.googleapis.com", 80),
+            ("www.googleapis.com.example.com", 443),
+            ("WWW.googleapis.com", 443),
+            ("oauth2.googleapis.com", 443),
+            ("127.0.0.1", 443),
+            ("", 443),
+        ] {
+            assert!(!may_reach(&calendar, host, port), "{host}:{port}");
+        }
+        assert!(!may_reach(&[], SERVICE, 443));
+    }
+
+    #[test]
+    fn only_the_expected_address_is_accepted() {
+        let scopes = set(&["cal", "mail"]);
+        let state = |json: &str| BASE64_STANDARD.encode(json).replace('=', "%3D");
+        let csrf = "ab".repeat(16);
+        let right = state(&format!(
+            r#"{{"uri":"http://127.0.0.1:5/oauth2callback","manual":false,"csrf":"{csrf}"}}"#
+        ));
+        let good = format!(
+            "{AUTH_URL}client_id=x.apps.googleusercontent.com&scope=cal%20mail&redirect_uri=https%3A%2F%2F{SERVICE}&response_type=code&access_type=offline&prompt=consent&state={right}"
+        );
+        assert_eq!(check_address(&good, &scopes, 5), Some(csrf.clone()));
+        assert_eq!(check_address(&good, &scopes, 6), None);
+        assert_eq!(check_address(&good, &set(&["cal"]), 5), None);
+        let elsewhere = state(&format!(
+            r#"{{"uri":"http://127.0.0.1:9/oauth2callback","manual":false,"csrf":"{csrf}"}}"#
+        ));
+        for (from, to) in [
+            ("accounts.google.com", "accounts.example.com"),
+            ("cal%20mail", "cal%20mail%20send"),
+            ("cal%20mail", "cal%20cal"),
+            ("cal%20mail", "cal"),
+            ("extension.geminicli.com", "extension.example.com"),
+            ("&prompt=", "&login_hint=x&prompt="),
+            ("&prompt=", "&scope=cal%20mail&prompt="),
+            ("x.apps.googleusercontent.com", "x.example.com"),
+            (right.as_str(), elsewhere.as_str()),
+            (right.as_str(), "e30%3D"),
+        ] {
+            let bad = good.replacen(from, to, 1);
+            assert_ne!(bad, good);
+            assert_eq!(check_address(&bad, &scopes, 5), None, "{from} -> {to}");
+        }
+    }
+}
