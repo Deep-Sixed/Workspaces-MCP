@@ -5,7 +5,9 @@ use std::collections::VecDeque;
 use std::io::Write;
 use std::sync::{Condvar, Mutex};
 
-const MAX_FRAMES: usize = 16;
+/// Calls and control messages, plus the short notices that all of a native
+/// worker's connections can cause at once when a call ends.
+const MAX_FRAMES: usize = 16 + 4 * crate::relay::MAX_CONNECTIONS;
 const MAX_RELAYED: usize = 8;
 
 #[derive(Default)]

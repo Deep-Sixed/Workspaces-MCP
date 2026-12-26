@@ -14,7 +14,9 @@ use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-const MAX_CONNECTIONS: usize = 16;
+pub const MAX_CONNECTIONS: usize = 16;
+/// Includes connections that are closed but whose threads have not ended yet.
+const MAX_RUNNING: usize = 2 * MAX_CONNECTIONS;
 const MAX_CHUNK: usize = 16 * 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -80,7 +82,9 @@ impl Relay {
                     return Err("worker reused a connection id");
                 }
                 state.last = id;
-                if Arc::strong_count(&self.slots) > MAX_CONNECTIONS {
+                if state.open.len() >= MAX_CONNECTIONS
+                    || Arc::strong_count(&self.slots) > MAX_RUNNING
+                {
                     drop(state);
                     return self.tell(id, &json!({"closed": "too many connections"}));
                 }
@@ -223,7 +227,7 @@ mod tests {
         let (release, wait) = channel::<()>();
         let wait = Arc::new(Mutex::new(wait));
         let mut refused = 0;
-        for id in 1..=20 {
+        for id in 1..=40 {
             let (started, wait) = (started.clone(), wait.clone());
             let permitted = move |_: &str, _| {
                 started.fetch_add(1, Ordering::SeqCst);
@@ -235,11 +239,11 @@ mod tests {
             refused += usize::from(!relay.state.lock().unwrap().open.contains_key(&id));
             relay.handle(id, r#"{"close":{}}"#, |_, _| false).unwrap();
         }
-        assert_eq!(refused, 20 - MAX_CONNECTIONS);
+        assert_eq!(refused, 40 - MAX_RUNNING);
         drop(release);
         while Arc::strong_count(&relay.slots) > 1 {
             std::thread::yield_now();
         }
-        assert_eq!(started.load(Ordering::SeqCst), MAX_CONNECTIONS);
+        assert_eq!(started.load(Ordering::SeqCst), MAX_RUNNING);
     }
 }
