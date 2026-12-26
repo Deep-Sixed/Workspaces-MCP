@@ -11,6 +11,8 @@ use std::time::Duration;
 
 const MAX_CONFIG_BYTES: u64 = 64 * 1024;
 const MAX_WORKSPACES: usize = 32;
+/// A stored login must fit into the first frame.
+const MIN_NATIVE_FRAME: usize = 64 * 1024;
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -39,8 +41,12 @@ pub struct Workspace {
     pub adapter_version: String,
     pub image: String,
     pub provider: ProviderKind,
-    /// The account's Google login, written by the `login` command.
+    /// The account's Google login, written by the `login` command. Modes
+    /// keep different content there.
     pub credentials: Option<PathBuf>,
+    /// Keep a worker running instead of starting one for each burst of calls.
+    #[serde(default)]
+    pub always_on: bool,
     /// Provider operations this workspace may use. Empty means none.
     #[serde(default)]
     pub operations: Vec<String>,
@@ -51,7 +57,10 @@ pub struct Workspace {
 pub enum ProviderKind {
     /// Made-up data. No network and no credentials.
     Synthetic,
+    /// Managed mode: the controller holds the login and makes the requests.
     Google,
+    /// The Google Workspace extension does both, inside its worker.
+    Native,
 }
 
 /// Test settings. They send every Google request to a fake server on this
@@ -89,8 +98,9 @@ impl Default for Limits {
             max_connections: 16,
             max_frame_bytes: 1024 * 1024,
             worker_memory_mib: 256,
-            call_timeout_ms: 30_000,
-            start_timeout_ms: 15_000,
+            // Several workers starting at once can each take much longer.
+            call_timeout_ms: 60_000,
+            start_timeout_ms: 60_000,
             stop_grace_ms: 2_000,
             idle_timeout_ms: 60_000,
         }
@@ -214,6 +224,14 @@ impl Config {
         {
             return Err("google.test_server must be a loopback address".into());
         }
+        let kept = self.workspaces.iter().filter(|w| w.always_on).count();
+        let others = usize::from(kept < self.workspaces.len());
+        if kept > 0 && kept + others > self.limits.max_workers {
+            return Err(
+                "limits.max_workers must cover every always_on workspace, plus one for the others"
+                    .into(),
+            );
+        }
         let mut seen = HashSet::new();
         let mut logins = HashSet::new();
         for ws in &self.workspaces {
@@ -230,7 +248,7 @@ impl Config {
             }
             match (ws.provider, &ws.credentials) {
                 (ProviderKind::Synthetic, None) => {}
-                (ProviderKind::Google, Some(path)) if path.is_absolute() => {
+                (ProviderKind::Google | ProviderKind::Native, Some(path)) if path.is_absolute() => {
                     if !logins.insert(path) {
                         return Err(format!("workspace {} shares its credentials file", ws.id));
                     }
@@ -241,10 +259,25 @@ impl Config {
                         ws.id
                     ));
                 }
-                (ProviderKind::Google, _) => {
+                (ProviderKind::Google | ProviderKind::Native, _) => {
                     return Err(format!(
                         "workspace {} needs an absolute credentials path",
                         ws.id
+                    ));
+                }
+            }
+            if ws.provider == ProviderKind::Native {
+                // Whether the extension may be used like this with real accounts
+                // is not settled. Removing this check needs that answer first.
+                if self.google.test_server.is_none() {
+                    return Err(format!(
+                        "workspace {}: native mode only works with google.test_server for now",
+                        ws.id
+                    ));
+                }
+                if self.limits.max_frame_bytes < MIN_NATIVE_FRAME {
+                    return Err(format!(
+                        "native mode needs limits.max_frame_bytes of at least {MIN_NATIVE_FRAME}"
                     ));
                 }
             }
@@ -317,6 +350,25 @@ mod tests {
         assert!(google(&test("127.0.0.1:1"), "credentials='/x'").is_ok());
         assert!(google(&test("192.0.2.1:1"), "credentials='/x'").is_err());
         assert!(google("[google]\ntest_server='127.0.0.1:1'", "credentials='/x'").is_err());
+        let kept = |max: u32, second: &str| {
+            let text = format!(
+                "always_on=true\n[[workspace]]\nid='b'\nadapter='mock'\nadapter_version='1'\nimage='i'\nprovider='synthetic'\n{second}"
+            );
+            parse(&format!("[limits]\nmax_workers={max}"), &text).is_ok()
+        };
+        assert!(kept(2, "always_on=true") && kept(2, ""));
+        assert!(!kept(1, "always_on=true") && !kept(1, ""));
+        let native = |extra: &str| {
+            let text = format!(
+                "instance='t'\nruntime_dir='/run/t'\n{extra}\n[[workspace]]\nid='a'\nadapter='mock'\nadapter_version='1'\nimage='i'\nprovider='native'\ncredentials='/x'"
+            );
+            toml::from_str::<Config>(&text)
+                .map_err(|e| e.to_string())
+                .and_then(|c| c.validate())
+        };
+        assert!(native("").unwrap_err().contains("test_server"));
+        assert!(native(&test("127.0.0.1:1")).is_ok());
+        assert!(native(&(test("127.0.0.1:1") + "\n[limits]\nmax_frame_bytes=4096")).is_err());
         let second = "credentials='/x'\n[[workspace]]\nid='b'\nadapter='mock'\nadapter_version='1'\nimage='i'\nprovider='google'\ncredentials='/x'";
         assert!(google("", second).is_err());
         for bad in ["", "../x", "A", "-a", "a/b"] {

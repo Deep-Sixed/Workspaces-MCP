@@ -1,5 +1,5 @@
 // Drives the real server through the shim. The test plays the controller.
-//   WORKSPACE_ADAPTER=<checkout>/workspace-server/dist/index.js node --test workers/google-workspace/shim.test.js
+//   WORKSPACE_ADAPTER=<checkout>/workspace-server/dist/index.js node --test workers/google-workspace/*.test.js
 'use strict';
 
 const assert = require('node:assert/strict');
@@ -40,7 +40,7 @@ const until = async (check) => {
 };
 
 before(async () => {
-  guest = spawn(process.execPath, [path.join(__dirname, 'shim.js')], { stdio: ['pipe', 'pipe', 'inherit'] });
+  guest = spawn(process.execPath, ['--require', path.join(__dirname, 'offline.js'), path.join(__dirname, 'shim.js')], { stdio: ['pipe', 'pipe', 'inherit'] });
   let buffered = '';
   await new Promise((resolve) => {
     guest.stdout.on('data', (chunk) => {
@@ -158,7 +158,7 @@ test('unsupported requests never leave the guest', async () => {
   }).reply;
   assert.match(text(reply), /error/i);
   const refresh = await call('auth_refreshToken', {}).reply;
-  assert.ok(refresh.error || refresh.result.isError);
+  assert.match(JSON.stringify(refresh), /the guest has no network/);
   assert.equal(requests.length, 0);
 });
 

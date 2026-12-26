@@ -37,12 +37,15 @@ fn main() {
             }
             let file: PathBuf = state.join(option("--name=").unwrap());
             let label = option("--label=io.workspaces-mcp.instance=").unwrap();
-            let mut command = Command::new(args.last().unwrap());
+            // Record the container before its guest runs, as Podman does.
+            let mut command = Command::new("sh");
+            command
+                .args(["-c", r#"echo "$$ $1" > "$2" && exec "$3""#, "sh", label])
+                .args([file.as_os_str(), args.last().unwrap().as_ref()]);
             if flag("stubborn") {
                 command.env("MOCK_IGNORE_SHUTDOWN", "1");
             }
             let mut child = command.spawn().unwrap();
-            fs::write(&file, format!("{} {label}", child.id())).unwrap();
             let status = child.wait().unwrap();
             let _ = fs::remove_file(&file);
             exit(status.code().unwrap_or(137));
@@ -51,7 +54,7 @@ fn main() {
             let want = option("--filter=label=io.workspaces-mcp.instance=").unwrap();
             for entry in fs::read_dir(&state).unwrap().flatten() {
                 let text = fs::read_to_string(entry.path()).unwrap_or_default();
-                if text.split(' ').nth(1) == Some(want) {
+                if text.split_whitespace().nth(1) == Some(want) {
                     println!("{}", entry.file_name().display());
                 }
             }

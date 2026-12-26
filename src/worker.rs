@@ -4,19 +4,21 @@
 use crate::controller::Controller;
 use crate::frame::{self, Channel, Envelope, Line};
 use crate::manifest::Tool;
+use crate::native::{Save, Session};
+use crate::outbox::Outbox;
+use crate::relay::Relay;
 use crate::{podman, provider};
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet};
-use std::io::{BufReader, Read, Write};
-use std::process::{Child, ChildStderr, ChildStdin, ChildStdout};
-use std::sync::mpsc::{Receiver, Sender, SyncSender, sync_channel};
+use std::io::{BufReader, Read};
+use std::process::{Child, ChildStderr, ChildStdout};
+use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 pub const PROTOCOL: u32 = 1;
-const OUTGOING_FRAMES: usize = 16;
 const START_DIAGNOSTIC_BYTES: usize = 2048;
 
 /// What a waiting call can be told.
@@ -38,9 +40,17 @@ pub struct Worker {
     workspace_id: String,
     lease: String,
     max_frame: usize,
-    outgoing: Mutex<Option<SyncSender<Vec<u8>>>>,
+    outbox: Arc<Outbox>,
+    /// Only for native mode.
+    native: Option<Native>,
     child: Mutex<Child>,
     state: Mutex<State>,
+    began: Instant,
+}
+
+struct Native {
+    session: Session,
+    relay: Arc<Relay>,
 }
 
 #[derive(Default)]
@@ -86,9 +96,12 @@ struct ProviderRequest {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Ready {
-    ready: u32,
+#[serde(rename_all = "snake_case")]
+enum Control {
+    Ready(u32),
+    /// The other two are only for native mode.
+    LoginUrl(String),
+    Save(Save),
 }
 
 pub fn random_hex(bytes: usize) -> std::io::Result<String> {
@@ -106,6 +119,7 @@ impl Worker {
         controller: &Arc<Controller>,
         workspace: usize,
         name: String,
+        session: Option<Session>,
     ) -> Result<Arc<Worker>, StartError> {
         let config = &controller.config;
         let ws = &config.workspaces[workspace];
@@ -114,6 +128,32 @@ impl Worker {
             clean: true,
         };
         let lease = random_hex(32).map_err(|e| failed(format!("no random source: {e}")))?;
+        let outbox = Arc::new(Outbox::default());
+        let mut init = json!({
+            "type": "init", "protocol": PROTOCOL, "lease": lease, "max_frame": config.limits.max_frame_bytes,
+        });
+        let native = match session {
+            None => None,
+            Some(session) => {
+                let test_ca = match &config.google.test_ca {
+                    None => None,
+                    Some(path) => Some(
+                        std::fs::read_to_string(path)
+                            .map_err(|e| failed(format!("cannot read {}: {e}", path.display())))?,
+                    ),
+                };
+                init["native"] = json!({
+                    "scopes": session.scopes, "files": session.files(),
+                    "port": session.port(), "test_ca": test_ca,
+                });
+                let relay = Arc::new(Relay::new(
+                    outbox.clone(),
+                    config.limits.max_frame_bytes,
+                    config.google.test_server,
+                ));
+                Some(Native { session, relay })
+            }
+        };
         let mut child = podman::run_command(config, &ws.id, &ws.image, &name)
             .spawn()
             .map_err(|e| failed(format!("cannot run podman: {e}")))?;
@@ -121,7 +161,6 @@ impl Worker {
         let stdout = child.stdout.take().expect("stdout is piped");
         let stderr = child.stderr.take().expect("stderr is piped");
 
-        let (outgoing, frames) = sync_channel(OUTGOING_FRAMES);
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
         let worker = Arc::new(Worker {
             workspace,
@@ -129,24 +168,23 @@ impl Worker {
             workspace_id: ws.id.clone(),
             lease,
             max_frame: config.limits.max_frame_bytes,
-            outgoing: Mutex::new(Some(outgoing)),
+            outbox: outbox.clone(),
+            native,
             child: Mutex::new(child),
             state: Mutex::new(State {
                 ready: Some(ready_tx),
                 ..State::default()
             }),
+            began: Instant::now(),
         });
 
-        std::thread::spawn(move || write_frames(stdin, frames));
+        std::thread::spawn(move || outbox.write_to(stdin));
         let diagnostics = Arc::new(Mutex::new(Vec::new()));
         let sink = diagnostics.clone();
         std::thread::spawn(move || drain_stderr(stderr, &sink));
         let (w, c) = (worker.clone(), controller.clone());
         std::thread::spawn(move || w.read_frames(stdout, &c));
 
-        let init = json!({
-            "type": "init", "protocol": PROTOCOL, "lease": worker.lease, "max_frame": worker.max_frame,
-        });
         let sent = worker.send(Channel::Control, 0, &init);
         // The sender is dropped, ending this wait, if the worker closes early.
         if sent.is_ok() && ready_rx.recv_timeout(config.limits.start_timeout()).is_ok() {
@@ -188,6 +226,9 @@ impl Worker {
         for call in calls.into_values() {
             let _ = call.events.send(Event::Gone(reason));
         }
+        if let Some(native) = &self.native {
+            native.relay.close_all(reason);
+        }
         controller.wake();
     }
 
@@ -198,11 +239,47 @@ impl Worker {
         payload: &T,
     ) -> Result<(), &'static str> {
         let bytes = frame::encode(channel, id, payload, self.max_frame)?;
-        match &*self.outgoing.lock().unwrap() {
-            Some(tx) => tx
-                .try_send(bytes)
-                .map_err(|_| "worker is not reading its input"),
-            None => Err("worker is stopping"),
+        self.outbox.push(bytes)
+    }
+
+    /// The sign-in that a native worker was started with.
+    pub fn generation(&self) -> Option<&str> {
+        self.native.as_ref().map(|n| n.session.generation.as_str())
+    }
+
+    pub fn age(&self) -> Duration {
+        self.began.elapsed()
+    }
+
+    pub fn overslept(&self) -> bool {
+        self.native.as_ref().is_some_and(|n| n.session.overslept())
+    }
+
+    pub fn signing_in(&self) -> bool {
+        self.native.as_ref().is_some_and(|n| n.session.signing_in())
+    }
+
+    pub fn files(&self) -> Option<crate::native::Files> {
+        self.native.as_ref().map(|n| n.session.files())
+    }
+
+    /// Pass the browser's redirect on to a native worker that is signing in.
+    pub fn finish_sign_in(&self, query: &str) -> Result<(), &'static str> {
+        let message = json!({"type": "callback", "query": query});
+        self.send(Channel::Control, 0, &message)
+    }
+
+    fn has_live_call(&self) -> bool {
+        let state = self.state.lock().unwrap();
+        state.closed.is_none() && state.calls.values().any(|c| c.live)
+    }
+
+    /// A native worker only has connections while it serves a call.
+    fn settle(&self) {
+        if let Some(native) = &self.native
+            && !self.has_live_call()
+        {
+            native.relay.close_all("no call is active");
         }
     }
 
@@ -235,6 +312,7 @@ impl Worker {
         });
         self.send(Channel::Mcp, id, &request).inspect_err(|_| {
             self.state.lock().unwrap().calls.remove(&id);
+            self.settle();
         })?;
         Ok(id)
     }
@@ -244,6 +322,7 @@ impl Worker {
         if let Some(call) = self.state.lock().unwrap().calls.get_mut(&id) {
             call.live = false;
         }
+        self.settle();
         let note = json!({
             "jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": id},
         });
@@ -282,14 +361,24 @@ impl Worker {
         let payload = envelope.payload.get();
         match envelope.channel {
             Channel::Control => {
-                let ready: Ready = serde_json::from_str(payload).map_err(|_| MALFORMED)?;
-                let waiting = self.state.lock().unwrap().ready.take();
-                match waiting {
-                    Some(tx) if envelope.id == 0 && ready.ready == PROTOCOL => {
-                        let _ = tx.send(());
+                const UNEXPECTED: &str = "worker sent an unexpected control frame";
+                let message = serde_json::from_str(payload).map_err(|_| MALFORMED)?;
+                match (message, &self.native) {
+                    (Control::Ready(protocol), _) => {
+                        let waiting = self.state.lock().unwrap().ready.take();
+                        let waiting = waiting
+                            .filter(|_| envelope.id == 0 && protocol == PROTOCOL)
+                            .ok_or(UNEXPECTED)?;
+                        let _ = waiting.send(());
                         Ok(())
                     }
-                    _ => Err("worker sent an unexpected control frame"),
+                    (Control::LoginUrl(url), Some(native)) => native.session.offer(url),
+                    (Control::Save(save), Some(native)) => {
+                        native.session.save(save)?;
+                        let saved = json!({"type": "saved"});
+                        self.send(Channel::Control, envelope.id, &saved)
+                    }
+                    (_, None) => Err(UNEXPECTED),
                 }
             }
             Channel::Mcp => {
@@ -304,11 +393,21 @@ impl Worker {
                 };
                 let call = self.state.lock().unwrap().calls.remove(&reply.id);
                 let call = call.ok_or("worker answered an unknown call")?;
+                self.settle();
                 let _ = call.events.send(Event::Reply(outcome));
                 Ok(())
             }
             Channel::ApiProxy => {
                 self.start_provider_request(envelope.id, envelope.payload, controller)
+            }
+            Channel::Relay => {
+                let native = self.native.as_ref().ok_or(MALFORMED)?;
+                let (worker, controller) = (self.clone(), controller.clone());
+                native
+                    .relay
+                    .handle(envelope.id, payload, move |host, port| {
+                        worker.has_live_call() && controller.may_reach(&worker, host, port)
+                    })
             }
         }
     }
@@ -396,7 +495,7 @@ impl Worker {
         let began = Instant::now();
         self.close(controller, "worker stopped");
         let _ = self.send(Channel::Control, 0, &json!({"type": "shutdown"}));
-        self.outgoing.lock().unwrap().take(); // The guest also sees end of input.
+        self.outbox.close(); // The guest also sees end of input.
 
         let mut child = self.child.lock().unwrap();
         let graceful = podman::wait_until(&mut child, began + config.limits.stop_grace()).is_some();
@@ -416,14 +515,6 @@ impl Worker {
             Err(e) => crate::log(&format!("worker {} cleanup failed: {e}", self.name)),
         }
         result.is_ok()
-    }
-}
-
-fn write_frames(mut stdin: ChildStdin, frames: Receiver<Vec<u8>>) {
-    for bytes in frames {
-        if stdin.write_all(&bytes).is_err() {
-            return;
-        }
     }
 }
 

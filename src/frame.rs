@@ -36,6 +36,7 @@ pub enum Channel {
     Control,
     Mcp,
     ApiProxy,
+    Relay,
 }
 
 /// Duplicate and unknown fields are both errors.

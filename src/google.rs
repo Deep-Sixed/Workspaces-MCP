@@ -2,13 +2,11 @@
 //! access tokens stay in this process, and neither is ever sent to a guest.
 
 use crate::config::{Config, Workspace};
+use crate::private;
 use crate::provider::Request;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::fs::{File, OpenOptions};
-use std::io::Read;
 use std::net::SocketAddr;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -20,7 +18,6 @@ use ureq::unversioned::transport::{DefaultConnector, NextTimeout};
 use ureq::{Agent, Body};
 
 const TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
-const MAX_FILE_BYTES: u64 = 16 * 1024;
 const MAX_TOKEN_RESPONSE: u64 = 64 * 1024;
 const MAX_REQUEST_TIME: Duration = Duration::from_secs(30);
 /// Replace an access token this long before it expires.
@@ -118,39 +115,15 @@ pub fn agent(config: &Config) -> Result<Agent, String> {
 }
 
 impl Credentials {
-    /// Refuses files that other users could read or replace.
     pub fn load(path: &Path) -> Result<Self, String> {
-        let file = OpenOptions::new()
-            .read(true)
-            .custom_flags(0o4000) // O_NONBLOCK: opening a FIFO must not hang.
-            .open(path)
-            .map_err(|e| format!("cannot open {}: {e}", path.display()))?;
-        let meta = file.metadata().map_err(|e| e.to_string())?;
-        if !meta.is_file() || meta.uid() != crate::current_uid()? || meta.mode() & 0o077 != 0 {
-            return Err(format!(
-                "{} must be a file owned by this user with mode 0600",
-                path.display()
-            ));
-        }
         // The parse error could quote the file, so it is not repeated.
-        let found: Credentials = serde_json::from_slice(&read_bounded(file)?)
+        let found: Credentials = serde_json::from_slice(&private::read(path)?)
             .map_err(|_| format!("{} is not a Google login", path.display()))?;
         if found.kind != "authorized_user" {
             return Err(format!("{} is not a Google login", path.display()));
         }
         Ok(found)
     }
-}
-
-pub fn read_bounded(file: File) -> Result<Vec<u8>, String> {
-    let mut data = Vec::new();
-    file.take(MAX_FILE_BYTES + 1)
-        .read_to_end(&mut data)
-        .map_err(|e| e.to_string())?;
-    if data.len() as u64 > MAX_FILE_BYTES {
-        return Err("file is too large".into());
-    }
-    Ok(data)
 }
 
 fn read_json(response: &mut Response<Body>, max: u64) -> Result<Value, Refusal> {

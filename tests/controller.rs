@@ -10,7 +10,7 @@ use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 #[test]
 fn discovery_starts_no_workers_and_shows_only_allowed_tools() {
@@ -219,8 +219,11 @@ fn cancellation_is_silent_and_a_stalled_guest_is_removed() {
 fn a_disconnected_client_abandons_its_calls() {
     let rig = Rig::two("calls_per_worker=1\nmax_queued_calls=0");
     let mut c = rig.connect("alpha");
+    // Start the worker first. A call dropped while its worker is starting
+    // never reaches the guest, and the healthy worker is rightly kept.
+    assert_eq!(data(&c.events())["status"], 200);
     c.begin_scenario("hang", json!({}));
-    wait_for("a worker", || !rig.containers().is_empty());
+    std::thread::sleep(Duration::from_millis(500));
     drop(c);
     wait_for("the stalled worker to stop", || rig.containers().is_empty());
     assert_eq!(data(&rig.connect("alpha").events())["status"], 200);
@@ -246,20 +249,86 @@ fn timeouts_and_queues_are_bounded() {
 }
 
 #[test]
-fn idle_workers_retire_and_make_room() {
-    let rig = Rig::two("max_workers=1\nidle_timeout_ms=500");
+fn an_idle_worker_makes_room_for_another() {
+    // Idle retirement alone would come too late for the second call.
+    let rig = Rig::two("max_workers=1\ncall_timeout_ms=20000");
     let (mut a, mut b) = (rig.connect("alpha"), rig.connect("beta"));
     assert_eq!(data(&a.events())["status"], 200);
-    let began = Instant::now();
-    assert_eq!(data(&b.events())["status"], 200); // Evicts alpha's idle worker.
-    assert!(
-        began.elapsed() < Duration::from_millis(450),
-        "waited for the idle timeout"
-    );
+    assert_eq!(data(&b.events())["status"], 200);
     assert_eq!(rig.containers().len(), 1);
+}
+
+/// Alpha is always on, beta is not.
+fn always_on(limits: &str) -> Rig {
+    let alpha = workspace("alpha", true, CAL) + "always_on=true\n";
+    Rig::new(limits, &[alpha, workspace("beta", true, CAL)])
+}
+
+fn only_alpha(rig: &Rig) -> bool {
+    matches!(&rig.containers()[..], [name] if name.starts_with("wsmcp-test-alpha-"))
+}
+
+#[test]
+fn an_always_on_worker_starts_without_a_call_and_stays() {
+    let rig = always_on("max_workers=2\nidle_timeout_ms=100");
+    wait_for("alpha to start", || only_alpha(&rig));
+    let first = rig.containers();
+    assert_eq!(data(&rig.connect("beta").events())["status"], 200);
+    wait_for("beta to retire", || only_alpha(&rig));
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(data(&rig.connect("alpha").events())["status"], 200);
+    assert_eq!(rig.containers(), first);
+}
+
+#[test]
+fn an_always_on_worker_comes_back_after_failures() {
+    let rig = always_on("");
+    wait_for("alpha to start", || only_alpha(&rig));
+    let first = rig.containers();
+    let file = fs::read_to_string(rig.dir.join("containers").join(&first[0])).unwrap();
+    let pid = file.split(' ').next().unwrap();
+    fs::write(rig.dir.join("fail-run"), "").unwrap();
+    assert!(Command::new("kill").arg(pid).status().unwrap().success());
+    let failed = || {
+        let log = fs::read_to_string(rig.dir.join("log")).unwrap_or_default();
+        log.matches("failed to start").count()
+    };
+    wait_for("a failed start", || failed() > 0);
+    // It waits between attempts instead of trying without pause.
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(failed() <= 2, "{}", failed());
+    fs::remove_file(rig.dir.join("fail-run")).unwrap();
+    wait_for("alpha to return", || only_alpha(&rig));
+    assert_ne!(rig.containers(), first);
+}
+
+#[test]
+fn an_always_on_worker_follows_the_policy() {
+    let mut rig = always_on("");
+    wait_for("alpha to start", || only_alpha(&rig));
+    let change = |enabled| {
+        let alpha = workspace("alpha", enabled, CAL) + "always_on=true\n";
+        rig.configure("", &[alpha, workspace("beta", true, CAL)]);
+        rig.signal("-HUP");
+    };
+    change(false);
+    wait_for("alpha to stop", || rig.containers().is_empty());
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(rig.containers().is_empty(), "it started without access");
+    change(true);
+    wait_for("alpha to start again", || only_alpha(&rig));
+    rig.signal("-TERM");
+    assert!(rig.controller.take().unwrap().wait().unwrap().success());
+    assert!(rig.containers().is_empty());
+}
+
+#[test]
+fn idle_workers_retire_but_active_calls_finish() {
+    let rig = Rig::two("idle_timeout_ms=500");
+    let mut a = rig.connect("alpha");
+    assert_eq!(data(&a.events())["status"], 200);
     wait_for("idle retirement", || rig.containers().is_empty());
 
-    // An active call outlives the idle timeout.
     let r = a.scenario("sleep", json!({"ms": 900}));
     assert_eq!(data(&r)["slept"], true);
 }
@@ -269,8 +338,9 @@ fn a_restart_after_a_crash_removes_leftover_workers() {
     let mut rig = Rig::two("");
     fs::write(rig.dir.join("stubborn"), "").unwrap();
     let mut c = rig.connect("alpha");
+    // A guest that is still starting would exit by itself after the crash.
+    assert_eq!(data(&c.events())["status"], 200);
     c.begin_scenario("sleep", json!({"ms": 30_000}));
-    wait_for("a worker", || rig.containers().len() == 1);
     // Belongs to another controller instance, so it must survive.
     let mut other = Command::new("sleep").arg("60").spawn().unwrap();
     let foreign = rig.dir.join("containers/other-worker");

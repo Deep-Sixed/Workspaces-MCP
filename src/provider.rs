@@ -140,6 +140,11 @@ impl Kind {
 }
 
 impl Operation {
+    pub fn host(&self) -> &'static str {
+        let rest = self.url.strip_prefix("https://").expect("url is https");
+        rest.split_once('/').expect("url has a path").0
+    }
+
     fn accepts(&self, params: &Map<String, Value>) -> bool {
         self.required.iter().all(|name| params.contains_key(*name))
             && params.iter().all(|(name, value)| {
@@ -216,6 +221,8 @@ pub fn encode(out: &mut String, text: &str) {
 pub enum Provider {
     Synthetic,
     Google(Box<Account>),
+    /// The worker calls Google itself, so there is nothing to ask for here.
+    Native,
 }
 
 impl Provider {
@@ -223,6 +230,7 @@ impl Provider {
         Ok(match workspace.provider {
             ProviderKind::Synthetic => Provider::Synthetic,
             ProviderKind::Google => Provider::Google(Box::new(Account::new(config, workspace)?)),
+            ProviderKind::Native => Provider::Native,
         })
     }
 
@@ -240,6 +248,7 @@ impl Provider {
         match self {
             Provider::Synthetic => synthetic(workspace, op, params),
             Provider::Google(account) => account.fetch(&op.request(params), permitted),
+            Provider::Native => (403, json!({"error": "forbidden"})),
         }
     }
 }

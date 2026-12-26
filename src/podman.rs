@@ -69,6 +69,8 @@ pub fn run_command(config: &Config, workspace: &str, image: &str, name: &str) ->
     c.arg(format!("--runtime={}", config.podman.runtime))
         .args(["run", "--rm", "--interactive", "--pull=never"])
         .arg(format!("--name={name}"))
+        // The extension derives its encryption key from the host name.
+        .arg(format!("--hostname={workspace}"))
         .arg(format!("--label={LABEL}={}", config.instance))
         .arg(format!("--label=io.workspaces-mcp.workspace={workspace}"))
         .args([
