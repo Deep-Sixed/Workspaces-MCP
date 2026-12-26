@@ -5,7 +5,10 @@ use serde::Deserialize;
 use serde_json::Value;
 use std::sync::OnceLock;
 
-const SOURCES: &[&str] = &[include_str!("../manifests/mock-1.json")];
+const SOURCES: &[&str] = &[
+    include_str!("../manifests/mock-1.json"),
+    include_str!("../manifests/google-workspace-0.0.8-089927e.json"),
+];
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -50,9 +53,14 @@ impl Tool {
 mod tests {
     #[test]
     fn manifests_only_name_known_operations() {
-        let m = super::find("mock", "1").unwrap();
-        for op in m.tools.iter().flat_map(|t| &t.operations) {
-            assert!(crate::provider::operation(op).is_some(), "{op}");
+        for (adapter, version) in [("mock", "1"), ("google-workspace", "0.0.8-089927e")] {
+            let m = super::find(adapter, version).unwrap();
+            for tool in &m.tools {
+                assert!(!tool.operations.is_empty(), "{}", tool.name);
+                for op in &tool.operations {
+                    assert!(crate::provider::operation(op).is_some(), "{op}");
+                }
+            }
         }
         assert!(super::find("mock", "2").is_none());
     }

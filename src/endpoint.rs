@@ -244,6 +244,8 @@ impl Session {
                 session
                     .controller
                     .call(session.workspace, &tool, &arguments, &cancel, &events);
+            // Before answering: the client may reuse the id at once.
+            session.calls.lock().unwrap().remove(&key);
             match outcome {
                 Ok(Value::Object(mut result)) => {
                     // Set by the controller, so a guest cannot claim another account.
@@ -258,7 +260,6 @@ impl Session {
                 Ok(_) => session.fail(&id, CallError::Unavailable("worker sent an invalid result")),
                 Err(e) => session.fail(&id, e),
             }
-            session.calls.lock().unwrap().remove(&key);
         });
     }
 }
