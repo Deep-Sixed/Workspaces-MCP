@@ -4,6 +4,10 @@
 !.env.example
 /workspaces.toml
 /credentials/
+credentials.json
+client_secret*.json
+token.json
+/evidence/
 /state/
 *.key
 *.pem
