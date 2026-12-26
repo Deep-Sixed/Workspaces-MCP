@@ -219,8 +219,11 @@ fn cancellation_is_silent_and_a_stalled_guest_is_removed() {
 fn a_disconnected_client_abandons_its_calls() {
     let rig = Rig::two("calls_per_worker=1\nmax_queued_calls=0");
     let mut c = rig.connect("alpha");
+    // Start the worker first. A call dropped while its worker is starting
+    // never reaches the guest, and the healthy worker is rightly kept.
+    assert_eq!(data(&c.events())["status"], 200);
     c.begin_scenario("hang", json!({}));
-    wait_for("a worker", || !rig.containers().is_empty());
+    std::thread::sleep(Duration::from_millis(500));
     drop(c);
     wait_for("the stalled worker to stop", || rig.containers().is_empty());
     assert_eq!(data(&rig.connect("alpha").events())["status"], 200);
