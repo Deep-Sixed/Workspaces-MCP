@@ -4,6 +4,7 @@
 //!
 //! State lives in `<directory of the invoked path>/containers`. Behavior can be
 //! changed by creating files named `fail-run`, `fail-rm` or `stubborn` there.
+//! `login-edit` is passed on to the mock worker.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -40,6 +41,9 @@ fn main() {
             let mut command = Command::new(args.last().unwrap());
             if flag("stubborn") {
                 command.env("MOCK_IGNORE_SHUTDOWN", "1");
+            }
+            if let Ok(edit) = fs::read_to_string(base.join("login-edit")) {
+                command.env("MOCK_LOGIN_EDIT", edit);
             }
             let mut child = command.spawn().unwrap();
             fs::write(&file, format!("{} {label}", child.id())).unwrap();

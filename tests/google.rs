@@ -304,6 +304,31 @@ fn a_slow_google_cannot_outlast_the_call_or_revocation() {
 }
 
 /// Runs `login` and returns it with the address it asks the user to open.
+fn start_login(rig: &Rig, client: Option<&PathBuf>) -> Child {
+    let mut login = Command::new(BIN);
+    login.args(["login", "alpha"]);
+    if let Some(client) = client {
+        login.arg("--client").arg(client);
+    }
+    login
+        .arg("--config")
+        .arg(rig.config())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap()
+}
+
+fn address(login: &mut Child) -> (BufReader<std::process::ChildStdout>, String) {
+    let mut out = BufReader::new(login.stdout.take().unwrap());
+    let mut url = String::new();
+    while !url.starts_with("https://") {
+        url.clear();
+        assert!(out.read_line(&mut url).unwrap() > 0);
+    }
+    (out, url.trim().to_owned())
+}
+
 fn begin_login(
     google: &Google,
     rig: &Rig,
@@ -311,22 +336,9 @@ fn begin_login(
     let client = google.dir.join("client.json");
     let file = json!({"installed": {"client_id": "test-client", "client_secret": "test-secret"}});
     fs::write(&client, file.to_string()).unwrap();
-    let mut login = Command::new(BIN)
-        .args(["login", "alpha", "--client"])
-        .arg(client)
-        .arg("--config")
-        .arg(rig.config())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut out = BufReader::new(login.stdout.take().unwrap());
-    let mut url = String::new();
-    while !url.starts_with("https://") {
-        url.clear();
-        assert!(out.read_line(&mut url).unwrap() > 0);
-    }
-    (login, out, url.trim().to_owned())
+    let mut login = start_login(rig, Some(&client));
+    let (out, url) = address(&mut login);
+    (login, out, url)
 }
 
 fn parameter<'a>(url: &'a str, name: &str) -> &'a str {
@@ -338,6 +350,10 @@ fn parameter<'a>(url: &'a str, name: &str) -> &'a str {
 /// Plays the browser following Google's redirect.
 fn redirect(url: &str, query: &str) -> String {
     let port = parameter(url, "redirect_uri").rsplit("%3A").next().unwrap();
+    visit(port, query)
+}
+
+fn visit(port: &str, query: &str) -> String {
     let mut stream = TcpStream::connect(format!("127.0.0.1:{port}")).unwrap();
     write!(stream, "GET /?{query} HTTP/1.1\r\nhost: x\r\n\r\n").unwrap();
     let mut answer = String::new();
@@ -413,4 +429,150 @@ fn a_refused_or_incomplete_login_keeps_the_old_file() {
         assert!(!login.wait().unwrap().success(), "{case}");
         assert_eq!(fs::read(google.login_file("alpha")).unwrap(), before);
     }
+}
+
+/// Workspaces that use the Gemini extension's login.
+fn extension_rig(google: &Google, alpha: &str) -> Rig {
+    let extension = |id: &str, operations: &str| {
+        google
+            .workspace(id, operations)
+            .replace("provider=", "login='gemini-extension'\nprovider=")
+    };
+    for (workspace, account) in [("alpha", "alice"), ("beta", "bob")] {
+        let login = json!({
+            "type": "gemini_extension", "refresh_token": format!("extension-{account}"),
+        });
+        fs::write(google.login_file(workspace), login.to_string()).unwrap();
+    }
+    Rig::new(
+        "",
+        &[
+            google.settings(),
+            extension("alpha", alpha),
+            extension("beta", CAL),
+        ],
+    )
+}
+
+/// Plays the extension's service, which redirects the browser with tokens.
+fn extension_redirect(url: &str, account: &str, scope: &str) -> String {
+    use base64::prelude::*;
+    let state = parameter(url, "state")
+        .replace("%3D", "=")
+        .replace("%2B", "+")
+        .replace("%2F", "/");
+    let state: Value = serde_json::from_slice(&BASE64_STANDARD.decode(state).unwrap()).unwrap();
+    let port = state["uri"].as_str().unwrap().rsplit(':').next().unwrap();
+    let port = port.strip_suffix("/oauth2callback").unwrap();
+    let csrf = state["csrf"].as_str().unwrap();
+    let tokens = format!(
+        "access_token=access-{account}-0&refresh_token=extension-{account}&scope={scope}&token_type=Bearer&expiry_date=1"
+    );
+    assert!(visit(port, &format!("{tokens}&state=wrong")).starts_with("HTTP/1.1 404"));
+    visit(port, &format!("{tokens}&state={csrf}"))
+}
+
+const CALENDAR_SCOPE: &str = "https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fcalendar.readonly";
+const GMAIL_SCOPE: &str = "https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fgmail.readonly";
+
+#[test]
+fn extension_logins_keep_accounts_apart_and_are_refreshed() {
+    let google = Google::start();
+    let rig = extension_rig(&google, CAL);
+    let (mut a, mut b) = (rig.connect("alpha"), rig.connect("beta"));
+    let summary = |r: &Value| data(r)["body"]["items"][0]["summary"].clone();
+    for _ in 0..2 {
+        assert_eq!(summary(&a.events()), "Event of alice");
+        assert_eq!(summary(&b.events()), "Event of bob");
+    }
+    assert_eq!(google.count("extension alice"), 1, "tokens are reused");
+    google.set("expire", "");
+    assert_eq!(status(&a.events()), 200);
+    assert_eq!(google.count("extension alice"), 2);
+    google.set("revoked", "");
+    google.set("expire", "");
+    assert!(error(&a.events()).contains("sign in again"));
+
+    // A login of the other kind must not be sent to either service.
+    google.unset("revoked");
+    google.sign_in("beta", "bob");
+    assert!(error(&b.events()).contains("no usable Google login"));
+    assert_eq!(google.count("refresh_token"), 0);
+}
+
+#[test]
+fn the_extension_login_needs_only_a_browser() {
+    let google = Google::start();
+    let rig = extension_rig(&google, BOTH);
+    fs::remove_file(google.login_file("alpha")).unwrap();
+    let mut login = start_login(&rig, None);
+    let (mut out, url) = address(&mut login);
+    assert!(rig.containers().is_empty(), "the guest is gone already");
+    let run = fs::read_to_string(rig.dir.join("last-run")).unwrap();
+    assert!(run.contains("--network=none") && run.contains("-login-"));
+
+    let both = format!("{CALENDAR_SCOPE}+{GMAIL_SCOPE}");
+    assert!(extension_redirect(&url, "erin", &both).starts_with("HTTP/1.1 200"));
+    assert!(login.wait().unwrap().success());
+    let mut rest = String::new();
+    out.read_to_string(&mut rest).unwrap();
+    assert!(
+        rest.contains("alpha is signed in as erin@example.test"),
+        "{rest}"
+    );
+    assert!(!rest.contains("extension-") && !rest.contains("access-"));
+    let mode = fs::metadata(google.login_file("alpha")).unwrap();
+    assert_eq!(mode.permissions().mode() & 0o777, 0o600);
+    let r = rig.connect("alpha").events();
+    assert_eq!(
+        data(&r)["body"]["items"][0]["summary"],
+        "Event of erin",
+        "{r}"
+    );
+}
+
+#[test]
+fn a_bad_extension_login_keeps_the_old_file() {
+    let google = Google::start();
+    let rig = extension_rig(&google, CAL);
+    let before = fs::read(google.login_file("alpha")).unwrap();
+    let unchanged = || assert_eq!(fs::read(google.login_file("alpha")).unwrap(), before);
+    let error = |mut login: Child| {
+        assert!(!login.wait().unwrap().success());
+        let mut text = String::new();
+        login
+            .stderr
+            .take()
+            .unwrap()
+            .read_to_string(&mut text)
+            .unwrap();
+        text
+    };
+    for (scope, reason) in [
+        (GMAIL_SCOPE.to_owned(), "access was not granted"),
+        (format!("{CALENDAR_SCOPE}%20{GMAIL_SCOPE}"), "more access"),
+    ] {
+        let mut login = start_login(&rig, None);
+        let (_out, url) = address(&mut login);
+        extension_redirect(&url, "erin", &scope);
+        assert!(error(login).contains(reason));
+        unchanged();
+    }
+    // The guest builds the address, so a compromised one could ask for more.
+    for edit in [
+        "calendar.readonly calendar",
+        "accounts.google.com accounts.example.com",
+    ] {
+        fs::write(rig.dir.join("login-edit"), edit).unwrap();
+        let mut login = start_login(&rig, None);
+        let mut out = String::new();
+        let mut stdout = login.stdout.take().unwrap();
+        stdout.read_to_string(&mut out).unwrap();
+        assert!(out.is_empty(), "a bad address was shown: {out}");
+        assert!(error(login).contains("does not allow"));
+        unchanged();
+        assert!(rig.containers().is_empty());
+    }
+    let client = google.dir.join("client.json");
+    assert!(error(start_login(&rig, Some(&client))).contains("extension's client"));
 }

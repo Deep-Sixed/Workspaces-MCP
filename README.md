@@ -89,7 +89,7 @@ podman build -t localhost/workspaces-mcp-google:0.0.8-089927e -f workers/google-
 python3 scripts/check_google_worker.py
 ```
 
-Add `--fake-google target/release/examples/fake_google` to also exercise sign-in and TLS, after building it with `cargo build --release --examples`.
+Add `--fake-google target/release/examples/fake_google` to also exercise both sign-in methods and TLS, after building it with `cargo build --release --examples`.
 
 See [how the controller works](docs/controller.md) for its structure, limits and dependencies.
 

@@ -1,7 +1,7 @@
 //! Google access for one workspace. Refresh tokens stay in a private file,
 //! access tokens stay in this process, and neither is ever sent to a guest.
 
-use crate::config::{Config, Workspace};
+use crate::config::{Config, LoginKind, Workspace};
 use crate::provider::Request;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -12,7 +12,7 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use ureq::http::{Response, Uri};
 use ureq::tls::{PemItem, RootCerts, TlsConfig, parse_pem};
 use ureq::unversioned::resolver::{ResolvedSocketAddrs, Resolver};
@@ -20,20 +20,28 @@ use ureq::unversioned::transport::{DefaultConnector, NextTimeout};
 use ureq::{Agent, Body};
 
 const TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
+/// The Gemini Workspace extension's token service. It holds the secret of the
+/// extension's OAuth client, so every login and refresh passes through it.
+pub const EXTENSION_URL: &str = "https://google-workspace-extension.geminicli.com";
 const MAX_FILE_BYTES: u64 = 16 * 1024;
 const MAX_TOKEN_RESPONSE: u64 = 64 * 1024;
 const MAX_REQUEST_TIME: Duration = Duration::from_secs(30);
+const MAX_TOKEN_LIFETIME: Duration = Duration::from_secs(86_400);
 /// Replace an access token this long before it expires.
 const EXPIRY_MARGIN: Duration = Duration::from_secs(60);
 
-/// Google's `authorized_user` file format, which gcloud also writes.
 #[derive(Clone, PartialEq, Deserialize, serde::Serialize)]
-pub struct Credentials {
-    #[serde(rename = "type")]
-    pub kind: String,
-    pub client_id: String,
-    pub client_secret: String,
-    pub refresh_token: String,
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Credentials {
+    /// Google's own file format, which gcloud also writes.
+    AuthorizedUser {
+        client_id: String,
+        client_secret: String,
+        refresh_token: String,
+    },
+    GeminiExtension {
+        refresh_token: String,
+    },
 }
 
 /// A status and message that are safe to show the guest.
@@ -61,6 +69,7 @@ struct AccessToken {
 pub struct Account {
     workspace: String,
     file: PathBuf,
+    login: LoginKind,
     agent: Agent,
     token: Mutex<Option<AccessToken>>,
     active: AtomicUsize,
@@ -118,8 +127,9 @@ pub fn agent(config: &Config) -> Result<Agent, String> {
 }
 
 impl Credentials {
-    /// Refuses files that other users could read or replace.
-    pub fn load(path: &Path) -> Result<Self, String> {
+    /// Refuses files that other users could read or replace, and logins of the
+    /// other kind, which must not reach a service they were not made for.
+    pub fn load(path: &Path, expected: LoginKind) -> Result<Self, String> {
         let file = OpenOptions::new()
             .read(true)
             .custom_flags(0o4000) // O_NONBLOCK: opening a FIFO must not hang.
@@ -135,10 +145,50 @@ impl Credentials {
         // The parse error could quote the file, so it is not repeated.
         let found: Credentials = serde_json::from_slice(&read_bounded(file)?)
             .map_err(|_| format!("{} is not a Google login", path.display()))?;
-        if found.kind != "authorized_user" {
-            return Err(format!("{} is not a Google login", path.display()));
+        let kind = match found {
+            Self::AuthorizedUser { .. } => LoginKind::OwnClient,
+            Self::GeminiExtension { .. } => LoginKind::GeminiExtension,
+        };
+        if kind != expected {
+            return Err(format!("{} holds another kind of login", path.display()));
         }
         Ok(found)
+    }
+
+    /// A new access token and how long it lasts.
+    fn refresh(&self, agent: &Agent) -> Result<(String, Duration), Refusal> {
+        let (answer, lifetime) = match self {
+            Self::AuthorizedUser {
+                client_id,
+                client_secret,
+                refresh_token,
+            } => {
+                let answer = request_token(
+                    agent,
+                    &[
+                        ("grant_type", "refresh_token"),
+                        ("client_id", client_id),
+                        ("client_secret", client_secret),
+                        ("refresh_token", refresh_token),
+                    ],
+                )?;
+                let lifetime = Duration::from_secs(answer["expires_in"].as_u64().unwrap_or(0));
+                (answer, lifetime)
+            }
+            Self::GeminiExtension { refresh_token } => {
+                let response = agent
+                    .post(format!("{EXTENSION_URL}/refreshToken"))
+                    .content_type("application/json")
+                    .send(json!({"refresh_token": refresh_token}).to_string());
+                let answer = token_answer(response)?;
+                // This service sends a point in time instead of a duration.
+                let expires = Duration::from_millis(answer["expiry_date"].as_u64().unwrap_or(0));
+                let now = SystemTime::now().duration_since(UNIX_EPOCH);
+                (answer, expires.saturating_sub(now.unwrap_or(Duration::MAX)))
+            }
+        };
+        let value = answer["access_token"].as_str().ok_or(BAD_RESPONSE)?;
+        Ok((value.to_owned(), lifetime.min(MAX_TOKEN_LIFETIME)))
     }
 }
 
@@ -164,10 +214,11 @@ fn read_json(response: &mut Response<Body>, max: u64) -> Result<Value, Refusal> 
 
 /// Ask Google's token endpoint. Used for sign-in and for refreshing.
 pub fn request_token(agent: &Agent, form: &[(&str, &str)]) -> Result<Value, Refusal> {
-    let mut response = agent
-        .post(TOKEN_URL)
-        .send_form(form.iter().copied())
-        .map_err(|_| UNREACHABLE)?;
+    token_answer(agent.post(TOKEN_URL).send_form(form.iter().copied()))
+}
+
+fn token_answer(response: Result<Response<Body>, ureq::Error>) -> Result<Value, Refusal> {
+    let mut response = response.map_err(|_| UNREACHABLE)?;
     let status = response.status().as_u16();
     let body = read_json(&mut response, MAX_TOKEN_RESPONSE);
     match status {
@@ -178,11 +229,38 @@ pub fn request_token(agent: &Agent, form: &[(&str, &str)]) -> Result<Value, Refu
     }
 }
 
+/// The address of the account an access token belongs to.
+pub fn identify(agent: &Agent, token: &str, calendar: bool) -> Result<String, Refusal> {
+    let (url, field) = if calendar {
+        (
+            "https://www.googleapis.com/calendar/v3/calendars/primary",
+            "id",
+        )
+    } else {
+        (
+            "https://gmail.googleapis.com/gmail/v1/users/me/profile",
+            "emailAddress",
+        )
+    };
+    let mut response = agent
+        .get(url)
+        .header("authorization", format!("Bearer {token}"))
+        .call()
+        .map_err(|_| UNREACHABLE)?;
+    if response.status() != 200 {
+        return Err(LOGIN_REFUSED);
+    }
+    let answer = read_json(&mut response, MAX_TOKEN_RESPONSE)?;
+    let address = answer[field].as_str().ok_or(BAD_RESPONSE)?;
+    Ok(address.escape_debug().to_string())
+}
+
 impl Account {
     pub fn new(config: &Config, workspace: &Workspace) -> Result<Self, String> {
         Ok(Self {
             workspace: workspace.id.clone(),
             file: workspace.credentials.clone().expect("checked on load"),
+            login: workspace.login_kind(),
             agent: agent(config)?,
             token: Mutex::new(None),
             active: AtomicUsize::new(0),
@@ -196,7 +274,7 @@ impl Account {
     fn access_token(&self, rejected: Option<&str>) -> Result<String, Refusal> {
         let mut cached = self.token.lock().unwrap();
         // Read every time, so removing or replacing the file applies at once.
-        let credentials = Credentials::load(&self.file).map_err(|e| {
+        let credentials = Credentials::load(&self.file, self.login).map_err(|e| {
             crate::log(&format!("workspace {}: {e}", self.workspace));
             *cached = None;
             NO_LOGIN
@@ -210,26 +288,17 @@ impl Account {
         }
         *cached = None;
         let asked = Instant::now();
-        let answer = request_token(
-            &self.agent,
-            &[
-                ("grant_type", "refresh_token"),
-                ("client_id", &credentials.client_id),
-                ("client_secret", &credentials.client_secret),
-                ("refresh_token", &credentials.refresh_token),
-            ],
-        )
-        .inspect_err(|(_, reason)| {
-            crate::log(&format!("workspace {}: {reason}", self.workspace))
-        })?;
-        let value = answer["access_token"].as_str().ok_or(BAD_RESPONSE)?;
-        let lifetime = Duration::from_secs(answer["expires_in"].as_u64().unwrap_or(0).min(86_400));
+        let (value, lifetime) = credentials
+            .refresh(&self.agent)
+            .inspect_err(|(_, reason)| {
+                crate::log(&format!("workspace {}: {reason}", self.workspace))
+            })?;
         *cached = Some(AccessToken {
-            value: value.to_owned(),
+            value: value.clone(),
             expires: asked + lifetime.saturating_sub(EXPIRY_MARGIN),
             credentials,
         });
-        Ok(value.to_owned())
+        Ok(value)
     }
 
     pub fn fetch(&self, request: &Request, permitted: &dyn Fn() -> bool) -> (u16, Value) {

@@ -45,3 +45,4 @@ operations = ["calendar.events.list", "gmail.messages.list"]
 # command. Keep the file outside this repository.
 # provider = "google"
 # credentials = "/home/user/.config/workspaces-mcp/gamma.json"
+# login = "own-client"  # "gemini-extension" is only for tests; see docs/controller.md
