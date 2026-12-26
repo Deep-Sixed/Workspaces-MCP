@@ -10,7 +10,7 @@ An assistant can read two calendars in parallel while keeping each response asso
 
 ## Lightweight Rust controller
 
-The controller must ship as one native Rust executable. It starts workers only for authorized calls and retires them after use. Tool discovery must work without starting a microVM.
+The controller must ship as one native Rust executable. It starts workers only for authorized calls and retires them after use. Tool discovery must work without starting a microVM, including on first launch: tool schemas come from reviewed manifests shipped with the controller.
 
 Initial engineering targets follow RunnerPool's controller budget. Measurements are pending.
 
@@ -33,7 +33,7 @@ Measure provider runtimes and microVMs separately so the full cost of each activ
 
 ## First validation
 
-1. Run two disposable workers with synthetic identities. Verify separate guest kernels, isolated scratch space, clean JSON-RPC output and teardown after cancellation.
+1. Run two disposable workers with synthetic identities. Verify separate guest kernels, isolated scratch space, clean JSON-RPC output and teardown after cancellation. Kill the controller during an active call, restart it and verify that it removes the leftover workers.
 2. Test concurrent routing, denied account switches and revocation with mock credentials. Check logs and storage for residue.
 3. After both checks pass, demonstrate two independently authorized Google accounts with read-only access.
 
