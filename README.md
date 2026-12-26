@@ -38,3 +38,5 @@ Measure provider runtimes and microVMs separately so the full cost of each activ
 3. After both checks pass, demonstrate two independently authorized Google accounts with read-only access.
 
 Measure time to the first successful tool response and peak memory per active workspace. Record failures and repeat the affected group before advancing.
+
+See the [worker transport decision and synthetic acceptance criteria](docs/worker-transport.md).
