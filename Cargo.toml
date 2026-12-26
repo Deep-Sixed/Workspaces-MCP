@@ -1,0 +1,22 @@
+[package]
+name = "workspaces-mcp"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+description = "Isolated per-account MCP endpoints behind one native controller"
+publish = false
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
+signal-hook = { version = "0.4", default-features = false, features = ["iterator"] }
+toml = { version = "1", default-features = false, features = ["parse", "serde", "std"] }
+
+# A panic must not leave a half-working policy process. The next start removes
+# any workers that an aborted controller left behind.
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = "s"
+panic = "abort"
+strip = true
