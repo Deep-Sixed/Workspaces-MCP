@@ -2,7 +2,7 @@
 
 Workspaces MCP aims to let an assistant use several Google accounts at once, with a separate MCP endpoint and isolated worker for each account.
 
-**Synthetic stage.** The Rust controller runs with mock workers and made-up data. There is no Google integration yet, and no real credentials should be used.
+**Synthetic stage.** The Rust controller runs the unmodified Google Workspace MCP server in isolated workers, but answers its requests with made-up data. Nothing connects to Google yet, and no real credentials should be used.
 
 ## First use case
 
@@ -28,7 +28,7 @@ Measure provider runtimes and microVMs separately so the full cost of each activ
 
 - Bind each endpoint to one account and capability profile. Check authorization on every call, including calls made after tool discovery.
 - Serve approved tool schemas without launching workers. Start a disposable Podman microVM using krun on the first authorized call and retire it after idle sessions drain.
-- Keep all Google credentials on the host. A worker names an approved operation over its pipe and the controller performs it. Validate that the Google adapter works this way before connecting live accounts.
+- Keep all Google credentials on the host. A worker names an approved operation over its pipe and the controller performs it. The [Google worker](docs/google-worker.md) runs this way without a fork.
 - Use MCP over stdio inside each worker. Clients reach an endpoint through its private Unix socket or the `connect` command. Evaluate Streamable HTTP for gateway integration.
 
 ## Try the controller
@@ -77,6 +77,16 @@ python3 scripts/check_microvm.py --image localhost/workspaces-mcp-mock:1
 
 ```bash
 python3 scripts/measure_idle.py --image localhost/workspaces-mcp-mock:1
+```
+
+Build the Google worker image and run it with synthetic data. The build downloads the pinned server from GitHub and its packages from npm:
+
+```bash
+podman build -t localhost/workspaces-mcp-google:0.0.8-089927e -f workers/google-workspace/Containerfile .
+```
+
+```bash
+python3 scripts/check_google_worker.py
 ```
 
 See [how the controller works](docs/controller.md) for its structure, limits and dependencies.

@@ -15,7 +15,7 @@ Every line is `{"channel": ..., "id": <integer>, "payload": {...}}`. Unknown or 
 
 | Channel | Direction | Payload |
 |---|---|---|
-| `control`, id 0 | to guest | `{"type": "init", "protocol": 1, "lease": "..."}` first, `{"type": "shutdown"}` last |
+| `control`, id 0 | to guest | `{"type": "init", "protocol": 1, "lease": "...", "max_frame": <bytes>}` first, `{"type": "shutdown"}` last |
 | `control`, id 0 | to controller | `{"ready": 1}`, once |
 | `mcp` | to guest | A JSON-RPC `tools/call` request whose id equals the envelope id, or `notifications/cancelled` |
 | `mcp` | to controller | One JSON-RPC response for each request, including cancelled ones |
@@ -28,7 +28,7 @@ A bad frame closes the worker and fails its calls. A refused operation returns 4
 
 ## Synthetic acceptance
 
-G3 requires concurrent workers with overlapping calls and proxy requests, successful in-policy requests, rejection of foreign, invalid and revoked leases and forbidden operations, exact stdout framing through EOF, and blocked direct external IPv4 and IPv6 access with a working host control. Exercise private routes too. A successful mock does not certify a Google adapter.
+G3 requires concurrent workers with overlapping calls and proxy requests, successful in-policy requests, rejection of foreign, invalid and revoked leases and forbidden operations, exact stdout framing through EOF, and blocked direct external IPv4 and IPv6 access with a working host control. Exercise private routes too. A successful mock does not certify a Google adapter; see [the Google worker](google-worker.md).
 
 G4 requires cooperative cancellation and a stalled worker with bounded forced cleanup. Check owned containers, VM and helper PIDs, mounts, scratch and runtime paths. Record escalation separately from graceful exits.
 

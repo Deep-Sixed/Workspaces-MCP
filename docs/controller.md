@@ -10,7 +10,7 @@ One process runs everything on the host. It uses threads and blocking I/O, with 
 | `src/controller.rs` | Authorization, queueing, worker lifecycle |
 | `src/worker.rs` | One worker's pipes, calls and provider requests |
 | `src/podman.rs` | Container options, removal and leftover cleanup |
-| `src/provider.rs` | The fixed table of provider operations, mock only |
+| `src/provider.rs` | The fixed table of provider operations, synthetic data only |
 | `src/manifest.rs` | Reviewed tool schemas compiled into the executable |
 
 ## Access

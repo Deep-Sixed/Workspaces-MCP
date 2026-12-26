@@ -27,3 +27,13 @@ adapter = "mock"
 adapter_version = "1"
 image = "localhost/workspaces-mcp-mock:1"
 operations = ["calendar.events.list", "gmail.messages.list"]
+
+# The Google Workspace server, still with synthetic data. It starts
+# much faster with worker_memory_mib = 512; see docs/google-worker.md.
+# [[workspace]]
+# id = "gamma"
+# enabled = true
+# adapter = "google-workspace"
+# adapter_version = "0.0.8-089927e"
+# image = "localhost/workspaces-mcp-google:0.0.8-089927e"
+# operations = ["calendar.calendarList.list", "calendar.events.list", "calendar.events.get", "calendar.freebusy.query"]
