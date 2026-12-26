@@ -69,6 +69,10 @@ pub fn run_command(config: &Config, workspace: &str, image: &str, name: &str) ->
             "--cap-drop=all",
             "--security-opt=no-new-privileges",
             "--pids-limit=256",
+            // The microVM process needs the host user's kvm group to open
+            // /dev/kvm. Podman drops supplementary groups by default. The
+            // guest runs its own kernel and does not gain these groups.
+            "--group-add=keep-groups",
             // Worker stdout carries account data. Podman must not log it.
             "--log-driver=none",
         ])

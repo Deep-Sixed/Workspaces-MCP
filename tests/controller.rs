@@ -628,6 +628,7 @@ fn workers_get_isolation_options_and_logs_hold_no_secrets() {
         "--cap-drop=all",
         "--log-driver=none",
         "--http-proxy=false",
+        "--group-add=keep-groups",
     ] {
         assert!(run.lines().any(|l| l == option), "missing {option}");
     }
