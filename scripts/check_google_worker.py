@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Run the Google Workspace worker image behind the controller.
 
-Provider data is synthetic and no credentials are involved. Two workspaces run
-at once, and one of them may not use Gmail. Reports time to the first tool
+Provider data is synthetic and no real credentials are involved. With
+--fake-google the controller also signs in and makes its requests over TLS. Two
+workspaces run at once, and one of them may not use Gmail. Reports time to the first tool
 response and the peak memory of each worker.
 """
 
@@ -16,7 +17,7 @@ import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
 
-from measure_idle import Client, output, output_or
+from measure_idle import Client, FakeGoogle, output, output_or
 
 VERSION = "0.0.8-089927e"
 CALENDAR = [
@@ -32,6 +33,7 @@ def main():
     p.add_argument("--runtime", default="krun")
     p.add_argument("--memory", type=int, default=512, help="worker memory limit in MiB")
     p.add_argument("--image", default=f"localhost/workspaces-mcp-google:{VERSION}")
+    p.add_argument("--fake-google", help="fake_google binary, built from examples/")
     a = p.parse_args()
 
     root = pathlib.Path(tempfile.mkdtemp(prefix="wsmcp-google-"))
@@ -40,10 +42,13 @@ def main():
     text = f"instance = '{instance}'\nruntime_dir = '{root}/run'\n"
     text += f"[limits]\nworker_memory_mib = {a.memory}\n"
     text += f"[podman]\npath = '{a.podman}'\nruntime = '{a.runtime}'\n"
+    google = FakeGoogle(a.fake_google, root, ("alpha", "beta")) if a.fake_google else None
+    text += google.settings if google else ""
     for ws, operations in (("alpha", CALENDAR + GMAIL), ("beta", CALENDAR)):
+        provider = google.provider(ws) if google else "provider = 'synthetic'\n"
         text += (
             f"[[workspace]]\nid = '{ws}'\nenabled = true\nadapter = 'google-workspace'\n"
-            f"adapter_version = '{VERSION}'\nimage = '{a.image}'\noperations = {json.dumps(operations)}\n"
+            f"adapter_version = '{VERSION}'\nimage = '{a.image}'\n{provider}operations = {json.dumps(operations)}\n"
         )
     config.write_text(text)
     config.chmod(0o600)
@@ -119,6 +124,19 @@ def main():
             and all(n.startswith("calendar_") for n in shown)
             and json.loads(beta.reader.readline())["error"]["code"] == -32602
         )
+        if google:
+            (google.root / "status").write_text("404")
+            failed = tool(alpha, "calendar_listEvents", calendarId="missing@example.test")
+            (google.root / "status").unlink()
+            (google.root / "beta.json").unlink()
+            signed_out = tool(beta, "calendar_list")
+            report["error_texts"] = [failed, signed_out]
+            checks["provider_errors_reach_the_client"] = (
+                "fake failure for alpha" in failed and "no usable Google login" in signed_out
+            )
+            checks["one_request_per_provider_error"] = (
+                (google.root / "requests").read_text().count("missing%40example.test") == 1
+            )
         names = workers()
         checks["one_worker_each"] = len(names) == 2
         report["peak_worker_memory_bytes"] = [peak_memory(n) for n in names]
@@ -130,6 +148,8 @@ def main():
         if controller.poll() is None:
             controller.terminate()
             controller.wait(90)
+        if google:
+            google.stop()
     print(json.dumps(report, indent=2))
     sys.exit(0 if all(checks.values()) else "some checks failed:\n" + log.read_text())
 

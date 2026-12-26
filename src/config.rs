@@ -4,6 +4,7 @@
 use serde::Deserialize;
 use std::collections::HashSet;
 use std::io::Read;
+use std::net::SocketAddr;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -22,6 +23,8 @@ pub struct Config {
     pub limits: Limits,
     #[serde(default)]
     pub podman: Podman,
+    #[serde(default)]
+    pub google: Google,
     #[serde(rename = "workspace")]
     pub workspaces: Vec<Workspace>,
 }
@@ -35,9 +38,29 @@ pub struct Workspace {
     pub adapter: String,
     pub adapter_version: String,
     pub image: String,
+    pub provider: ProviderKind,
+    /// The account's Google login, written by the `login` command.
+    pub credentials: Option<PathBuf>,
     /// Provider operations this workspace may use. Empty means none.
     #[serde(default)]
     pub operations: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ProviderKind {
+    /// Made-up data. No network and no credentials.
+    Synthetic,
+    Google,
+}
+
+/// Test settings. They send every Google request to a fake server on this
+/// machine that presents a certificate from the given authority.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Google {
+    pub test_server: Option<SocketAddr>,
+    pub test_ca: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -181,7 +204,18 @@ impl Config {
                 "configure between 1 and {MAX_WORKSPACES} workspaces"
             ));
         }
+        if self.google.test_server.is_some() != self.google.test_ca.is_some() {
+            return Err("google.test_server and google.test_ca must be set together".into());
+        }
+        if self
+            .google
+            .test_server
+            .is_some_and(|a| !a.ip().is_loopback())
+        {
+            return Err("google.test_server must be a loopback address".into());
+        }
         let mut seen = HashSet::new();
+        let mut logins = HashSet::new();
         for ws in &self.workspaces {
             if !valid_name(&ws.id) {
                 return Err(
@@ -193,6 +227,26 @@ impl Config {
             }
             if ws.image.is_empty() || ws.image.starts_with('-') {
                 return Err(format!("workspace {} has an invalid image", ws.id));
+            }
+            match (ws.provider, &ws.credentials) {
+                (ProviderKind::Synthetic, None) => {}
+                (ProviderKind::Google, Some(path)) if path.is_absolute() => {
+                    if !logins.insert(path) {
+                        return Err(format!("workspace {} shares its credentials file", ws.id));
+                    }
+                }
+                (ProviderKind::Synthetic, Some(_)) => {
+                    return Err(format!(
+                        "workspace {} has credentials but a synthetic provider",
+                        ws.id
+                    ));
+                }
+                (ProviderKind::Google, _) => {
+                    return Err(format!(
+                        "workspace {} needs an absolute credentials path",
+                        ws.id
+                    ));
+                }
             }
             for op in &ws.operations {
                 if crate::provider::operation(op).is_none() {
@@ -211,6 +265,8 @@ impl Workspace {
             && self.adapter == other.adapter
             && self.adapter_version == other.adapter_version
             && self.image == other.image
+            && self.provider == other.provider
+            && self.credentials == other.credentials
     }
 }
 
@@ -220,7 +276,7 @@ mod tests {
 
     fn parse(extra: &str, ws: &str) -> Result<Config, String> {
         let text = format!(
-            "instance='t'\nruntime_dir='/run/t'\n{extra}\n[[workspace]]\nid='a'\nadapter='mock'\nadapter_version='1'\nimage='i'\n{ws}"
+            "instance='t'\nruntime_dir='/run/t'\n{extra}\n[[workspace]]\nid='a'\nadapter='mock'\nadapter_version='1'\nimage='i'\nprovider='synthetic'\n{ws}"
         );
         let c: Config = toml::from_str(&text).map_err(|e| e.message().to_string())?;
         c.validate().map(|()| c)
@@ -241,10 +297,28 @@ mod tests {
         assert!(
             parse(
                 "",
-                "[[workspace]]\nid='a'\nadapter='m'\nadapter_version='1'\nimage='i'"
+                "[[workspace]]\nid='a'\nadapter='m'\nadapter_version='1'\nimage='i'\nprovider='synthetic'"
             )
             .is_err()
         );
+        assert!(parse("", "credentials='/x'").is_err());
+        let google = |extra: &str, credentials: &str| {
+            let text = format!(
+                "instance='t'\nruntime_dir='/run/t'\n{extra}\n[[workspace]]\nid='a'\nadapter='mock'\nadapter_version='1'\nimage='i'\nprovider='google'\n{credentials}"
+            );
+            toml::from_str::<Config>(&text)
+                .map_err(|e| e.to_string())
+                .and_then(|c| c.validate())
+        };
+        assert!(google("", "credentials='/x'").is_ok());
+        assert!(google("", "").is_err());
+        assert!(google("", "credentials='x'").is_err());
+        let test = |addr: &str| format!("[google]\ntest_server='{addr}'\ntest_ca='/ca'");
+        assert!(google(&test("127.0.0.1:1"), "credentials='/x'").is_ok());
+        assert!(google(&test("192.0.2.1:1"), "credentials='/x'").is_err());
+        assert!(google("[google]\ntest_server='127.0.0.1:1'", "credentials='/x'").is_err());
+        let second = "credentials='/x'\n[[workspace]]\nid='b'\nadapter='mock'\nadapter_version='1'\nimage='i'\nprovider='google'\ncredentials='/x'";
+        assert!(google("", second).is_err());
         for bad in ["", "../x", "A", "-a", "a/b"] {
             assert!(!valid_name(bad), "{bad}");
         }

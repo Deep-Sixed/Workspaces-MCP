@@ -1,6 +1,6 @@
 # Google worker
 
-The worker runs [gemini-cli-extensions/workspace](https://github.com/gemini-cli-extensions/workspace) at commit `089927e` with no source changes. `workers/google-workspace/shim.js` connects it to the [worker protocol](worker-transport.md). Provider data is still synthetic.
+The worker runs [gemini-cli-extensions/workspace](https://github.com/gemini-cli-extensions/workspace) at commit `089927e` with no source changes. `workers/google-workspace/shim.js` connects it to the [worker protocol](worker-transport.md). Provider data is synthetic or comes from Google, as [the workspace is configured](controller.md#google).
 
 ## How it fits without a fork
 
@@ -45,4 +45,4 @@ Set `worker_memory_mib = 512`. The server also works with the default 256 MiB, b
 
 ## Before real accounts
 
-Not built yet: token storage and refresh on the host, TLS requests from the controller to Google, fixed URLs for each operation, and bounds on real responses.
+Google access has only been tested against a fake server. Real response shapes, sizes, rate limits and the sign-in pages are untested, and so is the connection to Google itself. A response is limited to 1 MiB by default, which a message with large inline content can exceed; that call then fails with a clear error.

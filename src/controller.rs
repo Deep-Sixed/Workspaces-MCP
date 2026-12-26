@@ -7,6 +7,7 @@
 use crate::config::{Config, Workspace};
 use crate::manifest::{self, Manifest, Tool};
 use crate::podman;
+use crate::provider::Provider;
 use crate::worker::{Event, Worker, random_hex};
 use serde_json::{Map, Value};
 use std::path::PathBuf;
@@ -17,6 +18,7 @@ use std::time::{Duration, Instant};
 
 pub struct Controller {
     pub config: Config,
+    pub providers: Vec<Provider>,
     config_path: PathBuf,
     state: Mutex<State>,
     changed: Condvar,
@@ -79,7 +81,7 @@ impl CancelHandle {
 }
 
 impl Controller {
-    pub fn new(config: Config, config_path: PathBuf) -> Arc<Self> {
+    pub fn new(config: Config, providers: Vec<Provider>, config_path: PathBuf) -> Arc<Self> {
         let slots = config
             .workspaces
             .iter()
@@ -93,6 +95,7 @@ impl Controller {
             .collect();
         let controller = Arc::new(Self {
             config,
+            providers,
             config_path,
             state: Mutex::new(State {
                 slots,

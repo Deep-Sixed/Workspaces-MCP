@@ -2,7 +2,7 @@
 
 Workspaces MCP aims to let an assistant use several Google accounts at once, with a separate MCP endpoint and isolated worker for each account.
 
-**Synthetic stage.** The Rust controller runs the unmodified Google Workspace MCP server in isolated workers, but answers its requests with made-up data. Nothing connects to Google yet, and no real credentials should be used.
+**Synthetic stage.** The Rust controller runs the unmodified Google Workspace MCP server in isolated workers and can sign in to Google and make its requests. This has only been tested against a fake Google with made-up accounts. Do not connect a real account until the first validation below reaches step 3.
 
 ## First use case
 
@@ -88,6 +88,8 @@ podman build -t localhost/workspaces-mcp-google:0.0.8-089927e -f workers/google-
 ```bash
 python3 scripts/check_google_worker.py
 ```
+
+Add `--fake-google target/release/examples/fake_google` to also exercise sign-in and TLS, after building it with `cargo build --release --examples`.
 
 See [how the controller works](docs/controller.md) for its structure, limits and dependencies.
 

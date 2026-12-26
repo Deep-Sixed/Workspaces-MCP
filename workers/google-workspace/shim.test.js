@@ -147,7 +147,7 @@ test('a cancelled call is answered at once and makes no further requests', async
 
 test('a refusal reaches the client as an error', async () => {
   reset((id) => write('api_proxy', id, { status: 403, body: { error: 'forbidden' } }));
-  assert.match(text(await call('gmail_listLabels', {}).reply), /error/i);
+  assert.match(text(await call('gmail_listLabels', {}).reply), /forbidden/);
   assert.equal(requests.length, 1);
 });
 
