@@ -1,0 +1,29 @@
+# Copy to workspaces.toml, which Git ignores. This file is the live access
+# policy: replace it atomically and keep it writable only by its owner.
+instance = "example"
+runtime_dir = "/run/user/1000/workspaces-mcp"
+
+[podman]
+path = "podman"
+runtime = "krun"
+
+# Every limit has a default; see src/config.rs.
+[limits]
+max_workers = 2
+idle_timeout_ms = 60000
+
+[[workspace]]
+id = "alpha"
+enabled = true
+adapter = "mock"
+adapter_version = "1"
+image = "localhost/workspaces-mcp-mock:1"
+operations = ["calendar.events.list"]
+
+[[workspace]]
+id = "beta"
+enabled = true
+adapter = "mock"
+adapter_version = "1"
+image = "localhost/workspaces-mcp-mock:1"
+operations = ["calendar.events.list", "gmail.messages.list"]

@@ -1,0 +1,5 @@
+# Synthetic worker image. Build the static binary first:
+#   cargo build --release --example mock_worker --target x86_64-unknown-linux-musl
+FROM scratch
+COPY target/x86_64-unknown-linux-musl/release/examples/mock_worker /mock_worker
+ENTRYPOINT ["/mock_worker"]
