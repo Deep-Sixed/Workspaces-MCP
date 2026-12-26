@@ -245,6 +245,10 @@ impl Worker {
         self.native.as_ref().map(|n| n.session.generation.as_str())
     }
 
+    pub fn overslept(&self) -> bool {
+        self.native.as_ref().is_some_and(|n| n.session.overslept())
+    }
+
     pub fn signing_in(&self) -> bool {
         self.native.as_ref().is_some_and(|n| n.session.signing_in())
     }

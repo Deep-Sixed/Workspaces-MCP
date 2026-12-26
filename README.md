@@ -80,7 +80,7 @@ Run the tests, which need no Podman:
 cargo test
 ```
 
-On a host with Podman and krun, build the synthetic worker image and check real microVMs:
+On a host with Podman and krun, build the synthetic worker image and check real microVMs. This needs a C compiler for musl, which Debian and Ubuntu ship as `musl-tools`:
 
 ```bash
 rustup target add x86_64-unknown-linux-musl

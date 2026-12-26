@@ -283,7 +283,8 @@ impl Controller {
             })
     }
 
-    /// Close a worker that lost access or whose login was replaced.
+    /// Close a worker that lost access, whose login was replaced, or whose clock
+    /// is wrong.
     fn drop_outdated(&self, index: usize) {
         let running = match &self.state.lock().unwrap().slots[index].phase {
             Phase::Running(worker) => worker.clone(),
@@ -291,6 +292,8 @@ impl Controller {
         };
         if self.current(&running).is_err() {
             running.close(self, "workspace access was revoked");
+        } else if running.overslept() {
+            running.close(self, "the computer slept");
         }
     }
 

@@ -25,6 +25,9 @@ from concurrent.futures import ThreadPoolExecutor
 from check_google_worker import CALENDAR, GMAIL, VERSION
 from measure_idle import Client, FakeGoogle, output, output_or, rss
 
+# Renewed tokens are due again after three seconds by the guest's clock, which
+# runs up to two seconds behind on krun.
+DUE = 6
 SCOPES = {"calendar": "https://www.googleapis.com/auth/calendar.readonly",
           "gmail": "https://www.googleapis.com/auth/gmail.readonly"}
 DAY = {"timeMin": "2030-01-01T09:00:00Z", "timeMax": "2030-01-01T18:00:00Z"}
@@ -179,7 +182,7 @@ def main():
             def each(run, among=names):
                 return all(pool.map(run, among))
 
-            # Renewed tokens are due for renewal again after three seconds.
+            # Renewed tokens are soon due again.
             (google.root / "short").touch()
             signed = list(pool.map(lambda ws: sign_in(a.binary, config, ws, scopes[ws]), names))
             checks["one_command_signs_in"] = all(s[0] for s in signed) and workers() == []
@@ -194,7 +197,7 @@ def main():
                 and not any(f"native-{ws}".encode() in base64.b64decode(token(ws)) for ws in names)
             )
 
-            time.sleep(3)
+            time.sleep(DUE)
             controller = serve()
             before = {ws: (renewals(ws), token(ws)) for ws in names}
             began = time.monotonic()
@@ -227,7 +230,7 @@ def main():
 
             # An outage of the extension's service must not cost anyone the login.
             (google.root / "down").touch()
-            time.sleep(3)
+            time.sleep(DUE)
             outage = call(first, "calendar_list")
             (google.root / "down").unlink()
             checks["an_outage_keeps_the_login"] = "could not be renewed right now" in outage and works(first)
@@ -247,7 +250,7 @@ def main():
 
             # Google refuses one account from now on.
             (google.root / f"revoked-{first}").touch()
-            time.sleep(3)
+            time.sleep(DUE)
             refused, later = call(first, "calendar_list"), call(first, "calendar_list")
             report["revoked_texts"] = [refused, later]
             others = names[1:]

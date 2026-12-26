@@ -13,11 +13,14 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::mpsc::Sender;
+use std::time::{Duration, Instant, SystemTime};
 
 /// The extension's own service. It holds the client secret, completes the
 /// sign-in and renews access tokens.
 const SERVICE: &str = "google-workspace-extension.geminicli.com";
 const AUTH_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth?";
+/// The extension renews five minutes early, so its clock may be a bit behind.
+const MAX_CLOCK_LAG: Duration = Duration::from_secs(60);
 const MAX_STORED: usize = 12 * 1024;
 
 #[derive(Clone, Copy, PartialEq, Deserialize, Serialize)]
@@ -124,6 +127,7 @@ pub struct Session {
     pub scopes: BTreeSet<String>,
     files: Mutex<Files>,
     purpose: Purpose,
+    began: (Instant, SystemTime),
 }
 
 enum Purpose {
@@ -142,6 +146,7 @@ impl Session {
             scopes: login.scopes,
             files: Mutex::new(login.files),
             purpose: Purpose::Serve(path),
+            began: (Instant::now(), SystemTime::now()),
         }
     }
 
@@ -159,7 +164,14 @@ impl Session {
                 port,
                 address: Mutex::new(Some(address)),
             },
+            began: (Instant::now(), SystemTime::now()),
         }
+    }
+
+    /// Whether the computer slept while this worker ran. The guest's clock stood
+    /// still then, so the extension would keep using an expired token.
+    pub fn overslept(&self) -> bool {
+        lags(self.began.0.elapsed(), self.began.1.elapsed().ok())
     }
 
     pub fn signing_in(&self) -> bool {
@@ -211,6 +223,11 @@ impl Session {
             "the renewed login could not be stored"
         })
     }
+}
+
+/// `running` leaves out sleep. `passed` is missing if the clock was set back.
+fn lags(running: Duration, passed: Option<Duration>) -> bool {
+    passed.is_some_and(|passed| passed > running + MAX_CLOCK_LAG)
 }
 
 #[derive(Deserialize)]
@@ -317,5 +334,14 @@ mod tests {
             assert_ne!(bad, good);
             assert_eq!(check_address(&bad, &scopes, 5), None, "{from} -> {to}");
         }
+    }
+
+    #[test]
+    fn sleep_is_noticed() {
+        let s = Duration::from_secs;
+        assert!(!lags(s(600), Some(s(600))));
+        assert!(!lags(s(600), Some(s(630))));
+        assert!(lags(s(600), Some(s(4200))));
+        assert!(!lags(s(600), None));
     }
 }
