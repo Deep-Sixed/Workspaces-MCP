@@ -24,6 +24,19 @@ def output(*command):
     return subprocess.run(command, check=True, capture_output=True, text=True).stdout.strip()
 
 
+def output_or(default, *command):
+    """For facts about the build, which the measuring host may not know."""
+    try:
+        return output(*command)
+    except (OSError, subprocess.CalledProcessError):
+        return default
+
+
+def host_cpu():
+    ticks = [int(n) for n in pathlib.Path("/proc/stat").read_text().split("\n", 1)[0].split()[1:9]]
+    return sum(ticks), ticks[3] + ticks[4]
+
+
 def rss(pid):
     pages = int(pathlib.Path(f"/proc/{pid}/statm").read_text().split()[1])
     return pages * os.sysconf("SC_PAGE_SIZE")
@@ -36,13 +49,16 @@ def cpu_seconds(pid):
 
 def sample(pid, settle, seconds):
     time.sleep(settle)
+    total, idle = host_cpu()
     began, cpu = time.monotonic(), cpu_seconds(pid)
     peak = rss(pid)
     for n in range(1, seconds + 1):
         time.sleep(max(0, began + n - time.monotonic()))
         peak = max(peak, rss(pid))
     percent = 100 * (cpu_seconds(pid) - cpu) / (time.monotonic() - began)
+    total, idle = (now - then for now, then in zip(host_cpu(), (total, idle)))
     return {
+        "host_cpu_busy_percent": round(100 * (1 - idle / max(total, 1)), 1),
         "peak_rss_bytes": peak,
         "cpu_percent_of_one_core": round(percent, 4),
         "within_budget": peak < LIMITS["rss"] and percent < LIMITS["cpu"],
@@ -72,6 +88,8 @@ def main():
     p.add_argument("--podman", default="podman")
     p.add_argument("--runtime", default="krun")
     p.add_argument("--image", required=True, help="synthetic worker image")
+    p.add_argument("--commit", help="commit of the binary, if this is not a Git checkout")
+    p.add_argument("--toolchain", help="compiler of the binary, if it was built elsewhere")
     p.add_argument("--cycles", type=int, default=100)
     p.add_argument("--settle", type=int, default=30)
     p.add_argument("--seconds", type=int, default=180)
@@ -107,9 +125,9 @@ def main():
             time.sleep(0.05)
         size = os.path.getsize(a.binary)
         report = {
-            "commit": output("git", "rev-parse", "HEAD"),
-            "uncommitted_changes": bool(output("git", "status", "--porcelain")),
-            "toolchain": output("rustc", "--version"),
+            "commit": a.commit or output_or("unknown", "git", "rev-parse", "HEAD"),
+            "uncommitted_changes": None if a.commit else bool(output_or("unknown", "git", "status", "--porcelain")),
+            "toolchain": a.toolchain or output_or("unknown", "rustc", "--version"),
             "platform": platform.platform(),
             "podman": a.podman,
             "settle_seconds": a.settle,
