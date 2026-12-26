@@ -144,7 +144,9 @@ impl Worker {
         let (w, c) = (worker.clone(), controller.clone());
         std::thread::spawn(move || w.read_frames(stdout, &c));
 
-        let init = json!({"type": "init", "protocol": PROTOCOL, "lease": worker.lease});
+        let init = json!({
+            "type": "init", "protocol": PROTOCOL, "lease": worker.lease, "max_frame": worker.max_frame,
+        });
         let sent = worker.send(Channel::Control, 0, &init);
         // The sender is dropped, ending this wait, if the worker closes early.
         if sent.is_ok() && ready_rx.recv_timeout(config.limits.start_timeout()).is_ok() {

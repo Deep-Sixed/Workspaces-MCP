@@ -1,0 +1,21 @@
+# Builds the unmodified Google Workspace MCP server from a pinned commit and
+# tests it behind the shim. Run from the repository root:
+#   podman build -t localhost/workspaces-mcp-google:0.0.8-089927e -f workers/google-workspace/Containerfile .
+FROM docker.io/library/node:22.24.0-alpine@sha256:83d923b3c7447fd998cbada9d918d67f64efc7375a104f4ce681f0e8cd496400 AS build
+RUN apk add --no-cache git
+WORKDIR /app
+RUN git init -q \
+ && git fetch -q --depth 1 https://github.com/gemini-cli-extensions/workspace 089927ead01433f38c65c12cdcd2ed9a18165277 \
+ && git checkout -q FETCH_HEAD
+RUN npm ci --ignore-scripts --no-audit --no-fund && npm run build --workspace workspace-server
+COPY manifests/google-workspace-0.0.8-089927e.json /repo/manifests/
+COPY workers/google-workspace/*.js /repo/workers/google-workspace/
+RUN WORKSPACE_ADAPTER=/app/workspace-server/dist/index.js node --test /repo/workers/google-workspace/shim.test.js
+
+FROM docker.io/library/node:22.24.0-alpine@sha256:83d923b3c7447fd998cbada9d918d67f64efc7375a104f4ce681f0e8cd496400
+COPY --from=build /app/LICENSE /app/gemini-extension.json /app/
+COPY --from=build /app/workspace-server/dist/index.js /app/workspace-server/dist/
+COPY workers/google-workspace/shim.js workers/google-workspace/keytar.js /shim/
+# The server creates this directory at startup, and the image is read-only.
+RUN mkdir /app/logs
+ENTRYPOINT ["node", "/shim/shim.js"]

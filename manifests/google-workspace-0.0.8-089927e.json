@@ -1,0 +1,210 @@
+{
+  "adapter": "google-workspace",
+  "version": "0.0.8-089927e",
+  "tools": [
+    {
+      "name": "calendar_list",
+      "description": "Lists all of the user's calendars.",
+      "operations": [
+        "calendar.calendarList.list"
+      ],
+      "inputSchema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "type": "object",
+        "properties": {}
+      }
+    },
+    {
+      "name": "calendar_listEvents",
+      "description": "Lists events from a calendar. Defaults to upcoming events.",
+      "operations": [
+        "calendar.events.list"
+      ],
+      "inputSchema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "type": "object",
+        "properties": {
+          "calendarId": {
+            "type": "string",
+            "description": "The ID of the calendar to list events from."
+          },
+          "timeMin": {
+            "description": "The start time for the event search. Defaults to the current time.",
+            "type": "string"
+          },
+          "timeMax": {
+            "description": "The end time for the event search.",
+            "type": "string"
+          },
+          "attendeeResponseStatus": {
+            "description": "The response status of the attendee.",
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "eventTypes": {
+            "description": "Filter by event types. Possible values: default, focusTime, outOfOffice, workingLocation, birthday, fromGmail.",
+            "type": "array",
+            "items": {
+              "type": "string",
+              "enum": [
+                "default",
+                "focusTime",
+                "outOfOffice",
+                "workingLocation",
+                "birthday",
+                "fromGmail"
+              ]
+            }
+          }
+        },
+        "required": [
+          "calendarId"
+        ]
+      }
+    },
+    {
+      "name": "calendar_getEvent",
+      "description": "Gets the details of a specific calendar event.",
+      "operations": [
+        "calendar.calendarList.list",
+        "calendar.events.get"
+      ],
+      "inputSchema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "type": "object",
+        "properties": {
+          "eventId": {
+            "type": "string",
+            "description": "The ID of the event to retrieve."
+          },
+          "calendarId": {
+            "description": "The ID of the calendar the event belongs to. Defaults to the primary calendar.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "eventId"
+        ]
+      }
+    },
+    {
+      "name": "calendar_findFreeTime",
+      "description": "Finds a free time slot for multiple people to meet.",
+      "operations": [
+        "calendar.calendarList.list",
+        "calendar.freebusy.query"
+      ],
+      "inputSchema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "type": "object",
+        "properties": {
+          "attendees": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The email addresses of the attendees."
+          },
+          "timeMin": {
+            "type": "string",
+            "description": "The start time for the search in strict ISO 8601 format with seconds and timezone (e.g., 2024-01-15T09:00:00Z or 2024-01-15T09:00:00-05:00)."
+          },
+          "timeMax": {
+            "type": "string",
+            "description": "The end time for the search in strict ISO 8601 format with seconds and timezone (e.g., 2024-01-15T18:00:00Z or 2024-01-15T18:00:00-05:00)."
+          },
+          "duration": {
+            "type": "number",
+            "description": "The duration of the meeting in minutes."
+          }
+        },
+        "required": [
+          "attendees",
+          "timeMin",
+          "timeMax",
+          "duration"
+        ]
+      }
+    },
+    {
+      "name": "gmail_search",
+      "description": "Search for emails in Gmail using query parameters.",
+      "operations": [
+        "gmail.messages.list"
+      ],
+      "inputSchema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "type": "object",
+        "properties": {
+          "query": {
+            "description": "Search query (same syntax as Gmail search box, e.g., \"from:someone@example.com is:unread\").",
+            "type": "string"
+          },
+          "maxResults": {
+            "description": "Maximum number of results to return (default: 100).",
+            "type": "number"
+          },
+          "pageToken": {
+            "description": "Token for the next page of results.",
+            "type": "string"
+          },
+          "labelIds": {
+            "description": "Filter by label IDs (e.g., [\"INBOX\", \"UNREAD\"]).",
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "includeSpamTrash": {
+            "description": "Include messages from SPAM and TRASH (default: false).",
+            "type": "boolean"
+          }
+        }
+      }
+    },
+    {
+      "name": "gmail_get",
+      "description": "Get the full content of a specific email message.",
+      "operations": [
+        "gmail.messages.get"
+      ],
+      "inputSchema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "type": "object",
+        "properties": {
+          "messageId": {
+            "type": "string",
+            "description": "The ID of the message to retrieve."
+          },
+          "format": {
+            "description": "Format of the message (default: full).",
+            "type": "string",
+            "enum": [
+              "minimal",
+              "full",
+              "raw",
+              "metadata"
+            ]
+          }
+        },
+        "required": [
+          "messageId"
+        ]
+      }
+    },
+    {
+      "name": "gmail_listLabels",
+      "description": "List all Gmail labels in the user's mailbox.",
+      "operations": [
+        "gmail.labels.list"
+      ],
+      "inputSchema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "type": "object",
+        "properties": {}
+      }
+    }
+  ]
+}
