@@ -225,6 +225,9 @@ impl Account {
         let mut token = self.access_token(None)?;
         let mut response = self.send(request, &token, permitted)?;
         if response.status() == 401 {
+            if !permitted() {
+                return Err(FORBIDDEN);
+            }
             // Every operation only reads, so sending it twice is safe.
             token = self.access_token(Some(&token))?;
             response = self.send(request, &token, permitted)?;

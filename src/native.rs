@@ -210,6 +210,9 @@ impl Session {
             return Ok(());
         };
         let store = || {
+            if std::fs::symlink_metadata(path).is_err() {
+                return Err("the workspace login was removed".into());
+            }
             let _lock = lock(path)?;
             let mut login = Login::load(path)?;
             if login.generation != self.generation {

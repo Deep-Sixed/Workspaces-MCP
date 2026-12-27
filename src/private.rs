@@ -8,21 +8,50 @@ use std::path::Path;
 
 pub const MAX_FILE_BYTES: u64 = 32 * 1024;
 
+#[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
+const O_NOFOLLOW: i32 = 0o100000;
+#[cfg(not(any(target_arch = "aarch64", target_arch = "arm")))]
+const O_NOFOLLOW: i32 = 0o400000;
+const O_NONBLOCK: i32 = 0o4000;
+
+/// Open a regular file owned by this user without blocking on FIFOs.
+/// Returns `Ok(None)` if the file does not exist.
+pub fn open_owned(
+    path: &Path,
+    forbidden_mode: u32,
+    nofollow: bool,
+    requirement: &str,
+) -> Result<Option<File>, String> {
+    let flags = O_NONBLOCK | if nofollow { O_NOFOLLOW } else { 0 };
+    let file = match OpenOptions::new().read(true).custom_flags(flags).open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("cannot open {}: {e}", path.display())),
+    };
+    let meta = file.metadata().map_err(|e| e.to_string())?;
+    if !meta.is_file() || meta.uid() != crate::current_uid()? || meta.mode() & forbidden_mode != 0 {
+        return Err(format!("{} {requirement}", path.display()));
+    }
+    Ok(Some(file))
+}
+
 /// Refuses files that other users could read or replace.
 pub fn read(path: &Path) -> Result<Vec<u8>, String> {
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(0o4000) // O_NONBLOCK: opening a FIFO must not hang.
-        .open(path)
-        .map_err(|e| format!("cannot open {}: {e}", path.display()))?;
-    let meta = file.metadata().map_err(|e| e.to_string())?;
-    if !meta.is_file() || meta.uid() != crate::current_uid()? || meta.mode() & 0o077 != 0 {
-        return Err(format!(
-            "{} must be a file owned by this user with mode 0600",
-            path.display()
-        ));
-    }
-    read_bounded(file)
+    read_optional(path)?.ok_or_else(|| format!("cannot open {}: no such file", path.display()))
+}
+
+/// Like `read`, but returns `Ok(None)` when the file does not exist.
+pub fn read_optional(path: &Path) -> Result<Option<Vec<u8>>, String> {
+    let Some(file) = open_owned(
+        path,
+        0o077,
+        true,
+        "must be a file owned by this user with mode 0600",
+    )?
+    else {
+        return Ok(None);
+    };
+    read_bounded(file).map(Some)
 }
 
 pub fn read_bounded(file: File) -> Result<Vec<u8>, String> {

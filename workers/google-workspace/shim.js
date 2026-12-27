@@ -152,7 +152,11 @@ class ProviderRequest extends Writable {
 /** Managed mode: turn the server's requests into operations for the controller. */
 function replaceProvider() {
   https.request = (url, options, onResponse) => {
-    const request = new ProviderRequest(new URL(url), (options.method || 'GET').toUpperCase());
+    if (typeof options === 'function') {
+      onResponse = options;
+      options = {};
+    }
+    const request = new ProviderRequest(new URL(url), (options?.method || 'GET').toUpperCase());
     if (onResponse) request.once('response', onResponse);
     return request;
   };
@@ -173,23 +177,31 @@ function replaceProvider() {
 }
 
 const adapterInput = Object.assign(new EventEmitter(), { pause() {}, resume() {} });
+let adapterPartial = '';
 const adapterOutput = new Writable({
   decodeStrings: false,
-  write(text, _encoding, done) {
+  write(chunk, _encoding, done) {
     done();
-    let message;
-    try {
-      message = JSON.parse(text);
-    } catch {
-      console.error('adapter wrote something other than JSON to stdout');
-      return;
-    }
-    if (message.id === INIT_ID && message.result) {
-      deliver({ jsonrpc: '2.0', method: 'notifications/initialized' });
-      send('control', 0, { ready: 1 });
-    } else if (typeof message.id === 'number' && !message.method) {
-      const { result, error } = message;
-      answer(message.id, error ? { error: { code: error.code, message: error.message } } : { result });
+    adapterPartial += typeof chunk === 'string' ? chunk : chunk.toString('utf8');
+    let at;
+    while ((at = adapterPartial.indexOf('\n')) >= 0) {
+      const text = adapterPartial.slice(0, at);
+      adapterPartial = adapterPartial.slice(at + 1);
+      if (!text.trim()) continue;
+      let message;
+      try {
+        message = JSON.parse(text);
+      } catch {
+        console.error('adapter wrote something other than JSON to stdout');
+        continue;
+      }
+      if (message.id === INIT_ID && message.result) {
+        deliver({ jsonrpc: '2.0', method: 'notifications/initialized' });
+        send('control', 0, { ready: 1 });
+      } else if (typeof message.id === 'number' && !message.method) {
+        const { result, error } = message;
+        answer(message.id, error ? { error: { code: error.code, message: error.message } } : { result });
+      }
     }
   },
 });

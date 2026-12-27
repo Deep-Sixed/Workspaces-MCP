@@ -6,8 +6,7 @@ use serde::Deserialize;
 use std::collections::HashSet;
 use std::io::{ErrorKind, Read};
 use std::net::SocketAddr;
-use std::os::unix::fs::MetadataExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 const MAX_CONFIG_BYTES: u64 = 64 * 1024;
@@ -52,6 +51,9 @@ pub struct AccountFile {
     pub enabled: bool,
     pub always_on: bool,
     pub services: Vec<String>,
+    /// Persistent identifier assigned when the account is added. Distinguishes
+    /// a recreated account from an earlier one with the same name.
+    pub generation: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -76,6 +78,9 @@ pub struct Workspace {
     /// Single provider operations it may use, besides those of its services.
     #[serde(default)]
     pub operations: Vec<String>,
+    /// Persistent generation of an account in `[accounts]`.
+    #[serde(default)]
+    pub generation: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
@@ -222,17 +227,50 @@ pub fn valid_name(name: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
+fn valid_generation(generation: &str) -> bool {
+    (1..=64).contains(&generation.len())
+        && generation
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// Lexically collapse `.` and `..` components on an absolute path, then
+/// resolve existing prefixes so symlink aliases compare equal too.
+fn resolve_path(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Prefix(p) => normalized.push(p.as_os_str()),
+            Component::RootDir => normalized.push(Path::new("/")),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if normalized.parent().is_some() {
+                    normalized.pop();
+                }
+            }
+            Component::Normal(part) => normalized.push(part),
+        }
+    }
+    if let Ok(real) = std::fs::canonicalize(&normalized) {
+        return real;
+    }
+    if let (Some(parent), Some(name)) = (normalized.parent(), normalized.file_name())
+        && let Ok(real_parent) = std::fs::canonicalize(parent)
+    {
+        return real_parent.join(name);
+    }
+    normalized
+}
+
 impl Config {
     pub fn load(path: &Path) -> Result<Self, String> {
-        let file = std::fs::File::open(path)
-            .map_err(|e| format!("cannot open {}: {e}", path.display()))?;
-        let meta = file.metadata().map_err(|e| e.to_string())?;
-        if meta.mode() & 0o022 != 0 {
-            return Err(format!(
-                "{} must not be writable by group or others",
-                path.display()
-            ));
-        }
+        let file = private::open_owned(
+            path,
+            0o022,
+            false,
+            "must be a regular file owned by this user and not writable by group or others",
+        )?
+        .ok_or_else(|| format!("cannot open {}: no such file", path.display()))?;
         let mut text = String::new();
         file.take(MAX_CONFIG_BYTES + 1)
             .read_to_string(&mut text)
@@ -278,6 +316,7 @@ impl Config {
                     .into(),
             );
         }
+        let accounts_dir = self.accounts.as_ref().map(|a| resolve_path(&a.directory));
         let mut seen = HashSet::new();
         let mut logins = HashSet::new();
         for ws in &self.workspaces {
@@ -293,11 +332,14 @@ impl Config {
                 return Err(format!("workspace {} has an invalid image", ws.id));
             }
             if let Some(path) = &ws.credentials {
-                if !logins.insert(path) {
+                let resolved = resolve_path(path);
+                if !logins.insert(resolved.clone()) {
                     return Err(format!("workspace {} shares its credentials file", ws.id));
                 }
-                let own = self.accounts.as_ref().map(|a| &a.directory);
-                if own.is_some_and(|dir| path.starts_with(dir)) {
+                if accounts_dir
+                    .as_ref()
+                    .is_some_and(|dir| resolved.starts_with(dir))
+                {
                     return Err(format!(
                         "workspace {} must keep its credentials outside accounts.directory",
                         ws.id
@@ -309,7 +351,14 @@ impl Config {
         Ok(())
     }
 
-    fn check_workspace(&self, ws: &Workspace) -> Result<(), String> {
+    pub fn check_workspace(&self, ws: &Workspace) -> Result<(), String> {
+        if ws
+            .generation
+            .as_deref()
+            .is_some_and(|g| !valid_generation(g))
+        {
+            return Err(format!("workspace {} has an invalid generation", ws.id));
+        }
         match (ws.provider, &ws.credentials) {
             (ProviderKind::Synthetic, None) => {}
             (ProviderKind::Google | ProviderKind::Native, Some(path)) if path.is_absolute() => {}
@@ -420,17 +469,16 @@ impl Accounts {
 
     pub fn read(&self, id: &str) -> Result<Option<AccountFile>, String> {
         let path = self.file(id);
-        match std::fs::symlink_metadata(&path) {
-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-            _ => {}
-        }
-        let text = String::from_utf8(private::read(&path)?)
-            .map_err(|_| format!("{} is not text", path.display()))?;
+        let Some(bytes) = private::read_optional(&path)? else {
+            return Ok(None);
+        };
+        let text =
+            String::from_utf8(bytes).map_err(|_| format!("{} is not text", path.display()))?;
         let file = toml::from_str(&text).map_err(|e| format!("account {id}: {}", e.message()))?;
         Ok(Some(file))
     }
 
-    fn workspace(&self, id: &str, file: AccountFile) -> Workspace {
+    pub fn workspace(&self, id: &str, file: AccountFile) -> Workspace {
         Workspace {
             id: id.to_owned(),
             enabled: file.enabled,
@@ -442,13 +490,14 @@ impl Accounts {
             always_on: file.always_on,
             services: file.services,
             operations: Vec::new(),
+            generation: file.generation,
         }
     }
 }
 
 impl Workspace {
     /// Add the operations of the workspace's services.
-    fn expand(mut self) -> Result<Self, String> {
+    pub fn expand(mut self) -> Result<Self, String> {
         for name in &self.services {
             let operations = provider::service(name).ok_or_else(|| {
                 let known = provider::services().join(", ");
@@ -469,9 +518,21 @@ impl Workspace {
     /// Whether this is still the same account. Everything else may change
     /// while clients stay connected.
     pub fn same_account(&self, other: &Workspace) -> bool {
+        let same_generation = match (&self.generation, &other.generation) {
+            (Some(a), Some(b)) => a == b,
+            // Hand-edited account files may omit `generation`; committing a
+            // login uses `same_login_target`, which requires exact equality.
+            _ => true,
+        };
         self.id == other.id
             && self.provider == other.provider
             && self.credentials == other.credentials
+            && same_generation
+    }
+
+    /// Strict identity match used before committing credentials from `login`.
+    pub fn same_login_target(&self, other: &Workspace) -> bool {
+        self.same_account(other) && self.generation == other.generation
     }
 
     /// Whether a running worker is still what the configuration asks for.
@@ -578,11 +639,59 @@ mod tests {
         assert!(native(&(test("127.0.0.1:1") + "\n[limits]\nmax_frame_bytes=4096")).is_err());
         let second = "credentials='/x'\n[[workspace]]\nid='b'\nadapter='mock'\nadapter_version='1'\nimage='i'\nprovider='google'\ncredentials='/x'";
         assert!(google("", second).is_err());
-        // An inline workspace must not use the login of an added account.
+        // An inline workspace must not use the login of an added account, even via `..`.
         let file = "[accounts]\ndirectory='/a'\nprovider='native'\nadapter='mock'\nadapter_version='1'\nimage='i'";
         assert!(google(file, "credentials='/a/b.json'").is_err());
+        assert!(google(file, "credentials='/other/../a/b.json'").is_err());
+        assert!(google(file, "credentials='/a/sub/../b.json'").is_err());
+        // Shared credentials via `..` must also be rejected.
+        let alias = "credentials='/x/cred.json'\n[[workspace]]\nid='b'\nadapter='mock'\nadapter_version='1'\nimage='i'\nprovider='google'\ncredentials='/x/sub/../cred.json'";
+        assert!(google("", alias).is_err());
         for bad in ["", "../x", "A", "-a", "a/b"] {
             assert!(!valid_name(bad), "{bad}");
         }
+    }
+
+    #[test]
+    fn config_load_rejects_non_regular_files_and_symlink_credential_aliases() {
+        let dir = std::env::temp_dir().join(format!("wsmcp-cfg-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("accounts")).unwrap();
+        // A directory is not a regular file.
+        assert!(Config::load(&dir).is_err());
+        // A FIFO must be rejected immediately without hanging (O_NONBLOCK + is_file).
+        let fifo = dir.join("config.fifo");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert!(Config::load(&fifo).is_err());
+        // A symlink pointing into accounts.directory must be rejected.
+        let link = dir.join("alias");
+        std::os::unix::fs::symlink(dir.join("accounts"), &link).unwrap();
+        let text = format!(
+            "instance='t'\nruntime_dir='/run/t'\n[accounts]\ndirectory='{}/accounts'\nprovider='google'\nadapter='mock'\nadapter_version='1'\nimage='i'\n[[workspace]]\nid='a'\nadapter='mock'\nadapter_version='1'\nimage='i'\nprovider='google'\ncredentials='{}/a.json'\n",
+            dir.display(),
+            link.display(),
+        );
+        let cfg: Config = toml::from_str(&text).unwrap();
+        assert!(cfg.validate().is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn generation_distinguishes_recreated_accounts() {
+        let mut a = parse("", "").unwrap().workspaces.remove(0);
+        let mut b = a.clone();
+        a.generation = Some("gen1".into());
+        b.generation = Some("gen2".into());
+        assert!(!a.same_account(&b));
+        assert!(!a.same_login_target(&b));
+        b.generation = Some("gen1".into());
+        assert!(a.same_account(&b));
+        assert!(a.same_login_target(&b));
+        b.generation = None;
+        assert!(!a.same_login_target(&b));
     }
 }

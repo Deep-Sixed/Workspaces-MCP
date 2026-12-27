@@ -55,7 +55,14 @@ class Connection extends Duplex {
       done();
       return;
     }
-    send('relay', this.id, { data: this.rest.subarray(0, chunkBytes).toString('base64') });
+    if (!send('relay', this.id, { data: this.rest.subarray(0, chunkBytes).toString('base64') })) {
+      const { done } = this;
+      this.done = null;
+      const error = new Error('relay frame is too large');
+      this.destroy(error);
+      done(error);
+      return;
+    }
     this.rest = this.rest.subarray(chunkBytes);
   }
 
@@ -85,7 +92,8 @@ function receive(id, message) {
   } else {
     connections.delete(id);
     // At once, so that no client picks this connection for its next request.
-    connection.tls.destroy(new Error(message.closed));
+    const target = connection.tls ?? connection;
+    target.destroy(new Error(message.closed));
   }
 }
 
@@ -97,7 +105,13 @@ function replaceNetwork(testCa) {
     if (options.socket) return connect(...args);
     const socket = new Connection(options.host, Number(options.port));
     const servername = options.servername || options.host;
-    const secure = connect({ ...options, socket, servername, ...(testCa && { ca: testCa }) }, ...args.slice(1));
+    let secure;
+    try {
+      secure = connect({ ...options, socket, servername, ...(testCa && { ca: testCa }) }, ...args.slice(1));
+    } catch (error) {
+      socket.destroy();
+      throw error;
+    }
     socket.tls = secure;
     return secure;
   };
@@ -145,7 +159,8 @@ function replaceFiles(root, files) {
 function keepLoginWhenUnreachable(failCall) {
   const request = globalThis.fetch;
   globalThis.fetch = async (...args) => {
-    if (!String(args[0]).endsWith('/refreshToken')) return request(...args);
+    const target = typeof args[0] === 'string' ? args[0] : (args[0]?.url ?? String(args[0]));
+    if (!target.endsWith('/refreshToken')) return request(...args);
     let status = 503;
     try {
       const response = await request(...args);

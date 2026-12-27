@@ -1,9 +1,10 @@
 //! Commands that add, change and remove accounts. They only write files. The
 //! controller reads those for every decision, and is asked to look at once.
 
-use crate::config::{AccountFile, Accounts, Config, valid_name};
+use crate::config::{AccountFile, Accounts, Config, ProviderKind, valid_name};
 use crate::endpoint::Hello;
 use crate::{google, native, private, provider};
+use std::collections::BTreeSet;
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader};
 use std::path::Path;
@@ -40,15 +41,21 @@ pub fn apply(config: &Config) {
     }
 }
 
+/// Lock the directory of accounts against concurrent account or login changes.
+pub fn lock(accounts: &Accounts) -> Result<File, String> {
+    crate::private_dir(&accounts.directory)?;
+    let lock = private::open_lock(&accounts.directory.join(".lock"))?;
+    lock.lock().map_err(|e| e.to_string())?;
+    Ok(lock)
+}
+
 /// The directory of accounts, locked against other commands.
 fn open(config: &Config) -> Result<(&Accounts, File), String> {
     let accounts = config
         .accounts
         .as_ref()
         .ok_or("the configuration has no [accounts] section")?;
-    crate::private_dir(&accounts.directory)?;
-    let lock = private::open_lock(&accounts.directory.join(".lock"))?;
-    lock.lock().map_err(|e| e.to_string())?;
+    let lock = lock(accounts)?;
     Ok((accounts, lock))
 }
 
@@ -97,14 +104,17 @@ fn services(text: &str) -> Result<Vec<String>, String> {
 }
 
 fn write(accounts: &Accounts, id: &str, file: &AccountFile) -> Result<(), String> {
-    // Only names from the table of services get here, so nothing needs quoting.
+    // Only names from the table of services and validated generations get here.
     let names: Vec<String> = file.services.iter().map(|s| format!("\"{s}\"")).collect();
-    let text = format!(
+    let mut text = format!(
         "enabled = {}\nalways_on = {}\nservices = [{}]\n",
         file.enabled,
         file.always_on,
         names.join(", ")
     );
+    if let Some(generation) = &file.generation {
+        text.push_str(&format!("generation = \"{generation}\"\n"));
+    }
     let path = accounts.file(id);
     private::write_bytes(&path, text.as_bytes())
         .map_err(|e| format!("cannot write {}: {e}", path.display()))
@@ -118,29 +128,32 @@ pub fn add(id: &str, options: &[&str]) -> Result<(), String> {
         return Err("names are 1-32 lowercase letters, digits or hyphens".into());
     }
     let (accounts, _lock) = open(&config)?;
-    if accounts.file(id).exists() || config.workspaces.iter().any(|ws| ws.id == id) {
+    if accounts.file(id).symlink_metadata().is_ok()
+        || config.workspaces.iter().any(|ws| ws.id == id)
+    {
         return Err(format!("workspace {id} already exists"));
     }
     // It could belong to another person's account.
     let login = accounts.login(id);
-    if login.exists() {
+    if login.symlink_metadata().is_ok() {
         return Err(format!(
             "an earlier login is still at {}; delete it first",
             login.display()
         ));
     }
+    let generation = crate::worker::random_hex(16).map_err(|e| format!("no random source: {e}"))?;
     let file = AccountFile {
         enabled: options.enabled.unwrap_or(true),
         always_on: options.always_on.unwrap_or(false),
         services,
+        generation: Some(generation),
     };
+    let ws = accounts.workspace(id, file.clone()).expand()?;
+    config.check_workspace(&ws)?;
     write(accounts, id, &file)?;
     println!("Added workspace {id}: {}.", file.services.join(", "));
     apply(&config);
-    if config
-        .workspace(id)?
-        .is_some_and(|ws| ws.credentials.is_some())
-    {
+    if ws.credentials.is_some() {
         println!("Sign in with the login command next.");
     }
     Ok(())
@@ -151,7 +164,7 @@ pub fn set(id: &str, options: &[&str]) -> Result<(), String> {
     let config = Config::load(options.config.ok_or("--config is required")?)?;
     let (accounts, _lock) = open(&config)?;
     let mut file = existing(&config, accounts, id)?;
-    let before = file.services.clone();
+    let before: BTreeSet<String> = file.services.iter().cloned().collect();
     if let Some(services) = options.services {
         file.services = services;
     }
@@ -160,7 +173,8 @@ pub fn set(id: &str, options: &[&str]) -> Result<(), String> {
     write(accounts, id, &file)?;
     println!("Changed workspace {id}.");
     apply(&config);
-    if file.services != before && accounts.login(id).exists() {
+    let after: BTreeSet<String> = file.services.iter().cloned().collect();
+    if after != before && accounts.login(id).exists() {
         println!("Its permissions changed. Run the login command again.");
     }
     Ok(())
@@ -169,7 +183,7 @@ pub fn set(id: &str, options: &[&str]) -> Result<(), String> {
 pub fn remove(config: &Path, id: &str) -> Result<(), String> {
     let config = Config::load(config)?;
     let (accounts, _lock) = open(&config)?;
-    if !accounts.file(id).exists() || !valid_name(id) {
+    if accounts.file(id).symlink_metadata().is_err() || !valid_name(id) {
         existing(&config, accounts, id)?;
     }
     // First the account, so that nothing can use the login any more.
@@ -182,13 +196,14 @@ pub fn remove(config: &Path, id: &str) -> Result<(), String> {
     gone(&accounts.file(id))?;
     apply(&config);
     let login = accounts.login(id);
-    let had_login = login.exists();
-    if had_login {
+    let login_lock = login.with_extension("json.lock");
+    let had_login = login.symlink_metadata().is_ok();
+    if had_login || login_lock.symlink_metadata().is_ok() {
         // A worker that stores a renewed login holds this lock, and stores
         // nothing once the file is gone.
         let _lock = native::lock(&login)?;
         gone(&login)?;
-        gone(&login.with_extension("json.lock"))?;
+        gone(&login_lock)?;
     }
     println!("Removed workspace {id}.");
     if had_login {
@@ -241,13 +256,23 @@ pub fn list(config: &Path) -> Result<(), String> {
         } else {
             "on demand"
         };
-        let login = match &ws.credentials {
-            None => "made-up data",
-            Some(path) if google::Credentials::load(path).is_ok() => "signed in",
-            Some(path) if native::Login::load(path).is_ok_and(|l| l.files.signed_in()) => {
-                "signed in"
+        let login = match (ws.provider, &ws.credentials) {
+            (ProviderKind::Synthetic, _) | (_, None) => "made-up data",
+            (ProviderKind::Google, Some(path)) => {
+                if google::Credentials::load(path).is_ok() {
+                    "signed in"
+                } else {
+                    "not signed in"
+                }
             }
-            Some(_) => "not signed in",
+            (ProviderKind::Native, Some(path)) => match native::Login::load(path) {
+                Ok(login) if !login.files.signed_in() => "not signed in",
+                Ok(login) if login.scopes != native::scopes(&ws.operations) => {
+                    "sign in again (permissions changed)"
+                }
+                Ok(_) => "signed in",
+                Err(_) => "not signed in",
+            },
         };
         println!("{id}: {services}; {access}, {life}, {login}");
     }

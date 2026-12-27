@@ -54,6 +54,7 @@ pub struct Controller {
 struct State {
     slots: BTreeMap<u64, Slot>,
     next_slot: u64,
+    reload_epoch: u64,
     host: Host,
     /// Workers that exist or might exist, including ones not yet cleaned up.
     workers: usize,
@@ -197,6 +198,7 @@ impl Controller {
             state: Mutex::new(State {
                 slots: BTreeMap::new(),
                 next_slot: 0,
+                reload_epoch: 0,
                 host: Host::default(),
                 workers: 0,
                 shutdown: false,
@@ -337,16 +339,16 @@ impl Controller {
     }
 
     /// Whether a worker still matches the policy and its workspace's login.
-    fn current(&self, worker: &Worker) -> Result<(), CallError> {
+    fn current(&self, worker: &Worker) -> Result<Workspace, CallError> {
         if worker.signing_in() {
-            return self.authorize(worker.slot).map(|_| ());
+            return self.authorize(worker.slot);
         }
         let (ws, login) = self.ready(worker.slot)?;
         if !ws.same_worker(&worker.workspace) {
             return Err(CallError::Denied("this workspace now uses another worker"));
         }
         if login.as_ref().map(|l| l.generation.as_str()) == worker.generation() {
-            Ok(())
+            Ok(ws)
         } else {
             Err(CallError::Denied("this workspace signed in again"))
         }
@@ -354,10 +356,8 @@ impl Controller {
 
     /// Asked before each connection of a native worker.
     pub fn may_reach(&self, worker: &Worker, host: &str, port: u16) -> bool {
-        self.current(worker).is_ok()
-            && self
-                .authorize(worker.slot)
-                .is_ok_and(|ws| native::may_reach(&ws.operations, host, port))
+        self.current(worker)
+            .is_ok_and(|ws| native::may_reach(&ws.operations, host, port))
     }
 
     pub fn call(
@@ -428,7 +428,7 @@ impl Controller {
     /// Authorize again and revoke the worker if its workspace lost access.
     fn recheck(&self, worker: &Worker, tool: &str) -> Result<&'static Tool, CallError> {
         self.current(worker)
-            .and_then(|()| self.authorize_tool(worker.slot, tool))
+            .and_then(|_| self.authorize_tool(worker.slot, tool))
             .inspect_err(|e| {
                 if matches!(e, CallError::Denied(_)) {
                     worker.close(self, "workspace access was revoked");
@@ -519,23 +519,63 @@ impl Controller {
                     state.workers += 1;
                     drop(state);
                     let started = self.start_worker(index);
-                    state = self.state.lock().unwrap();
-                    self.changed.notify_all();
-                    let slot = state.slot(index);
                     match started {
                         Ok(worker) => {
+                            let mut revoked = false;
+                            state = loop {
+                                let (epoch, stop_now) = {
+                                    let state = self.state.lock().unwrap();
+                                    (
+                                        state.reload_epoch,
+                                        state.shutdown || state.slots[&index].removed,
+                                    )
+                                };
+                                if stop_now {
+                                    worker.close(self, "workspace access was revoked");
+                                    break self.state.lock().unwrap();
+                                }
+                                if self.current(&worker).is_err() {
+                                    worker.close(self, "workspace access was revoked");
+                                    revoked = true;
+                                    break self.state.lock().unwrap();
+                                }
+                                let state = self.state.lock().unwrap();
+                                if state.shutdown || state.slots[&index].removed {
+                                    drop(state);
+                                    worker.close(self, "workspace access was revoked");
+                                    break self.state.lock().unwrap();
+                                }
+                                if state.reload_epoch == epoch {
+                                    break state;
+                                }
+                            };
+                            let slot = state.slot(index);
                             slot.phase = Phase::Running(worker);
                             slot.idle_since = Instant::now();
                             slot.evict = false;
+                            self.changed.notify_all();
+                            if revoked {
+                                drop(state);
+                                let still_denied = self.ready(index).err();
+                                state = self.state.lock().unwrap();
+                                if let Some(denied) = still_denied {
+                                    break Err(denied);
+                                }
+                            }
                             continue;
                         }
                         Err(None) => {
-                            slot.phase = Phase::Empty;
+                            state = self.state.lock().unwrap();
+                            state.slot(index).phase = Phase::Empty;
                             state.workers -= 1;
+                            self.changed.notify_all();
                         }
                         Err(Some(name)) => {
+                            state = self.state.lock().unwrap();
+                            let slot = state.slot(index);
                             slot.phase = Phase::Dirty(name);
                             slot.retry();
+                            self.changed.notify_all();
                         }
                     }
                     break Err(CallError::Unavailable("worker could not be started"));
@@ -773,7 +813,11 @@ impl Controller {
             // Nothing is authorized until it can be read again.
             Err(e) => problems.push(format!("the configuration is unusable: {e}")),
         }
-        let running = self.state.lock().unwrap().running();
+        let running = {
+            let mut state = self.state.lock().unwrap();
+            state.reload_epoch += 1;
+            state.running()
+        };
         for worker in running {
             if self.current(&worker).is_err() {
                 worker.close(self, "workspace access was revoked");

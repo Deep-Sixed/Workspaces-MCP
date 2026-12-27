@@ -35,6 +35,10 @@ fn main() {
                 eprintln!("Error: image not known");
                 exit(125);
             }
+            if let Ok(text) = fs::read_to_string(base.join("slow-start")) {
+                let ms = text.trim().parse::<u64>().unwrap_or(500);
+                std::thread::sleep(Duration::from_millis(ms));
+            }
             let file: PathBuf = state.join(option("--name=").unwrap());
             let label = option("--label=io.workspaces-mcp.instance=").unwrap();
             // Record the container before its guest runs, as Podman does.
