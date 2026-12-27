@@ -1,11 +1,13 @@
 //! Workspaces MCP controller: one process that owns policy, provider access
 //! and the lifecycle of one isolated worker per workspace.
 
+mod accounts;
 mod config;
 mod controller;
 mod endpoint;
 mod frame;
 mod google;
+mod host;
 mod login;
 mod manifest;
 mod native;
@@ -18,6 +20,7 @@ mod worker;
 
 use config::{Config, ProviderKind};
 use controller::Controller;
+use endpoint::Hello;
 use provider::Provider;
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 use std::fs::{self, DirBuilder, File, Permissions};
@@ -34,10 +37,19 @@ const USAGE: &str = "\
 usage: workspaces-mcp <command> --config <file>
 
   serve                run the controller
-  connect <workspace>  bridge standard input and output to a workspace endpoint
+  connect <workspace>  bridge standard input and output to a workspace
   check                validate the configuration
   login <workspace>    sign in to Google and store the login on this host;
                        managed mode also needs --client <file>
+
+  list                 show the workspaces
+  add <workspace> --services <names>
+                       add an account; names are separated by commas
+  set <workspace> [--services <names>] [--enabled yes|no] [--always-on yes|no]
+                       change an account
+  remove <workspace>   remove an account and its login from this host
+
+add, set and remove apply at once and do not disturb other accounts.
 ";
 
 /// Lifecycle messages only. Never pass request, response or guest content.
@@ -58,6 +70,10 @@ fn main() -> ExitCode {
             login::run(Path::new(path), ws, Some(Path::new(client)))
         }
         ["login", ws, "--config", path] => login::run(Path::new(path), ws, None),
+        ["list", "--config", path] => accounts::list(Path::new(path)),
+        ["add", ws, ref options @ ..] => accounts::add(ws, options),
+        ["set", ws, ref options @ ..] => accounts::set(ws, options),
+        ["remove", ws, "--config", path] => accounts::remove(Path::new(path), ws),
         ["--version"] => {
             println!("workspaces-mcp {}", env!("CARGO_PKG_VERSION"));
             Ok(())
@@ -76,20 +92,32 @@ fn main() -> ExitCode {
     }
 }
 
-fn socket_path(config: &Config, workspace: &str) -> PathBuf {
-    config.runtime_dir.join(format!("{workspace}.sock"))
+pub fn socket_path(config: &Config) -> PathBuf {
+    config.runtime_dir.join("controller.sock")
+}
+
+/// Open a connection to the running controller and send its first line.
+pub fn dial(config: &Config, hello: &Hello) -> io::Result<UnixStream> {
+    let mut stream = UnixStream::connect(socket_path(config))?;
+    let mut line = serde_json::to_vec(hello)?;
+    line.push(b'\n');
+    stream.write_all(&line)?;
+    Ok(stream)
 }
 
 fn check(path: &Path) -> Result<(), String> {
     let config = Config::load(path)?;
-    for ws in &config.workspaces {
+    let found = config.all()?;
+    let count = found.len();
+    for (_, ws) in found {
+        let ws = ws?;
         if manifest::find(&ws.adapter, &ws.adapter_version).is_none() {
             return Err(format!(
                 "workspace {}: no reviewed tool manifest for {} {}",
                 ws.id, ws.adapter, ws.adapter_version
             ));
         }
-        Provider::new(&config, ws)?;
+        Provider::new(&config, &ws)?;
         let login = match (ws.provider, &ws.credentials) {
             (ProviderKind::Google, Some(file)) => google::Credentials::load(file).map(|_| ()),
             (ProviderKind::Native, Some(file)) => native::Login::load(file).map(|_| ()),
@@ -99,10 +127,7 @@ fn check(path: &Path) -> Result<(), String> {
             println!("workspace {} cannot sign in to Google yet: {e}", ws.id);
         }
     }
-    println!(
-        "configuration is valid ({} workspaces)",
-        config.workspaces.len()
-    );
+    println!("configuration is valid ({} workspaces)", count);
     Ok(())
 }
 
@@ -112,7 +137,7 @@ pub fn current_uid() -> Result<u32, String> {
 }
 
 /// Create the runtime directory, or refuse one that other users can enter.
-fn private_dir(dir: &Path) -> Result<(), String> {
+pub fn private_dir(dir: &Path) -> Result<(), String> {
     match DirBuilder::new().mode(0o700).create(dir) {
         Err(e) if e.kind() != io::ErrorKind::AlreadyExists => {
             return Err(format!("cannot create {}: {e}", dir.display()));
@@ -132,15 +157,16 @@ fn private_dir(dir: &Path) -> Result<(), String> {
 fn serve(path: &Path) -> Result<(), String> {
     let config = Config::load(path)?;
     let path = path.canonicalize().map_err(|e| e.to_string())?;
-    let providers = config
-        .workspaces
-        .iter()
-        .map(|ws| Provider::new(&config, ws))
-        .collect::<Result<Vec<_>, _>>()?;
+    for ws in &config.workspaces {
+        Provider::new(&config, ws)?;
+    }
     if config.google.test_server.is_some() {
         log("using a fake Google server for testing");
     }
     private_dir(&config.runtime_dir)?;
+    if let Some(accounts) = &config.accounts {
+        private_dir(&accounts.directory)?;
+    }
 
     // Leftover removal is only safe while no other controller has this instance.
     let lock = File::create(config.runtime_dir.join(format!("{}.lock", config.instance)))
@@ -156,41 +182,30 @@ fn serve(path: &Path) -> Result<(), String> {
     let mut signals = signal_hook::iterator::Signals::new([SIGTERM, SIGINT, SIGHUP])
         .map_err(|e| format!("cannot handle signals: {e}"))?;
 
-    let mut listeners = Vec::new();
-    for ws in &config.workspaces {
-        let socket = socket_path(&config, &ws.id);
-        match fs::remove_file(&socket) {
-            Err(e) if e.kind() != io::ErrorKind::NotFound => {
-                return Err(format!("cannot replace {}: {e}", socket.display()));
-            }
-            _ => {}
+    let socket = socket_path(&config);
+    match fs::remove_file(&socket) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => {
+            return Err(format!("cannot replace {}: {e}", socket.display()));
         }
-        let listener = UnixListener::bind(&socket)
-            .map_err(|e| format!("cannot listen on {}: {e}", socket.display()))?;
-        fs::set_permissions(&socket, Permissions::from_mode(0o600)).map_err(|e| e.to_string())?;
-        listeners.push((socket, listener));
+        _ => {}
     }
-    let controller = Controller::new(config, providers, path);
-    let connections = Arc::new(AtomicUsize::new(0));
-    let mut sockets = Vec::new();
-    for (index, (socket, listener)) in listeners.into_iter().enumerate() {
-        sockets.push(socket);
-        let (c, n) = (controller.clone(), connections.clone());
-        std::thread::spawn(move || endpoint::listen(listener, c, index, n));
-    }
+    let listener = UnixListener::bind(&socket)
+        .map_err(|e| format!("cannot listen on {}: {e}", socket.display()))?;
+    fs::set_permissions(&socket, Permissions::from_mode(0o600)).map_err(|e| e.to_string())?;
+    let controller = Controller::new(config, path);
+    let c = controller.clone();
+    std::thread::spawn(move || endpoint::listen(listener, c, Arc::new(AtomicUsize::new(0))));
     log("ready");
-    controller.apply_policy(); // Starts the always-on workspaces.
+    controller.reload(); // Starts the always-on workspaces.
 
     for signal in signals.forever() {
         if signal != SIGHUP {
             break;
         }
-        controller.apply_policy();
+        controller.reload();
     }
     log("stopping");
-    for socket in sockets {
-        let _ = fs::remove_file(socket);
-    }
+    let _ = fs::remove_file(socket);
     if controller.shutdown() {
         Ok(())
     } else {
@@ -200,10 +215,8 @@ fn serve(path: &Path) -> Result<(), String> {
 
 fn connect(path: &Path, workspace: &str) -> Result<(), String> {
     let config = Config::load(path)?;
-    if !config.workspaces.iter().any(|w| w.id == workspace) {
-        return Err("unknown workspace".into());
-    }
-    let mut from = UnixStream::connect(socket_path(&config, workspace))
+    config.workspace(workspace)?.ok_or("unknown workspace")?;
+    let mut from = dial(&config, &Hello::Workspace(workspace.into()))
         .map_err(|e| format!("cannot reach the controller: {e}"))?;
     let mut to = from.try_clone().map_err(|e| e.to_string())?;
     std::thread::spawn(move || {

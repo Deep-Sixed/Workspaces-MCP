@@ -1,0 +1,384 @@
+//! End-to-end checks of accounts that come and go while the controller runs.
+
+mod common;
+
+use common::*;
+use serde_json::{Value, json};
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
+use std::process::Command;
+use std::time::Duration;
+
+fn section(rig: &Rig, provider: &str) -> String {
+    format!(
+        "[accounts]\ndirectory='{}'\nprovider='{provider}'\nadapter='mock'\nadapter_version='1'\nimage='{}'\n",
+        rig.dir.join("accounts").display(),
+        example("mock_worker").display()
+    )
+}
+
+/// A controller that was started without any workspace.
+fn empty(limits: &str) -> Rig {
+    let rig = Rig::new(limits, &[]);
+    rig.configure(limits, &[section(&rig, "synthetic")]);
+    rig
+}
+
+fn run(rig: &Rig, args: &[&str]) -> (bool, String) {
+    let out = Command::new(BIN)
+        .args(args)
+        .arg("--config")
+        .arg(rig.config())
+        .output()
+        .unwrap();
+    let text = [out.stdout, out.stderr].concat();
+    (out.status.success(), String::from_utf8(text).unwrap())
+}
+
+fn good(rig: &Rig, args: &[&str]) -> String {
+    let (good, text) = run(rig, args);
+    assert!(good, "{args:?}: {text}");
+    text
+}
+
+fn add(rig: &Rig, id: &str, services: &str) {
+    let text = good(rig, &["add", id, "--services", services]);
+    assert!(!text.contains("Note") && !text.contains("not"), "{text}");
+}
+
+fn file(rig: &Rig, name: &str) -> PathBuf {
+    rig.dir.join("accounts").join(name)
+}
+
+fn tools(c: &mut Client) -> Vec<String> {
+    let r = c.request("tools/list", json!({}));
+    let tools = r["result"]["tools"].as_array().unwrap().iter();
+    tools
+        .map(|t| t["name"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+fn message(r: &Value) -> &str {
+    r["error"]["message"].as_str().unwrap_or_default()
+}
+
+#[test]
+fn accounts_come_and_go_without_a_restart() {
+    let rig = empty("");
+    assert!(good(&rig, &["list"]).contains("no workspaces yet"));
+    let r = rig.dial(&json!({"workspace": "one"})).read();
+    assert_eq!(r["error"]["code"], -32001, "{r}");
+
+    add(&rig, "one", "calendar");
+    let mut one = rig.connect("one");
+    assert_eq!(data(&one.events())["body"]["items"][0]["id"], "one-event-1");
+    let before = rig.containers();
+    let slow = one.begin_scenario("sleep", json!({"ms": 1500}));
+
+    // A second and a third account, while the first one is busy.
+    add(&rig, "two", "gmail,calendar");
+    add(&rig, "three", "gmail");
+    let mut two = rig.connect("two");
+    assert_eq!(data(&two.events())["body"]["items"][0]["id"], "two-event-1");
+    let list = good(&rig, &["list"]);
+    assert!(
+        list.contains("one: calendar; enabled, on demand, made-up data"),
+        "{list}"
+    );
+    assert_eq!(list.lines().count(), 3);
+    let removed = good(&rig, &["remove", "two"]);
+    assert!(removed.contains("Removed workspace two"), "{removed}");
+    assert!(message(&two.events()).contains("connect again"));
+    let r = rig.dial(&json!({"workspace": "two"})).read();
+    assert_eq!(r["error"]["code"], -32001);
+
+    // None of that touched the first one.
+    let r = one.read();
+    assert_eq!((&r["id"], &data(&r)["slept"]), (&json!(slow), &json!(true)));
+    wait_for("the second worker to stop", || rig.containers() == before);
+    good(&rig, &["remove", "one"]);
+    good(&rig, &["remove", "three"]);
+    wait_for("all workers to stop", || rig.containers().is_empty());
+    assert!(good(&rig, &["list"]).contains("no workspaces yet"));
+}
+
+#[test]
+fn each_account_has_its_own_services() {
+    let rig = empty("");
+    add(&rig, "one", "calendar");
+    add(&rig, "two", "gmail,calendar");
+    let (mut one, mut two) = (rig.connect("one"), rig.connect("two"));
+    assert!(!tools(&mut one).contains(&"gmail_search".into()));
+    assert!(tools(&mut two).contains(&"gmail_search".into()));
+    // Connected clients see a change at once.
+    good(&rig, &["set", "one", "--services", "gmail"]);
+    assert_eq!(tools(&mut one), ["gmail_search"]);
+    assert_eq!(one.events()["error"]["code"], -32602);
+    assert!(tools(&mut two).contains(&"calendar_list_events".into()));
+    good(&rig, &["set", "one", "--enabled", "no"]);
+    assert_eq!(one.events()["error"]["code"], -32001);
+    assert_eq!(data(&two.events())["status"], 200);
+}
+
+#[test]
+fn many_accounts_share_a_few_workers() {
+    let rig = empty("max_workers=3\ncall_timeout_ms=20000");
+    good(&rig, &["add", "first", "--services", "calendar"]);
+    let text = fs::read(file(&rig, "first.toml")).unwrap();
+    for n in 0..200 {
+        let path = file(&rig, &format!("account-{n}.toml"));
+        fs::write(&path, &text).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    assert_eq!(good(&rig, &["list"]).lines().count(), 201);
+    let status = |name: &str| {
+        let pid = rig.controller.as_ref().unwrap().id();
+        let text = fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
+        let line = text.lines().find_map(|l| l.strip_prefix(name)).unwrap();
+        let number = line.split_whitespace().next().unwrap();
+        number.parse::<u32>().unwrap()
+    };
+    rig.signal("-HUP");
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(status("Threads:") < 10, "{}", status("Threads:"));
+    // Six at once, with room for three.
+    std::thread::scope(|s| {
+        for n in [0, 40, 80, 120, 160, 199] {
+            let rig = &rig;
+            s.spawn(move || {
+                let id = format!("account-{n}");
+                let r = rig.connect(&id).events();
+                let event = &data(&r)["body"]["items"][0]["id"];
+                assert_eq!(event, &format!("{id}-event-1"), "{r}");
+            });
+        }
+        for _ in 0..50 {
+            assert!(rig.containers().len() <= 3);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    });
+}
+
+#[test]
+fn a_reused_name_is_another_account() {
+    let rig = empty("");
+    add(&rig, "one", "calendar");
+    let mut old = rig.connect("one");
+    old.events();
+    let first = rig.containers();
+    // Removed in the middle of a call.
+    old.begin_scenario("sleep", json!({"ms": 5000}));
+    std::thread::sleep(Duration::from_millis(200));
+    good(&rig, &["remove", "one"]);
+    assert!(old.read()["error"].is_object());
+    add(&rig, "one", "calendar");
+    assert!(message(&old.events()).contains("connect again"));
+    let mut new = rig.connect("one");
+    assert_eq!(data(&new.events())["status"], 200);
+    wait_for("the old worker to stop", || rig.containers().len() == 1);
+    assert_ne!(rig.containers(), first);
+}
+
+#[test]
+fn a_broken_account_does_not_affect_others() {
+    let rig = empty("");
+    add(&rig, "one", "calendar");
+    add(&rig, "two", "calendar");
+    let (mut one, mut two) = (rig.connect("one"), rig.connect("two"));
+    one.events();
+    two.events();
+    fs::write(file(&rig, "one.toml"), "enabled = maybe").unwrap();
+    // Not reported as removed, because repairing it brings it back.
+    let text = good(&rig, &["add", "three", "--services", "gmail"]);
+    assert!(text.contains("Note: account one"), "{text}");
+    assert_eq!(one.events()["error"]["code"], -32001);
+    assert_eq!(data(&two.events())["status"], 200);
+    assert!(good(&rig, &["list"]).contains("one: unusable"));
+    let services = "enabled = true\nservices = ['photos']";
+    fs::write(file(&rig, "one.toml"), services).unwrap();
+    assert_eq!(one.events()["error"]["code"], -32001);
+    fs::write(
+        file(&rig, "one.toml"),
+        services.replace("photos", "calendar"),
+    )
+    .unwrap();
+    assert_eq!(data(&one.events())["status"], 200);
+    // A file that others could change is not trusted.
+    fs::set_permissions(file(&rig, "one.toml"), fs::Permissions::from_mode(0o666)).unwrap();
+    assert_eq!(one.events()["error"]["code"], -32001);
+}
+
+#[test]
+fn unsafe_or_unknown_requests_are_refused() {
+    let rig = empty("");
+    add(&rig, "one", "calendar");
+    for args in [
+        &["add", "one", "--services", "gmail"][..],
+        &["add", "two"],
+        &["add", "two", "--services", "photos"],
+        &["add", "two", "--services", ""],
+        &["add", "../two", "--services", "gmail"],
+        &["set", "two", "--enabled", "no"],
+        &["set", "one", "--enabled", "maybe"],
+        &["set", "one", "--colour", "red"],
+        &["remove", "two"],
+        &["remove", "../accounts/one"],
+    ] {
+        assert!(!run(&rig, args).0, "{args:?}");
+    }
+    assert_eq!(good(&rig, &["list"]).lines().count(), 1);
+    for hello in [
+        json!({"workspace": "../one"}),
+        json!({"jsonrpc": "2.0"}),
+        json!(1),
+    ] {
+        assert_eq!(rig.dial(&hello).read()["error"]["code"], -32001);
+    }
+    // Workspaces in the main file are not the commands' to change.
+    let main = workspace("main", true, CAL);
+    rig.configure("", &[section(&rig, "synthetic"), main]);
+    for args in [
+        &["add", "main", "--services", "gmail"][..],
+        &["set", "main", "--enabled", "no"],
+        &["remove", "main"],
+    ] {
+        assert!(!run(&rig, args).0, "{args:?}");
+    }
+    assert_eq!(data(&rig.connect("main").events())["status"], 200);
+}
+
+#[test]
+fn always_on_can_change_while_running() {
+    let rig = empty("max_workers=2\nidle_timeout_ms=200");
+    add(&rig, "one", "calendar");
+    add(&rig, "two", "calendar");
+    let running = |id: &str| {
+        let name = format!("wsmcp-test-{id}-");
+        rig.containers().iter().any(|c| c.starts_with(&name))
+    };
+    good(&rig, &["set", "one", "--always-on", "yes"]);
+    wait_for("one to start", || running("one"));
+    // One worker must be left for the accounts that are on demand.
+    let text = good(&rig, &["set", "two", "--always-on", "yes"]);
+    assert!(!text.contains("Note"), "all may be always on: {text}");
+    wait_for("two to start", || running("two"));
+    let text = good(&rig, &["add", "a", "--services", "calendar"]);
+    assert!(text.contains("stays on demand"), "{text}");
+    good(&rig, &["set", "two", "--always-on", "no"]);
+    wait_for("two to retire", || !running("two"));
+    assert!(running("one"));
+    good(&rig, &["remove", "one"]);
+    wait_for("one to stop", || rig.containers().is_empty());
+    std::thread::sleep(Duration::from_millis(1500));
+    assert!(rig.containers().is_empty(), "a removed account came back");
+}
+
+#[test]
+fn a_new_image_replaces_the_worker_but_not_the_connection() {
+    let rig = empty("");
+    add(&rig, "one", "calendar");
+    let mut one = rig.connect("one");
+    one.events();
+    let first = rig.containers();
+    let copy = rig.dir.join("mock_worker_2");
+    fs::copy(example("mock_worker"), &copy).unwrap();
+    let old = example("mock_worker").display().to_string();
+    let text = section(&rig, "synthetic").replace(&old, &copy.display().to_string());
+    rig.configure("", &[text]);
+    assert_eq!(data(&one.events())["status"], 200);
+    assert_ne!(rig.containers(), first);
+    let run = fs::read_to_string(rig.dir.join("last-run")).unwrap();
+    assert!(run.contains("mock_worker_2"));
+}
+
+#[test]
+fn workers_wait_for_free_memory() {
+    // More than any computer has.
+    let mut rig = empty("");
+    let limits = "memory_reserve_mib=1048576\ncall_timeout_ms=600";
+    rig.configure(limits, &[section(&rig, "synthetic")]);
+    rig.signal("-TERM");
+    assert!(rig.controller.take().unwrap().wait().unwrap().success());
+    rig.start();
+    add(&rig, "one", "calendar");
+    let r = rig.connect("one").events();
+    assert_eq!(r["error"]["code"], -32004, "{r}");
+    assert!(message(&r).contains("too busy"));
+    assert!(!rig.dir.join("last-run").exists(), "a worker was started");
+}
+
+#[test]
+fn unfinished_cleanup_is_retried_without_a_call() {
+    let rig = empty("");
+    add(&rig, "one", "calendar");
+    rig.connect("one").events();
+    fs::write(rig.dir.join("stubborn"), "").unwrap();
+    add(&rig, "two", "calendar");
+    rig.connect("two").events();
+    fs::write(rig.dir.join("fail-rm"), "").unwrap();
+    good(&rig, &["remove", "two"]);
+    let log = || fs::read_to_string(rig.dir.join("log")).unwrap_or_default();
+    wait_for("a failed cleanup", || log().contains("cleanup failed"));
+    fs::remove_file(rig.dir.join("fail-rm")).unwrap();
+    wait_for("the container to go", || rig.containers().len() == 1);
+    assert_eq!(data(&rig.connect("one").events())["status"], 200);
+}
+
+#[test]
+fn removing_an_account_deletes_its_login() {
+    let mut rig = empty("");
+    rig.signal("-TERM");
+    rig.controller.take().unwrap().wait().unwrap();
+    fs::write(rig.dir.join("ca.pem"), "test authority").unwrap();
+    let google = format!(
+        "[google]\ntest_server='127.0.0.1:1'\ntest_ca='{}/ca.pem'\n",
+        rig.dir.display()
+    );
+    rig.configure("", &[section(&rig, "native"), google]);
+    let text = good(&rig, &["add", "one", "--services", "calendar"]);
+    assert!(text.contains("not running") && text.contains("Sign in"));
+    rig.start();
+    add(&rig, "two", "calendar");
+    let login = |id: &str| {
+        let login = json!({
+            "type": "native_extension", "generation": "one",
+            "scopes": ["https://www.googleapis.com/auth/calendar.readonly"],
+            "files": {"key": "a2V5", "token": format!("token-{id}")},
+        });
+        let path = file(&rig, &format!("{id}.json"));
+        fs::write(&path, login.to_string()).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+    };
+    let token = |c: &mut Client| {
+        let r = c.scenario("native_files", json!({}));
+        data(&r)["files"]["token"].as_str().unwrap().to_owned()
+    };
+    let mut one = rig.connect("one");
+    assert!(message(&one.events()).contains("not signed in"));
+    login("one");
+    login("two");
+    let mut two = rig.connect("two");
+    assert_eq!(token(&mut one), "token-one");
+    assert_eq!(token(&mut two), "token-two");
+    assert!(good(&rig, &["list"]).contains("one: calendar; enabled, on demand, signed in"));
+
+    // A worker that is about to save a renewed login must not bring it back.
+    one.begin_scenario("renew", json!({"token": "late", "ms": 1000}));
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(good(&rig, &["remove", "one"]).contains("at Google too"));
+    assert!(one.read()["error"].is_object());
+    std::thread::sleep(Duration::from_millis(1200));
+    let mut left: Vec<_> = fs::read_dir(rig.dir.join("accounts"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    left.sort();
+    assert_eq!(left, [".lock", "two.json", "two.toml"]);
+    assert_eq!(token(&mut two), "token-two");
+
+    // A login that was left behind is not handed to a new account.
+    login("one");
+    let (good, text) = run(&rig, &["add", "one", "--services", "calendar"]);
+    assert!(!good && text.contains("earlier login"), "{text}");
+}

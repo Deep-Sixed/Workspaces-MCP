@@ -3,13 +3,13 @@
 //! for desktop applications with PKCE. In native mode the extension's service
 //! hands over the tokens in the redirect, which goes to the worker unchanged.
 
-use crate::config::{Config, ProviderKind};
+use crate::config::{Config, ProviderKind, Workspace};
 use crate::controller::Controller;
 use crate::google::{self, Credentials};
 use crate::manifest::{self, Tool};
 use crate::native::{self, Files, Login, Session};
 use crate::worker::{Event, Worker, random_hex};
-use crate::{private, provider};
+use crate::{accounts, private, provider};
 use base64::Engine;
 use base64::prelude::BASE64_URL_SAFE_NO_PAD;
 use serde::Deserialize;
@@ -48,12 +48,10 @@ struct Client {
 
 pub fn run(config_path: &Path, workspace: &str, client: Option<&Path>) -> Result<(), String> {
     let config = Config::load(config_path)?;
-    let index = config
-        .workspaces
-        .iter()
-        .position(|w| w.id == workspace && w.provider != ProviderKind::Synthetic)
+    let ws = &config
+        .workspace(workspace)?
+        .filter(|w| w.provider != ProviderKind::Synthetic)
         .ok_or("no workspace with that name uses Google")?;
-    let ws = &config.workspaces[index];
     let target = ws.credentials.as_deref().expect("checked on load");
     let scopes = native::scopes(&ws.operations);
     if scopes.is_empty() {
@@ -67,7 +65,7 @@ pub fn run(config_path: &Path, workspace: &str, client: Option<&Path>) -> Result
             if !ws.enabled {
                 return Err("enable this workspace before signing in".into());
             }
-            let calendars = native_mode(&config, config_path, index, listener)?;
+            let calendars = native_mode(&config, config_path, ws, listener)?;
             println!("Workspace {workspace} is signed in.");
             if !calendars.is_empty() {
                 println!("It can see these calendars: {}", calendars.join(", "));
@@ -88,6 +86,8 @@ pub fn run(config_path: &Path, workspace: &str, client: Option<&Path>) -> Result
             println!("Workspace {workspace} is signed in as {account}.");
         }
     }
+    // An always-on worker can start now, and an older one must stop.
+    accounts::apply(&config);
     Ok(())
 }
 
@@ -164,10 +164,9 @@ fn own_client(
 fn native_mode(
     config: &Config,
     config_path: &Path,
-    index: usize,
+    ws: &Workspace,
     listener: TcpListener,
 ) -> Result<Vec<String>, String> {
-    let ws = &config.workspaces[index];
     let target = ws.credentials.as_deref().expect("checked on load");
     let scopes = native::scopes(&ws.operations);
     let port = port(&listener)?;
@@ -176,9 +175,11 @@ fn native_mode(
     let (tx, address) = channel();
     let session = Session::sign_in(generation.clone(), scopes.clone(), port, tx);
     let name = format!("wsmcp-{}-{}-login-{}", config.instance, ws.id, random(6)?);
-    let controller = Controller::new(config.clone(), Vec::new(), config_path.to_owned());
+    let controller = Controller::new(config.clone(), config_path.to_owned());
+    let (slot, account) = controller.sign_in_slot(&ws.id)?;
     println!("Starting the workspace...");
-    let worker = Worker::start(&controller, index, name, Some(session)).map_err(|e| e.message)?;
+    let worker = Worker::start(&controller, slot, ws.clone(), account, name, Some(session))
+        .map_err(|e| e.message)?;
 
     let sign_in = || {
         let done = begin(&worker, renew_tool())?;
@@ -200,13 +201,18 @@ fn native_mode(
         }
         worker.finish_sign_in(&query)?;
         finish(&done).map_err(|e| format!("the sign-in could not be completed: {e}"))?;
-        calendars(config, index, &worker)
+        calendars(ws, &worker)
     };
     let outcome = sign_in();
     let clean = worker.stop(&controller);
     let calendars = outcome?;
     if !clean {
         return Err("the sign-in worker could not be removed".into());
+    }
+    // The account may have been removed during the sign-in.
+    let still = Config::load(config_path)?.workspace(&ws.id)?;
+    if !still.is_some_and(|now| now.same_account(ws)) {
+        return Err("this workspace was changed or removed during the sign-in".into());
     }
     let files = worker.files().filter(Files::signed_in);
     let files = files.ok_or("the extension did not keep its login")?;
@@ -250,8 +256,7 @@ fn finish(call: &Receiver<Event>) -> Result<String, String> {
 
 /// The extension cannot tell which account signed in, but calendar names let
 /// the user notice a wrong one.
-fn calendars(config: &Config, index: usize, worker: &Worker) -> Result<Vec<String>, String> {
-    let ws = &config.workspaces[index];
+fn calendars(ws: &Workspace, worker: &Worker) -> Result<Vec<String>, String> {
     let tool = manifest::find(&ws.adapter, &ws.adapter_version)
         .and_then(|m| m.tools.iter().find(|t| t.name == "calendar_list"))
         .filter(|t| t.allowed_by(&ws.operations));

@@ -1,7 +1,8 @@
 //! One isolated worker and its dedicated pipe pair. The workspace identity is
 //! fixed here at launch and is never read from the guest.
 
-use crate::controller::Controller;
+use crate::config::Workspace;
+use crate::controller::{Account, Controller};
 use crate::frame::{self, Channel, Envelope, Line};
 use crate::manifest::Tool;
 use crate::native::{Save, Session};
@@ -35,9 +36,12 @@ pub struct GuestError {
 }
 
 pub struct Worker {
-    pub workspace: usize,
+    /// The controller's number for the account.
+    pub slot: u64,
+    /// As configured when this worker started.
+    pub workspace: Workspace,
+    account: Arc<Account>,
     pub name: String,
-    workspace_id: String,
     lease: String,
     max_frame: usize,
     outbox: Arc<Outbox>,
@@ -117,12 +121,13 @@ fn same_secret(a: &str, b: &str) -> bool {
 impl Worker {
     pub fn start(
         controller: &Arc<Controller>,
-        workspace: usize,
+        slot: u64,
+        workspace: Workspace,
+        account: Arc<Account>,
         name: String,
         session: Option<Session>,
     ) -> Result<Arc<Worker>, StartError> {
         let config = &controller.config;
-        let ws = &config.workspaces[workspace];
         let failed = |message: String| StartError {
             message,
             clean: true,
@@ -154,7 +159,7 @@ impl Worker {
                 Some(Native { session, relay })
             }
         };
-        let mut child = podman::run_command(config, &ws.id, &ws.image, &name)
+        let mut child = podman::run_command(config, &workspace.id, &workspace.image, &name)
             .spawn()
             .map_err(|e| failed(format!("cannot run podman: {e}")))?;
         let stdin = child.stdin.take().expect("stdin is piped");
@@ -163,9 +168,10 @@ impl Worker {
 
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
         let worker = Arc::new(Worker {
+            slot,
             workspace,
+            account,
             name,
-            workspace_id: ws.id.clone(),
             lease,
             max_frame: config.limits.max_frame_bytes,
             outbox: outbox.clone(),
@@ -462,15 +468,15 @@ impl Worker {
         let permitted = || {
             same_secret(&request.lease, &self.lease)
                 && self.call_allows(request.call, &request.operation)
-                && controller.operation_allowed(self.workspace, &request.operation)
+                && controller.operation_allowed(self.slot, &request.operation)
         };
         let denied = (403, json!({"error": "forbidden"}));
         let Some(operation) = provider::operation(&request.operation).filter(|_| permitted())
         else {
             return denied;
         };
-        let response = controller.providers[self.workspace].execute(
-            &self.workspace_id,
+        let response = self.account.provider.execute(
+            &self.workspace.id,
             operation,
             &request.params,
             &permitted,

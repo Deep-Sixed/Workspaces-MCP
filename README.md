@@ -1,6 +1,6 @@
 # Workspaces MCP
 
-Workspaces MCP aims to let an assistant use several Google accounts at once, with a separate MCP endpoint and isolated worker for each account.
+Workspaces MCP aims to let an assistant use any number of Google accounts at once, with a separate MCP connection, isolated worker, services and permissions for each account.
 
 **Synthetic stage.** Each account gets its own microVM running the unmodified Google Workspace extension, with its own login. A small Rust controller starts these workers on demand. This has only been tested against a fake Google with made-up accounts. Do not connect a real account until the first validation below reaches step 3.
 
@@ -44,7 +44,7 @@ Measure provider runtimes and microVMs separately so the full cost of each activ
 - Bind each endpoint to one account and capability profile. Check authorization on every call, including calls made after tool discovery.
 - Serve approved tool schemas without launching workers. Start a disposable Podman microVM using krun on the first authorized call and retire it after idle sessions drain.
 - Give workers no network. In native mode the controller relays a worker's encrypted connections to the few hosts it needs. In managed mode a worker names an approved operation and the controller performs it. The [Google worker](docs/google-worker.md) runs both ways without a fork.
-- Use MCP over stdio inside each worker. Clients reach an endpoint through its private Unix socket or the `connect` command. Evaluate Streamable HTTP for gateway integration.
+- Use MCP over stdio inside each worker. Clients reach a workspace through the `connect` command or the controller's private Unix socket. Evaluate Streamable HTTP for gateway integration.
 
 ## Try the controller
 
@@ -64,17 +64,39 @@ An MCP client that starts servers over stdio can use one entry per account:
 target/release/workspaces-mcp connect alpha --config workspaces.toml
 ```
 
-Set `always_on = true` on a workspace to keep its worker running and skip the start of a few seconds. The [example configuration](workspaces.example.toml) shows the limits for six accounts.
+Set `always_on = true` on a workspace to keep its worker running and skip the start of a few seconds. The [example configuration](workspaces.example.toml) shows the limits.
 
-The configuration file is the live access policy. The controller reads it for every authorization decision, so setting `enabled = false` or removing an operation takes effect on the next check. Send `SIGHUP` to stop workers that lost access at once. If the file is missing, invalid or writable by other users, access is denied. Changing an image, adapter, limit or `always_on` needs a restart.
+The configuration file is the live access policy. The controller reads it for every authorization decision, so setting `enabled = false` or removing an operation takes effect on the next check. Send `SIGHUP` to stop workers that lost access at once. If the file is missing, invalid or writable by other users, access is denied. Changing a limit, or the `[podman]` or `[google]` section, needs a restart.
 
-To add a Google account in native mode, add a workspace with `provider = "native"` and sign in. The command prints an address to open in a browser on the same computer:
+### Add accounts
+
+With an `[accounts]` section in the configuration, accounts come and go while the controller runs. There is no limit on their number, and adding one needs no other change. Choose the services that each account should offer, then sign in. The second command prints an address to open in a browser on the same computer:
 
 ```bash
-target/release/workspaces-mcp login alpha --config workspaces.toml
+target/release/workspaces-mcp add personal --services gmail,calendar --config workspaces.toml
 ```
 
-Repeat for each account. During the synthetic stage the controller refuses native mode unless `[google] test_server` is set, so this cannot reach Google yet.
+```bash
+target/release/workspaces-mcp login personal --config workspaces.toml
+```
+
+Services only allow reading. `gmail` and `calendar` are supported so far. The other commands:
+
+```bash
+target/release/workspaces-mcp list --config workspaces.toml
+```
+
+```bash
+target/release/workspaces-mcp set personal --services calendar --always-on yes --config workspaces.toml
+```
+
+```bash
+target/release/workspaces-mcp remove personal --config workspaces.toml
+```
+
+Changing the services means signing in again, because each login only covers what its account offers. `remove` also deletes the login from this computer. Changes apply at once and leave other accounts and their workers alone.
+
+During the synthetic stage the controller refuses native mode unless `[google] test_server` is set, so this cannot reach Google yet.
 
 Run the tests, which need no Podman:
 

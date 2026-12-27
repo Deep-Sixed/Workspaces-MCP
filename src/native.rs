@@ -113,7 +113,7 @@ impl Login {
 }
 
 /// Signing in again and a worker saving a renewed login must not overlap.
-fn lock(path: &Path) -> Result<File, String> {
+pub fn lock(path: &Path) -> Result<File, String> {
     let mut name = path.as_os_str().to_owned();
     name.push(".lock");
     let file = private::open_lock(Path::new(&name))?;

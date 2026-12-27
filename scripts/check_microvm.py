@@ -65,7 +65,7 @@ def main():
     checks = {}
     controller = start()
     try:
-        alpha, beta = (Client(root / "run" / f"{ws}.sock") for ws in ("alpha", "beta"))
+        alpha, beta = (Client(root / "run", ws) for ws in ("alpha", "beta"))
         host = pathlib.Path("/proc/sys/kernel/random/boot_id").read_text().strip()
         ids = {host, scenario(alpha, "boot_id")["boot_id"], scenario(beta, "boot_id")["boot_id"]}
         checks["separate_guest_kernels"] = len(ids) == 3 and "" not in ids
@@ -83,7 +83,7 @@ def main():
         checks["stalled_worker_outlives_crash"] = len(left) >= 1
         controller = start()
         checks["restart_removes_leftovers"] = workers() == []
-        again = Client(root / "run" / "alpha.sock")
+        again = Client(root / "run", "alpha")
         checks["works_after_restart"] = scenario(again, "sleep")["slept"] is True
         controller.terminate()
         checks["clean_shutdown"] = controller.wait(90) == 0 and workers() == []

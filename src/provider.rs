@@ -115,6 +115,24 @@ pub fn operation(name: &str) -> Option<&'static Operation> {
     OPERATIONS.iter().find(|op| op.name == name)
 }
 
+/// The services a workspace can use, which are the first parts of operation
+/// names. They only cover reading. Anything that sends or changes data must
+/// get a separate name, so that no account gains it by an update.
+pub fn services() -> Vec<&'static str> {
+    let mut names: Vec<_> = OPERATIONS
+        .iter()
+        .filter_map(|op| Some(op.name.split_once('.')?.0))
+        .collect();
+    names.dedup();
+    names
+}
+
+pub fn service(name: &str) -> Option<Vec<String>> {
+    let of = |op: &&Operation| op.name.split_once('.').is_some_and(|(s, _)| s == name);
+    let found: Vec<_> = OPERATIONS.iter().filter(of).collect();
+    (!found.is_empty()).then(|| found.iter().map(|op| op.name.to_owned()).collect())
+}
+
 impl Kind {
     fn accepts(self, value: &Value) -> bool {
         let list = |ok: fn(&Value) -> bool| {

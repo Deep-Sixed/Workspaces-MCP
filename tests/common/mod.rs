@@ -125,8 +125,9 @@ impl Rig {
             .unwrap_or_default()
     }
 
-    pub fn connect(&self, ws: &str) -> Client {
-        let stream = UnixStream::connect(self.dir.join(format!("run/{ws}.sock"))).unwrap();
+    /// Open the controller's socket and send this first line.
+    pub fn dial(&self, hello: &Value) -> Client {
+        let stream = UnixStream::connect(self.dir.join("run/controller.sock")).unwrap();
         stream
             .set_read_timeout(Some(Duration::from_secs(20)))
             .unwrap();
@@ -135,6 +136,12 @@ impl Rig {
             stream,
             next: 0,
         };
+        c.write(hello);
+        c
+    }
+
+    pub fn connect(&self, ws: &str) -> Client {
+        let mut c = self.dial(&json!({"workspace": ws}));
         let r = c.request("initialize", json!({"protocolVersion": "2025-06-18"}));
         assert_eq!(r["result"]["protocolVersion"], "2025-06-18");
         assert_eq!(
