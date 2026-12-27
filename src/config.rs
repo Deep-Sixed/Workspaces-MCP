@@ -59,7 +59,11 @@ pub struct AccountFile {
 #[serde(deny_unknown_fields)]
 pub struct Workspace {
     #[serde(skip)]
+    pub dynamic: bool,
+    #[serde(skip)]
     pub generation: Option<String>,
+    #[serde(skip)]
+    pub login_lock: Option<PathBuf>,
     pub id: String,
     #[serde(default)]
     pub enabled: bool,
@@ -461,6 +465,12 @@ impl Accounts {
         self.directory.join(format!("{id}.json"))
     }
 
+    /// Permanent directory lock shared across account changes, sign-ins and
+    /// token renewals so no per-account lock file can be left behind on removal.
+    pub fn lock_file(&self) -> PathBuf {
+        self.directory.join(".lock")
+    }
+
     fn ids(&self) -> Result<Vec<String>, String> {
         let entries = match std::fs::read_dir(&self.directory) {
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
@@ -495,15 +505,18 @@ impl Accounts {
     }
 
     fn workspace(&self, id: &str, file: AccountFile) -> Workspace {
+        let uses_login = self.provider != ProviderKind::Synthetic;
         Workspace {
+            dynamic: true,
             id: id.to_owned(),
             generation: file.generation,
+            login_lock: uses_login.then(|| self.lock_file()),
             enabled: file.enabled,
             adapter: self.adapter.clone(),
             adapter_version: self.adapter_version.clone(),
             image: self.image.clone(),
             provider: self.provider,
-            credentials: (self.provider != ProviderKind::Synthetic).then(|| self.login(id)),
+            credentials: uses_login.then(|| self.login(id)),
             always_on: file.always_on,
             services: file.services,
             operations: Vec::new(),
@@ -535,6 +548,7 @@ impl Workspace {
     /// while clients stay connected.
     pub fn same_account(&self, other: &Workspace) -> bool {
         self.id == other.id
+            && self.dynamic == other.dynamic
             && self.generation == other.generation
             && self.provider == other.provider
             && self.credentials == other.credentials

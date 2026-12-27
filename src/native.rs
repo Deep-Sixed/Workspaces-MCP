@@ -108,24 +108,24 @@ impl Login {
 
     pub fn store(&self, path: &Path) -> Result<(), String> {
         let _lock = lock(path)?;
+        self.write(path)
+    }
+
+    /// Write the login while the caller already holds its lock file.
+    pub fn write(&self, path: &Path) -> Result<(), String> {
         private::write(path, self).map_err(|e| format!("cannot write {}: {e}", path.display()))
     }
 }
 
-/// Signing in again and a worker saving a renewed login must not overlap.
-pub fn lock(path: &Path) -> Result<File, String> {
+pub fn lock_path(path: &Path) -> PathBuf {
     let mut name = path.as_os_str().to_owned();
     name.push(".lock");
-    let file = private::open_lock(Path::new(&name))?;
-    file.lock().map_err(|e| e.to_string())?;
-    // A remover may have unlinked the lock while we were waiting.
-    use std::os::unix::fs::MetadataExt;
-    let held = file.metadata().map_err(|e| e.to_string())?;
-    let current = std::fs::symlink_metadata(Path::new(&name)).map_err(|e| e.to_string())?;
-    if (held.dev(), held.ino()) != (current.dev(), current.ino()) {
-        return Err("login lock was replaced".into());
-    }
-    Ok(file)
+    PathBuf::from(name)
+}
+
+/// Signing in again and a worker saving a renewed login must not overlap.
+pub fn lock(path: &Path) -> Result<File, String> {
+    private::lock(&lock_path(path))
 }
 
 /// What one native worker holds: the login it was started with.
@@ -138,7 +138,10 @@ pub struct Session {
 }
 
 enum Purpose {
-    Serve(PathBuf),
+    Serve {
+        path: PathBuf,
+        lock: PathBuf,
+    },
     /// Nothing is stored until the whole sign-in has succeeded.
     SignIn {
         port: u16,
@@ -147,12 +150,12 @@ enum Purpose {
 }
 
 impl Session {
-    pub fn serve(login: Login, path: PathBuf) -> Self {
+    pub fn serve(login: Login, path: PathBuf, lock: PathBuf) -> Self {
         Self {
             generation: login.generation,
             scopes: login.scopes,
             files: Mutex::new(login.files),
-            purpose: Purpose::Serve(path),
+            purpose: Purpose::Serve { path, lock },
             began: (Instant::now(), SystemTime::now()),
         }
     }
@@ -187,7 +190,7 @@ impl Session {
 
     pub fn port(&self) -> Option<u16> {
         match self.purpose {
-            Purpose::Serve(_) => None,
+            Purpose::Serve { .. } => None,
             Purpose::SignIn { port, .. } => Some(port),
         }
     }
@@ -208,19 +211,24 @@ impl Session {
     }
 
     pub fn save(&self, save: Save) -> Result<(), &'static str> {
+        self.save_with_hook(save, || {})
+    }
+
+    fn save_with_hook(&self, save: Save, before_lock: impl FnOnce()) -> Result<(), &'static str> {
         if save.data.as_ref().is_some_and(|d| d.len() > MAX_STORED) {
             return Err("worker sent an oversized login");
         }
         let mut files = self.files.lock().unwrap();
         files.set(save);
-        let Purpose::Serve(path) = &self.purpose else {
+        let Purpose::Serve { path, lock } = &self.purpose else {
             return Ok(());
         };
         let store = || {
             if !path.try_exists().map_err(|e| e.to_string())? {
                 return Err("the workspace login was removed".into());
             }
-            let _lock = lock(path)?;
+            before_lock();
+            let _lock = private::lock(lock)?;
             let mut login = Login::load(path)?;
             if login.generation != self.generation {
                 return Err("the workspace signed in again".into());
@@ -353,5 +361,121 @@ mod tests {
         assert!(!lags(s(600), Some(s(630))));
         assert!(lags(s(600), Some(s(4200))));
         assert!(!lags(s(600), None));
+    }
+
+    #[test]
+    fn concurrent_removal_leaves_no_account_lock_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "wsmcp-lock-race-{}",
+            crate::worker::random_hex(12).unwrap()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("extra.json");
+        let shared_lock = dir.join(".lock");
+        let login = Login::new(
+            "gen-1".into(),
+            set(&["https://www.googleapis.com/auth/calendar.readonly"]),
+            Files {
+                key: Some("a2V5".into()),
+                token: Some("dG9rZW4=".into()),
+            },
+        );
+        {
+            let _lock = private::lock(&shared_lock).unwrap();
+            login.write(&path).unwrap();
+        }
+        let session = Session::serve(login, path.clone(), shared_lock.clone());
+
+        // Normal renewal under the shared directory lock succeeds and creates no
+        // per-account lock file.
+        session
+            .save(Save {
+                name: FileName::Token,
+                data: Some("cmVuZXdlZC0x".into()),
+            })
+            .unwrap();
+        assert!(!lock_path(&path).exists());
+
+        // Deterministically simulate `accounts::remove` completing right between
+        // `try_exists()` and acquiring the lock in `Session::save()`.
+        let result = session.save_with_hook(
+            Save {
+                name: FileName::Token,
+                data: Some("cmVuZXdlZC0y".into()),
+            },
+            || {
+                let _lock = private::lock(&shared_lock).unwrap();
+                let _ = std::fs::remove_file(&path);
+            },
+        );
+        assert!(result.is_err());
+
+        let leftovers: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .filter(|name| name.starts_with("extra."))
+            .collect();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            leftovers.is_empty(),
+            "stale renewal recreated account files after removal: {leftovers:?}"
+        );
+    }
+
+    #[test]
+    fn renewal_waiting_on_removal_lock_leaves_no_account_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "wsmcp-lock-wait-{}",
+            crate::worker::random_hex(12).unwrap()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("extra.json");
+        let shared_lock = dir.join(".lock");
+        let login = Login::new(
+            "gen-1".into(),
+            set(&["https://www.googleapis.com/auth/calendar.readonly"]),
+            Files {
+                key: Some("a2V5".into()),
+                token: Some("dG9rZW4=".into()),
+            },
+        );
+        {
+            let _lock = private::lock(&shared_lock).unwrap();
+            login.write(&path).unwrap();
+        }
+        let session = Session::serve(login, path.clone(), shared_lock.clone());
+
+        // Hold the shared lock while a renewal thread passes `try_exists()` and
+        // blocks waiting for `accounts/.lock`, then delete the login and release.
+        let held = private::lock(&shared_lock).unwrap();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let saver = std::thread::spawn(move || {
+            session.save_with_hook(
+                Save {
+                    name: FileName::Token,
+                    data: Some("bGF0ZQ==".into()),
+                },
+                || {
+                    let _ = entered_tx.send(());
+                },
+            )
+        });
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("renewal thread did not reach lock");
+        std::fs::remove_file(&path).unwrap();
+        drop(held);
+
+        assert!(saver.join().unwrap().is_err());
+        let leftovers: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .filter(|name| name.starts_with("extra."))
+            .collect();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            leftovers.is_empty(),
+            "renewal unblocked after removal left account files: {leftovers:?}"
+        );
     }
 }

@@ -86,3 +86,15 @@ pub fn open_lock(path: &Path) -> Result<File, String> {
         .open(path)
         .map_err(|e| format!("cannot open {}: {e}", path.display()))
 }
+
+/// Open and lock `path`, failing if it was unlinked or replaced while waiting.
+pub fn lock(path: &Path) -> Result<File, String> {
+    let file = open_lock(path)?;
+    file.lock().map_err(|e| e.to_string())?;
+    let held = file.metadata().map_err(|e| e.to_string())?;
+    let current = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+    if (held.dev(), held.ino()) != (current.dev(), current.ino()) {
+        return Err("lock file was replaced".into());
+    }
+    Ok(file)
+}

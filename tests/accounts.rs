@@ -585,3 +585,115 @@ fn list_reports_provider_mismatch_and_changed_native_scopes() {
     let list = good(&rig, &["list"]);
     assert!(list.contains("permissions changed"), "{list}");
 }
+
+#[test]
+fn native_login_renewal_and_removal_leave_no_per_account_lock_files() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpStream;
+    use std::process::Stdio;
+
+    let mut rig = empty("");
+    rig.signal("-TERM");
+    rig.controller.take().unwrap().wait().unwrap();
+    fs::write(rig.dir.join("ca.pem"), "test authority").unwrap();
+    let google = format!(
+        "[google]\ntest_server='127.0.0.1:1'\ntest_ca='{}/ca.pem'\n",
+        rig.dir.display()
+    );
+    rig.configure("", &[section(&rig, "native"), google]);
+    rig.start();
+    add(&rig, "one", "calendar");
+    add(&rig, "two", "calendar");
+
+    let sign_in = |id: &str| {
+        let mut process = Command::new(BIN)
+            .args(["login", id, "--config"])
+            .arg(rig.config())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut out = BufReader::new(process.stdout.take().unwrap());
+        let mut url = String::new();
+        while !url.starts_with("https://") {
+            url.clear();
+            assert!(out.read_line(&mut url).unwrap() > 0, "no address was shown");
+        }
+        let state = url.trim().split("state=").nth(1).unwrap();
+        let state = state.replace("%3D", "=").replace("%2B", "+");
+        let state = base64::Engine::decode(&base64::prelude::BASE64_STANDARD, state).unwrap();
+        let state: Value = serde_json::from_slice(&state).unwrap();
+        let port: u16 = state["uri"]
+            .as_str()
+            .unwrap()
+            .strip_prefix("http://127.0.0.1:")
+            .unwrap()
+            .split('/')
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        let query = format!(
+            "access_token=access-{id}&refresh_token=native-{id}&scope=https://www.googleapis.com/auth/calendar.readonly&token_type=Bearer&expiry_date=1&state={}",
+            "ab".repeat(16)
+        );
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        write!(stream, "GET /oauth2callback?{query} HTTP/1.1\r\n\r\n").unwrap();
+        let mut answer = String::new();
+        let _ = stream.read_to_string(&mut answer);
+        let mut text = String::new();
+        out.read_to_string(&mut text).unwrap();
+        process
+            .stderr
+            .take()
+            .unwrap()
+            .read_to_string(&mut text)
+            .unwrap();
+        assert!(process.wait().unwrap().success(), "{id} login: {text}");
+    };
+
+    let entries = || {
+        let mut names: Vec<_> = fs::read_dir(rig.dir.join("accounts"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    };
+
+    sign_in("one");
+    sign_in("two");
+    assert_eq!(
+        entries(),
+        [".lock", "one.json", "one.toml", "two.json", "two.toml"]
+    );
+
+    let mut two = rig.connect("two");
+    assert!(data(&two.scenario("native_files", json!({})))["files"]["key"].is_string());
+    let kept = rig.containers();
+    assert_eq!(kept.len(), 1);
+
+    let mut one = rig.connect("one");
+    assert_eq!(
+        data(&one.scenario("renew", json!({"token": "renew-1"})))["saved"],
+        true
+    );
+    assert_eq!(
+        entries(),
+        [".lock", "one.json", "one.toml", "two.json", "two.toml"]
+    );
+
+    // Trigger an overlapping renewal while removing `one`; `two` keeps its worker
+    // and no `one.*` file (including `one.json.lock`) can remain.
+    one.begin_scenario("renew", json!({"token": "renew-late", "ms": 300}));
+    std::thread::sleep(Duration::from_millis(50));
+    good(&rig, &["remove", "one"]);
+    assert!(one.read()["error"].is_object());
+    wait_for("only two's worker remains", || rig.containers() == kept);
+    assert_eq!(entries(), [".lock", "two.json", "two.toml"]);
+    assert_eq!(
+        data(&two.scenario("renew", json!({"token": "two-renewed"})))["saved"],
+        true
+    );
+    assert_eq!(entries(), [".lock", "two.json", "two.toml"]);
+}

@@ -155,20 +155,17 @@ pub fn run(config_path: &Path, workspace: &str, client: Option<&Path>) -> Result
 /// Serialize credential commits with `add`/`remove` and verify that the
 /// workspace is still the exact same account generation before writing.
 fn commit_guard(config: &Config, path: &Path, ws: &Workspace) -> Result<Option<File>, String> {
-    let dynamic = !config.workspaces.iter().any(|w| w.id == ws.id);
-    let lock = if dynamic {
+    let lock = if ws.dynamic {
         Some(accounts::open(config)?.1)
     } else {
         None
     };
     let fresh = Config::load(path)?;
-    if dynamic == fresh.workspaces.iter().any(|w| w.id == ws.id)
-        || !fresh.workspace(&ws.id)?.is_some_and(|now| {
-            now.enabled
-                && now.same_account(ws)
-                && native::scopes(&now.operations) == native::scopes(&ws.operations)
-        })
-    {
+    if !fresh.workspace(&ws.id)?.is_some_and(|now| {
+        now.enabled
+            && now.same_account(ws)
+            && native::scopes(&now.operations) == native::scopes(&ws.operations)
+    }) {
         return Err("this workspace was changed or removed during the sign-in".into());
     }
     Ok(lock)
@@ -323,7 +320,12 @@ fn native_mode(
     let _guard = commit_guard(config, config_path, ws)?;
     let files = worker.files().filter(Files::signed_in);
     let files = files.ok_or("the extension did not keep its login")?;
-    Login::new(generation, scopes, files).store(target)?;
+    let login = Login::new(generation, scopes, files);
+    if _guard.is_some() {
+        login.write(target)?;
+    } else {
+        login.store(target)?;
+    }
     Ok(calendars)
 }
 

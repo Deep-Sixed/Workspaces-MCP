@@ -648,8 +648,12 @@ impl Controller {
         let name = format!("wsmcp-{}-{}-{suffix}", self.config.instance, ws.id);
         let began = Instant::now();
         let session = login.map(|login| {
-            let file = ws.credentials.clone();
-            Session::serve(login, file.expect("checked on load"))
+            let file = ws.credentials.clone().expect("checked on load");
+            let lock = ws
+                .login_lock
+                .clone()
+                .unwrap_or_else(|| native::lock_path(&file));
+            Session::serve(login, file, lock)
         });
         match Worker::start(self, index, ws, account, name.clone(), session) {
             Ok(worker) => {

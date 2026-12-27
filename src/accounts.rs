@@ -47,8 +47,7 @@ pub(crate) fn open(config: &Config) -> Result<(&Accounts, File), String> {
         .as_ref()
         .ok_or("the configuration has no [accounts] section")?;
     crate::private_dir(&accounts.directory)?;
-    let lock = private::open_lock(&accounts.directory.join(".lock"))?;
-    lock.lock().map_err(|e| e.to_string())?;
+    let lock = private::lock(&accounts.lock_file())?;
     Ok((accounts, lock))
 }
 
@@ -204,13 +203,10 @@ pub fn remove(config: &Path, id: &str) -> Result<(), String> {
     apply(&config);
     let login = accounts.login(id);
     let had_login = present(&login)?;
-    {
-        // A worker that stores a renewed login holds this lock, and stores
-        // nothing once the file is gone.
-        let _lock = native::lock(&login)?;
-        gone(&login)?;
-        gone(&login.with_extension("json.lock"))?;
-    }
+    // `_lock` (`accounts/.lock`) already serializes with renewals and sign-in,
+    // so no per-account lock file is needed or created here.
+    gone(&login)?;
+    gone(&native::lock_path(&login))?;
     println!("Removed workspace {id}.");
     if had_login {
         println!(
