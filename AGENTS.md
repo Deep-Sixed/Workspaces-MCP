@@ -11,6 +11,13 @@ Build the controller in stable Rust and ship one native executable. Keep routing
 - Label every worker as owned by this controller instance. At startup, find and remove workers left by an earlier run of that instance before accepting calls.
 - Keep real credentials and account data outside Git. Preserve isolation and authorization when optimizing.
 
+## Accounts and capacity
+
+- Support any number of registered accounts, starting from zero. Account counts used in tests and benchmarks, such as two or six, are scenarios and never design limits. Never hardcode an account count or account-specific logic. Adding an account must need no code change.
+- Add and remove accounts at runtime, without a controller restart and without disturbing other accounts.
+- Treat each account as its own workspace, with its own login, worker, enabled services, permissions and lifecycle. Enable a service for one account without enabling it for others, and request only the Google permissions that its enabled services need.
+- Keep registered accounts separate from running workers. Bound running workers by configured limits and by CPU and memory reserves. An account without a worker must cost little more than its configuration. Retiring a worker must not sign its account out.
+
 ## Validation
 
 Follow the README validation order. Repeat any failed or partial group before advancing. Use synthetic identities until isolation and mock authorization checks pass.
