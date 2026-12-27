@@ -363,6 +363,17 @@ fn removing_an_account_deletes_its_login() {
     assert_eq!(token(&mut two), "token-two");
     assert!(good(&rig, &["list"]).contains("one: calendar; enabled, on demand, signed in"));
 
+    good(&rig, &["set", "one", "--services", "gmail,calendar"]);
+    assert!(
+        good(&rig, &["list"])
+            .lines()
+            .any(|l| l.starts_with("one:") && l.contains("not signed in"))
+    );
+    assert!(
+        !good(&rig, &["set", "one", "--services", "calendar,gmail"])
+            .contains("permissions changed")
+    );
+    good(&rig, &["set", "one", "--services", "calendar"]);
     // A worker that is about to save a renewed login must not bring it back.
     one.begin_scenario("renew", json!({"token": "late", "ms": 1000}));
     std::thread::sleep(Duration::from_millis(200));
@@ -381,4 +392,45 @@ fn removing_an_account_deletes_its_login() {
     login("one");
     let (good, text) = run(&rig, &["add", "one", "--services", "calendar"]);
     assert!(!good && text.contains("earlier login"), "{text}");
+}
+
+#[test]
+fn invalid_native_configuration_cannot_leave_an_account() {
+    let rig = empty("");
+    rig.configure("", &[section(&rig, "native")]);
+    assert!(!run(&rig, &["add", "one", "--services", "calendar"]).0);
+    assert!(!file(&rig, "one.toml").exists());
+}
+
+#[test]
+fn dangling_login_is_not_an_empty_slot() {
+    let rig = empty("");
+    add(&rig, "one", "calendar");
+    let path = file(&rig, "two.json");
+    std::os::unix::fs::symlink("missing", &path).unwrap();
+    assert!(!run(&rig, &["add", "two", "--services", "gmail"]).0);
+    assert!(!file(&rig, "two.toml").exists());
+}
+
+#[test]
+fn cancelled_start_cannot_keep_a_revoked_worker() {
+    let rig = empty("idle_timeout_ms=60000");
+    add(&rig, "one", "calendar");
+    let pause = rig.dir.join("pause-run");
+    fs::write(&pause, "").unwrap();
+    let mut client = rig.connect("one");
+    client.begin_scenario("sleep", json!({"ms":10}));
+    wait_for("worker start", || rig.dir.join("last-run").exists());
+    drop(client);
+    good(
+        &rig,
+        &["set", "one", "--enabled", "no", "--always-on", "yes"],
+    );
+    fs::remove_file(pause).unwrap();
+    wait_for("worker to finish starting", || {
+        fs::read_to_string(rig.dir.join("log"))
+            .unwrap_or_default()
+            .contains(" started (")
+    });
+    wait_for("revoked worker to retire", || rig.containers().is_empty());
 }

@@ -41,7 +41,7 @@ pub fn apply(config: &Config) {
 }
 
 /// The directory of accounts, locked against other commands.
-fn open(config: &Config) -> Result<(&Accounts, File), String> {
+pub(crate) fn open(config: &Config) -> Result<(&Accounts, File), String> {
     let accounts = config
         .accounts
         .as_ref()
@@ -105,9 +105,21 @@ fn write(accounts: &Accounts, id: &str, file: &AccountFile) -> Result<(), String
         file.always_on,
         names.join(", ")
     );
+    let text = match &file.generation {
+        Some(g) => format!("generation = '{g}'\n{text}"),
+        None => text,
+    };
     let path = accounts.file(id);
     private::write_bytes(&path, text.as_bytes())
         .map_err(|e| format!("cannot write {}: {e}", path.display()))
+}
+
+fn present(path: &Path) -> Result<bool, String> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.to_string()),
+    }
 }
 
 pub fn add(id: &str, options: &[&str]) -> Result<(), String> {
@@ -118,29 +130,32 @@ pub fn add(id: &str, options: &[&str]) -> Result<(), String> {
         return Err("names are 1-32 lowercase letters, digits or hyphens".into());
     }
     let (accounts, _lock) = open(&config)?;
-    if accounts.file(id).exists() || config.workspaces.iter().any(|ws| ws.id == id) {
+    if present(&accounts.file(id))? || config.workspaces.iter().any(|ws| ws.id == id) {
         return Err(format!("workspace {id} already exists"));
     }
     // It could belong to another person's account.
     let login = accounts.login(id);
-    if login.exists() {
+    if present(&login)? {
         return Err(format!(
             "an earlier login is still at {}; delete it first",
             login.display()
         ));
     }
     let file = AccountFile {
+        generation: if accounts.provider == crate::config::ProviderKind::Synthetic {
+            None
+        } else {
+            Some(crate::worker::random_hex(16).map_err(|e| e.to_string())?)
+        },
         enabled: options.enabled.unwrap_or(true),
         always_on: options.always_on.unwrap_or(false),
         services,
     };
+    let ws = config.account_workspace(accounts, id, file.clone())?;
     write(accounts, id, &file)?;
     println!("Added workspace {id}: {}.", file.services.join(", "));
     apply(&config);
-    if config
-        .workspace(id)?
-        .is_some_and(|ws| ws.credentials.is_some())
-    {
+    if ws.credentials.is_some() {
         println!("Sign in with the login command next.");
     }
     Ok(())
@@ -160,7 +175,13 @@ pub fn set(id: &str, options: &[&str]) -> Result<(), String> {
     write(accounts, id, &file)?;
     println!("Changed workspace {id}.");
     apply(&config);
-    if file.services != before && accounts.login(id).exists() {
+    if file
+        .services
+        .iter()
+        .collect::<std::collections::BTreeSet<_>>()
+        != before.iter().collect()
+        && accounts.login(id).exists()
+    {
         println!("Its permissions changed. Run the login command again.");
     }
     Ok(())
@@ -182,8 +203,8 @@ pub fn remove(config: &Path, id: &str) -> Result<(), String> {
     gone(&accounts.file(id))?;
     apply(&config);
     let login = accounts.login(id);
-    let had_login = login.exists();
-    if had_login {
+    let had_login = present(&login)?;
+    {
         // A worker that stores a renewed login holds this lock, and stores
         // nothing once the file is gone.
         let _lock = native::lock(&login)?;
@@ -243,8 +264,18 @@ pub fn list(config: &Path) -> Result<(), String> {
         };
         let login = match &ws.credentials {
             None => "made-up data",
-            Some(path) if google::Credentials::load(path).is_ok() => "signed in",
-            Some(path) if native::Login::load(path).is_ok_and(|l| l.files.signed_in()) => {
+            Some(path)
+                if ws.provider == crate::config::ProviderKind::Google
+                    && google::Credentials::load(path).is_ok() =>
+            {
+                "signed in"
+            }
+            Some(path)
+                if ws.provider == crate::config::ProviderKind::Native
+                    && native::Login::load(path).is_ok_and(|l| {
+                        l.files.signed_in() && l.scopes == native::scopes(&ws.operations)
+                    }) =>
+            {
                 "signed in"
             }
             Some(_) => "not signed in",

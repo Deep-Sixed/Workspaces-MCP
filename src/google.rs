@@ -222,10 +222,16 @@ impl Account {
         request: &Request,
         permitted: &dyn Fn() -> bool,
     ) -> Result<(u16, Value), Refusal> {
+        if !permitted() {
+            return Err(FORBIDDEN);
+        }
         let mut token = self.access_token(None)?;
         let mut response = self.send(request, &token, permitted)?;
         if response.status() == 401 {
             // Every operation only reads, so sending it twice is safe.
+            if !permitted() {
+                return Err(FORBIDDEN);
+            }
             token = self.access_token(Some(&token))?;
             response = self.send(request, &token, permitted)?;
         }
