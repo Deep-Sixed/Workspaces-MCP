@@ -118,6 +118,13 @@ pub fn lock(path: &Path) -> Result<File, String> {
     name.push(".lock");
     let file = private::open_lock(Path::new(&name))?;
     file.lock().map_err(|e| e.to_string())?;
+    // A remover may have unlinked the lock while we were waiting.
+    use std::os::unix::fs::MetadataExt;
+    let held = file.metadata().map_err(|e| e.to_string())?;
+    let current = std::fs::symlink_metadata(Path::new(&name)).map_err(|e| e.to_string())?;
+    if (held.dev(), held.ino()) != (current.dev(), current.ino()) {
+        return Err("login lock was replaced".into());
+    }
     Ok(file)
 }
 

@@ -31,6 +31,9 @@ fn main() {
     match args[0] {
         "run" => {
             fs::write(base.join("last-run"), args.join("\n")).unwrap();
+            while flag("pause-run") {
+                std::thread::sleep(Duration::from_millis(5));
+            }
             if flag("fail-run") {
                 eprintln!("Error: image not known");
                 exit(125);

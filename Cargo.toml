@@ -7,6 +7,8 @@ description = "Isolated per-account MCP endpoints behind one native controller"
 publish = false
 
 [dependencies]
+# Already linked transitively. Use platform-specific open flags.
+libc = "0.2"
 # Already part of rustls. Used directly for one SHA-256 hash.
 aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys"] }
 base64 = { version = "0.23", default-features = false, features = ["std"] }

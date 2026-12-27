@@ -6,7 +6,7 @@ use serde::Deserialize;
 use std::collections::HashSet;
 use std::io::{ErrorKind, Read};
 use std::net::SocketAddr;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -49,6 +49,7 @@ pub struct Accounts {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct AccountFile {
+    pub generation: Option<String>,
     pub enabled: bool,
     pub always_on: bool,
     pub services: Vec<String>,
@@ -57,6 +58,8 @@ pub struct AccountFile {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Workspace {
+    #[serde(skip)]
+    pub generation: Option<String>,
     pub id: String,
     #[serde(default)]
     pub enabled: bool,
@@ -224,9 +227,18 @@ pub fn valid_name(name: &str) -> bool {
 
 impl Config {
     pub fn load(path: &Path) -> Result<Self, String> {
-        let file = std::fs::File::open(path)
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
+            .open(path)
             .map_err(|e| format!("cannot open {}: {e}", path.display()))?;
         let meta = file.metadata().map_err(|e| e.to_string())?;
+        if !meta.is_file() || meta.uid() != crate::current_uid()? {
+            return Err(format!(
+                "{} must be a regular file owned by this user",
+                path.display()
+            ));
+        }
         if meta.mode() & 0o022 != 0 {
             return Err(format!(
                 "{} must not be writable by group or others",
@@ -270,6 +282,13 @@ impl Config {
         {
             return Err("google.test_server must be a loopback address".into());
         }
+        let parent = |path: &Path| {
+            path.components()
+                .any(|c| c == std::path::Component::ParentDir)
+        };
+        if self.accounts.as_ref().is_some_and(|a| parent(&a.directory)) {
+            return Err("accounts.directory cannot contain ..".into());
+        }
         let kept = self.workspaces.iter().filter(|w| w.always_on).count();
         let others = usize::from(kept < self.workspaces.len());
         if kept > 0 && kept + others > self.limits.max_workers {
@@ -293,6 +312,9 @@ impl Config {
                 return Err(format!("workspace {} has an invalid image", ws.id));
             }
             if let Some(path) = &ws.credentials {
+                if parent(path) {
+                    return Err("credential paths cannot contain ..".into());
+                }
                 if !logins.insert(path) {
                     return Err(format!("workspace {} shares its credentials file", ws.id));
                 }
@@ -360,12 +382,18 @@ impl Config {
         let Some(file) = accounts.read(id)? else {
             return Ok(None);
         };
-        let ws = accounts.workspace(id, file);
-        let ws = ws.expand().and_then(|ws| {
-            self.check_workspace(&ws)?;
-            Ok(ws)
-        });
-        ws.map(Some)
+        self.account_workspace(accounts, id, file).map(Some)
+    }
+
+    pub fn account_workspace(
+        &self,
+        accounts: &Accounts,
+        id: &str,
+        file: AccountFile,
+    ) -> Result<Workspace, String> {
+        let ws = accounts.workspace(id, file).expand()?;
+        self.check_workspace(&ws)?;
+        Ok(ws)
     }
 
     /// Every configured workspace. One that is unusable does not hide the rest.
@@ -420,19 +448,27 @@ impl Accounts {
 
     pub fn read(&self, id: &str) -> Result<Option<AccountFile>, String> {
         let path = self.file(id);
-        match std::fs::symlink_metadata(&path) {
-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-            _ => {}
+        let Some(data) = private::read_optional(&path)? else {
+            return Ok(None);
+        };
+        let text =
+            String::from_utf8(data).map_err(|_| format!("{} is not text", path.display()))?;
+        let file: AccountFile =
+            toml::from_str(&text).map_err(|e| format!("account {id}: {}", e.message()))?;
+        if file
+            .generation
+            .as_ref()
+            .is_some_and(|s| s.len() != 32 || !s.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
+            return Err("invalid account generation".into());
         }
-        let text = String::from_utf8(private::read(&path)?)
-            .map_err(|_| format!("{} is not text", path.display()))?;
-        let file = toml::from_str(&text).map_err(|e| format!("account {id}: {}", e.message()))?;
         Ok(Some(file))
     }
 
     fn workspace(&self, id: &str, file: AccountFile) -> Workspace {
         Workspace {
             id: id.to_owned(),
+            generation: file.generation,
             enabled: file.enabled,
             adapter: self.adapter.clone(),
             adapter_version: self.adapter_version.clone(),
@@ -470,6 +506,7 @@ impl Workspace {
     /// while clients stay connected.
     pub fn same_account(&self, other: &Workspace) -> bool {
         self.id == other.id
+            && self.generation == other.generation
             && self.provider == other.provider
             && self.credentials == other.credentials
     }
@@ -492,6 +529,16 @@ mod tests {
         );
         let c: Config = toml::from_str(&text).map_err(|e| e.message().to_string())?;
         c.validate().map(|()| c)
+    }
+
+    #[test]
+    fn no_parent_components_in_credential_paths() {
+        let mut c = parse("", "").unwrap();
+        c.workspaces[0].provider = ProviderKind::Google;
+        c.workspaces[0].credentials = Some("/one/../two.json".into());
+        assert!(c.validate().is_err());
+        c.workspaces[0].credentials = Some("/two.json".into());
+        c.validate().unwrap();
     }
 
     #[test]

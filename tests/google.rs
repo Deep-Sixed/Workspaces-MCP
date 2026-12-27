@@ -414,3 +414,29 @@ fn a_refused_or_incomplete_login_keeps_the_old_file() {
         assert_eq!(fs::read(google.login_file("alpha")).unwrap(), before);
     }
 }
+
+#[test]
+fn managed_login_cannot_resurrect_a_removed_workspace() {
+    let google = Google::start();
+    let rig = Rig::new("", &[google.settings()]);
+    rig.configure("",&[google.settings(),format!("[accounts]\ndirectory='{}/accounts'\nprovider='google'\nadapter='mock'\nadapter_version='1'\nimage='{}'\n",rig.dir.display(),example("mock_worker").display())]);
+    let cmd = |args: &[&str]| {
+        assert!(
+            Command::new(BIN)
+                .args(args)
+                .arg("--config")
+                .arg(rig.config())
+                .status()
+                .unwrap()
+                .success()
+        )
+    };
+    cmd(&["add", "alpha", "--services", "calendar"]);
+    let (mut login, _out, url) = begin_login(&google, &rig);
+    cmd(&["remove", "alpha"]);
+    let code = format!("code=code-erin.{}", parameter(&url, "code_challenge"));
+    let state = parameter(&url, "state");
+    assert!(redirect(&url, &format!("state={state}&{code}")).starts_with("HTTP/1.1 200"));
+    assert!(!login.wait().unwrap().success());
+    assert!(!rig.dir.join("accounts/alpha.json").exists());
+}

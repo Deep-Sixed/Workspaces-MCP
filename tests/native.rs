@@ -442,3 +442,52 @@ fn an_incomplete_sign_in_keeps_the_old_login() {
         .unwrap();
     assert!(!refused.status.success());
 }
+
+#[test]
+fn interrupted_browser_wait_removes_the_worker() {
+    let echo = Echo::start();
+    let rig = echo.rig("");
+    for signal in ["-INT", "-TERM"] {
+        let mut login = begin_sign_in(&rig);
+        assert!(
+            Command::new("kill")
+                .args([signal, &login.process.id().to_string()])
+                .status()
+                .unwrap()
+                .success()
+        );
+        wait_for("login to exit", || {
+            login.process.try_wait().unwrap().is_some()
+        });
+        assert!(!login.process.wait().unwrap().success());
+        assert!(rig.containers().is_empty());
+        assert!(!login_file(&rig, "alpha").exists());
+    }
+}
+
+#[test]
+fn replacement_cannot_inherit_a_pending_login() {
+    let echo = Echo::start();
+    let rig = echo.rig("");
+    rig.configure("", &[format!("[google]\ntest_server='127.0.0.1:{}'\ntest_ca='{}/ca.pem'\n[accounts]\ndirectory='{}/accounts'\nprovider='native'\nadapter='mock'\nadapter_version='1'\nimage='{}'\n",echo.port,rig.dir.display(),rig.dir.display(),example("mock_worker").display())]);
+    let cmd = |args: &[&str]| {
+        assert!(
+            Command::new(BIN)
+                .args(args)
+                .arg("--config")
+                .arg(rig.config())
+                .status()
+                .unwrap()
+                .success()
+        )
+    };
+    let add = || cmd(&["add", "alpha", "--services", "calendar,gmail"]);
+    add();
+    let login = begin_sign_in(&rig);
+    cmd(&["remove", "alpha"]);
+    add();
+    login.redirect(&answer("access-erin", &format!("{GMAIL} {CALENDAR}")));
+    let (ok, text) = login.finish();
+    assert!(!ok && text.contains("changed or removed"), "{text}");
+    assert!(!rig.dir.join("accounts/alpha.json").exists());
+}

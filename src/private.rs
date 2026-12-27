@@ -10,11 +10,19 @@ pub const MAX_FILE_BYTES: u64 = 32 * 1024;
 
 /// Refuses files that other users could read or replace.
 pub fn read(path: &Path) -> Result<Vec<u8>, String> {
-    let file = OpenOptions::new()
+    read_optional(path)?.ok_or_else(|| format!("cannot open {}: file not found", path.display()))
+}
+
+pub fn read_optional(path: &Path) -> Result<Option<Vec<u8>>, String> {
+    let file = match OpenOptions::new()
         .read(true)
-        .custom_flags(0o4000) // O_NONBLOCK: opening a FIFO must not hang.
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
         .open(path)
-        .map_err(|e| format!("cannot open {}: {e}", path.display()))?;
+    {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("cannot open {}: {e}", path.display())),
+    };
     let meta = file.metadata().map_err(|e| e.to_string())?;
     if !meta.is_file() || meta.uid() != crate::current_uid()? || meta.mode() & 0o077 != 0 {
         return Err(format!(
@@ -22,7 +30,7 @@ pub fn read(path: &Path) -> Result<Vec<u8>, String> {
             path.display()
         ));
     }
-    read_bounded(file)
+    read_bounded(file).map(Some)
 }
 
 pub fn read_bounded(file: File) -> Result<Vec<u8>, String> {
@@ -73,6 +81,7 @@ pub fn open_lock(path: &Path) -> Result<File, String> {
         .write(true)
         .create(true)
         .truncate(false)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .mode(0o600)
         .open(path)
         .map_err(|e| format!("cannot open {}: {e}", path.display()))

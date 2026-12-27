@@ -41,6 +41,7 @@ struct State {
 }
 
 struct Connection {
+    cancelled: Arc<std::sync::atomic::AtomicBool>,
     input: SyncSender<Vec<u8>>,
     /// Set once connected.
     stream: Option<TcpStream>,
@@ -91,7 +92,14 @@ impl Relay {
                 // The guest sends one chunk and then waits until it is written.
                 let (input, chunks) = sync_channel(1);
                 let stream = None;
-                state.open.insert(id, Connection { input, stream });
+                state.open.insert(
+                    id,
+                    Connection {
+                        input,
+                        stream,
+                        cancelled: Arc::default(),
+                    },
+                );
                 let (relay, slot) = (self.clone(), self.slots.clone());
                 std::thread::spawn(move || {
                     let _slot = slot;
@@ -119,7 +127,7 @@ impl Relay {
                 }
             }
             Message::Close {} => {
-                end(state.open.remove(&id));
+                self.end(state.open.remove(&id));
                 Ok(())
             }
         }
@@ -167,7 +175,12 @@ impl Relay {
 
     fn receive(&self, id: u64, mut stream: TcpStream) {
         let mut buf = vec![0; self.chunk];
-        while let Ok(n @ 1..) = stream.read(&mut buf) {
+        loop {
+            let n = match stream.read(&mut buf) {
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Ok(n @ 1..) => n,
+                _ => break,
+            };
             let data = json!({"data": BASE64_STANDARD.encode(&buf[..n])});
             if self.send_relayed(id, &data).is_err() {
                 return;
@@ -177,12 +190,21 @@ impl Relay {
         if self.state.lock().unwrap().open.contains_key(&id) {
             let _ = self.send_relayed(id, &json!({"end": {}}));
         }
-        end(self.state.lock().unwrap().open.remove(&id));
+        self.end(self.state.lock().unwrap().open.remove(&id));
     }
 
     fn send_relayed(&self, id: u64, message: &Value) -> Result<(), &'static str> {
         let frame = frame::encode(Channel::Relay, id, message, self.max_frame)?;
-        self.outbox.push_relayed(frame)
+        let cancelled = self
+            .state
+            .lock()
+            .unwrap()
+            .open
+            .get(&id)
+            .ok_or("connection closed")?
+            .cancelled
+            .clone();
+        self.outbox.push_relayed(frame, &cancelled)
     }
 
     fn tell(&self, id: u64, message: &Value) -> Result<(), &'static str> {
@@ -192,28 +214,30 @@ impl Relay {
 
     fn close(&self, id: u64, reason: &str) {
         let found = self.state.lock().unwrap().open.remove(&id);
-        if found.is_some() {
+        let notify = found.is_some();
+        self.end(found);
+        if notify {
             let _ = self.tell(id, &json!({"closed": reason}));
         }
-        end(found);
     }
 
     /// Cut every connection. The guest is told before anything sent later.
     pub fn close_all(&self, reason: &str) {
         let open = std::mem::take(&mut self.state.lock().unwrap().open);
         for (id, connection) in open {
+            self.end(Some(connection));
             let _ = self.tell(id, &json!({"closed": reason}));
-            end(Some(connection));
+        }
+    }
+    fn end(&self, connection: Option<Connection>) {
+        if let Some(c) = &connection {
+            self.outbox.cancel(&c.cancelled);
+        }
+        if let Some(stream) = connection.and_then(|c| c.stream) {
+            let _ = stream.shutdown(Shutdown::Both);
         }
     }
 }
-
-fn end(connection: Option<Connection>) {
-    if let Some(stream) = connection.and_then(|c| c.stream) {
-        let _ = stream.shutdown(Shutdown::Both);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

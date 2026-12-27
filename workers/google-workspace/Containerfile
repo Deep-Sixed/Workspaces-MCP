@@ -17,5 +17,6 @@ COPY --from=build /app/LICENSE /app/gemini-extension.json /app/
 COPY --from=build /app/workspace-server/dist/index.js /app/workspace-server/dist/
 COPY workers/google-workspace/shim.js workers/google-workspace/native.js workers/google-workspace/keytar.js /shim/
 # The server creates this directory at startup, and the image is read-only.
-RUN mkdir /app/logs
+RUN mkdir /app/logs && chown node:node /app/logs
+USER node
 ENTRYPOINT ["node", "/shim/shim.js"]

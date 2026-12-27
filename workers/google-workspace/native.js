@@ -97,14 +97,18 @@ function replaceNetwork(testCa) {
     if (options.socket) return connect(...args);
     const socket = new Connection(options.host, Number(options.port));
     const servername = options.servername || options.host;
-    const secure = connect({ ...options, socket, servername, ...(testCa && { ca: testCa }) }, ...args.slice(1));
-    socket.tls = secure;
-    return secure;
+    try {
+      socket.tls = connect({ ...options, socket, servername, ...(testCa && { ca: testCa }) }, ...args.slice(1));
+      return socket.tls;
+    } catch (error) {
+      socket.destroy();
+      throw error;
+    }
   };
 }
 
 /** The server keeps two files beside its code. Keep them on the host instead. */
-function replaceFiles(root, files) {
+function replaceFiles(root, files, context) {
   const names = new Map([
     [path.join(root, '.gemini-cli-workspace-master-key'), 'key'],
     [path.join(root, 'gemini-cli-workspace-token.json'), 'token'],
@@ -131,6 +135,7 @@ function replaceFiles(root, files) {
   });
   replace('writeFile', (name, data) => save(name, Buffer.from(data).toString('base64')));
   replace('unlink', (name) => {
+    if (context()?.keepLogin) return;
     if (files[name] == null) throw missing();
     return save(name, null);
   });
@@ -139,13 +144,13 @@ function replaceFiles(root, files) {
 /**
  * The server deletes its login whenever a renewal fails, even if its service
  * was only out of reach for a moment. Only status 400 means that Google
- * refused the login. Otherwise fail just the call, and leave the renewal
- * unanswered so that the login survives.
+ * refused the login. Otherwise let the failing call unwind while suppressing
+ * the extension's cleanup of the saved login in that call only.
  */
-function keepLoginWhenUnreachable(failCall) {
+function keepLoginWhenUnreachable(failCall, context) {
   const request = globalThis.fetch;
   globalThis.fetch = async (...args) => {
-    if (!String(args[0]).endsWith('/refreshToken')) return request(...args);
+    if (!String(args[0]?.url ?? args[0]).endsWith('/refreshToken')) return request(...args);
     let status = 503;
     try {
       const response = await request(...args);
@@ -154,8 +159,10 @@ function keepLoginWhenUnreachable(failCall) {
     } catch {
       // Not reachable.
     }
+    const call = context();
+    if (call) call.keepLogin = true;
     failCall(`the login could not be renewed right now (${status}); try again later`);
-    return new Promise(() => {});
+    throw new Error('temporary renewal failure');
   };
 }
 
@@ -165,8 +172,8 @@ function prepare(adapter, init, frames) {
   chunkBytes = Math.min(16384, Math.floor((init.max_frame - 256) / 4) * 3);
   const { scopes, files, port, test_ca: testCa } = init.native;
   replaceNetwork(testCa);
-  replaceFiles(path.resolve(path.dirname(adapter), '..', '..'), files);
-  if (!port) keepLoginWhenUnreachable(frames.failCall);
+  replaceFiles(path.resolve(path.dirname(adapter), '..', '..'), files, frames.context);
+  if (!port) keepLoginWhenUnreachable(frames.failCall, frames.context);
 
   const wanted = new Set(scopes.map((scope) => {
     if (!READ_SCOPES[scope]) throw new Error('unsupported scope');

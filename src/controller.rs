@@ -337,16 +337,16 @@ impl Controller {
     }
 
     /// Whether a worker still matches the policy and its workspace's login.
-    fn current(&self, worker: &Worker) -> Result<(), CallError> {
+    fn current(&self, worker: &Worker) -> Result<Workspace, CallError> {
         if worker.signing_in() {
-            return self.authorize(worker.slot).map(|_| ());
+            return self.authorize(worker.slot);
         }
         let (ws, login) = self.ready(worker.slot)?;
         if !ws.same_worker(&worker.workspace) {
             return Err(CallError::Denied("this workspace now uses another worker"));
         }
         if login.as_ref().map(|l| l.generation.as_str()) == worker.generation() {
-            Ok(())
+            Ok(ws)
         } else {
             Err(CallError::Denied("this workspace signed in again"))
         }
@@ -354,10 +354,8 @@ impl Controller {
 
     /// Asked before each connection of a native worker.
     pub fn may_reach(&self, worker: &Worker, host: &str, port: u16) -> bool {
-        self.current(worker).is_ok()
-            && self
-                .authorize(worker.slot)
-                .is_ok_and(|ws| native::may_reach(&ws.operations, host, port))
+        self.current(worker)
+            .is_ok_and(|ws| native::may_reach(&ws.operations, host, port))
     }
 
     pub fn call(
@@ -428,7 +426,7 @@ impl Controller {
     /// Authorize again and revoke the worker if its workspace lost access.
     fn recheck(&self, worker: &Worker, tool: &str) -> Result<&'static Tool, CallError> {
         self.current(worker)
-            .and_then(|()| self.authorize_tool(worker.slot, tool))
+            .and_then(|_| self.authorize_tool(worker.slot, tool))
             .inspect_err(|e| {
                 if matches!(e, CallError::Denied(_)) {
                     worker.close(self, "workspace access was revoked");
@@ -524,9 +522,16 @@ impl Controller {
                     let slot = state.slot(index);
                     match started {
                         Ok(worker) => {
-                            slot.phase = Phase::Running(worker);
+                            slot.phase = Phase::Running(worker.clone());
                             slot.idle_since = Instant::now();
                             slot.evict = false;
+                            // Publish first so a later reload sees us. Recheck outside
+                            // the mutex even if the caller has already cancelled.
+                            drop(state);
+                            if self.current(&worker).is_err() {
+                                worker.close(self, "workspace access was revoked");
+                            }
+                            state = self.state.lock().unwrap();
                             continue;
                         }
                         Err(None) => {

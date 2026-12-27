@@ -91,7 +91,7 @@ class ProviderRequest extends Writable {
     super({ autoDestroy: false }); // It must outlive its body to be answered.
     this.url = url;
     this.method = method;
-    this.call = currentCall.getStore();
+    this.call = currentCall.getStore()?.id;
     this.chunks = [];
   }
 
@@ -173,26 +173,47 @@ function replaceProvider() {
 }
 
 const adapterInput = Object.assign(new EventEmitter(), { pause() {}, resume() {} });
+// Adapter writes can split a UTF-8 character or contain several replies.
+let buffered = [];
+let bytes = 0;
 const adapterOutput = new Writable({
-  decodeStrings: false,
-  write(text, _encoding, done) {
+  write(chunk, _encoding, done) {
+    let from = 0;
+    for (;;) {
+      const at = chunk.indexOf(10, from);
+      const part = chunk.subarray(from, at < 0 ? chunk.length : at);
+      bytes += part.length;
+      if (bytes > Math.max(maxFrame * 4, 8 * 1024 * 1024)) {
+        return done(new Error('adapter output exceeds buffer limit'));
+      }
+      if (part.length) buffered.push(part);
+      if (at < 0) break;
+      const line = Buffer.concat(buffered, bytes).toString('utf8');
+      buffered = [];
+      bytes = 0;
+      if (line.trim()) adapterLine(line);
+      from = at + 1;
+    }
     done();
-    let message;
-    try {
-      message = JSON.parse(text);
-    } catch {
-      console.error('adapter wrote something other than JSON to stdout');
-      return;
-    }
-    if (message.id === INIT_ID && message.result) {
-      deliver({ jsonrpc: '2.0', method: 'notifications/initialized' });
-      send('control', 0, { ready: 1 });
-    } else if (typeof message.id === 'number' && !message.method) {
-      const { result, error } = message;
-      answer(message.id, error ? { error: { code: error.code, message: error.message } } : { result });
-    }
   },
 });
+
+function adapterLine(text) {
+  let message;
+  try {
+    message = JSON.parse(text);
+  } catch {
+    console.error('adapter wrote something other than JSON to stdout');
+    return;
+  }
+  if (message.id === INIT_ID && message.result) {
+    deliver({ jsonrpc: '2.0', method: 'notifications/initialized' });
+    send('control', 0, { ready: 1 });
+  } else if (typeof message.id === 'number' && !message.method) {
+    const { result, error } = message;
+    answer(message.id, error ? { error: { code: error.code, message: error.message } } : { result });
+  }
+}
 Object.defineProperty(process, 'stdin', { value: adapterInput });
 Object.defineProperty(process, 'stdout', { value: adapterOutput });
 
@@ -214,11 +235,11 @@ function start(init) {
   maxFrame = init.max_frame - ENVELOPE_BYTES;
   if (init.native) {
     const failCall = (message) => {
-      const id = currentCall.getStore();
+      const id = currentCall.getStore()?.id;
       const ids = id === undefined ? [...openCalls] : [id];
       for (const each of ids) answer(each, { error: { code: -32001, message } });
     };
-    native = prepare(ADAPTER, init, { send, failCall });
+    native = prepare(ADAPTER, init, { send, failCall, context: () => currentCall.getStore() });
     load();
     return;
   }
@@ -253,7 +274,7 @@ function receive({ channel, id, payload }) {
     cancel(payload.params.requestId);
   } else {
     openCalls.add(id);
-    currentCall.run(id, deliver, payload);
+    currentCall.run({ id }, deliver, payload);
   }
 }
 
