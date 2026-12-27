@@ -4,18 +4,24 @@
 //! supervisor thread is the only place that stops a running worker, and it
 //! sleeps until something changes or the next deadline is due. It also has
 //! workers of `always_on` workspaces started again.
+//!
+//! Workspaces come and go while the controller runs. A slot belongs to one
+//! account for good. If the account is removed or its name now means another
+//! account, the slot is abandoned and its number is never used again.
 
-use crate::config::{Config, ProviderKind, Workspace};
+use crate::config::{Config, Found, ProviderKind, Workspace};
+use crate::host::{self, Host, Room};
 use crate::manifest::{self, Manifest, Tool};
 use crate::native::{self, Login, Session};
 use crate::podman;
 use crate::provider::Provider;
 use crate::worker::{Event, Worker, random_hex};
 use serde_json::{Map, Value};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 /// Pause after the first failure of an always-on worker, doubled each time.
@@ -23,30 +29,51 @@ const FIRST_RETRY: Duration = Duration::from_secs(1);
 const LAST_RETRY: Duration = Duration::from_secs(300);
 /// A worker that lasted this long did not fail to start.
 const STEADY: Duration = Duration::from_secs(60);
+/// How often a waiting call looks again whether the computer has room.
+const LOOK_AGAIN: Duration = Duration::from_millis(250);
+
+const NOT_AUTHORIZED: CallError = CallError::Denied("workspace is not authorized");
+const REPLACED: CallError =
+    CallError::Denied("this workspace was changed or removed; connect again");
+
+/// The account that a slot belongs to.
+pub struct Account {
+    /// Only the parts that `Workspace::same_account` compares are used. The
+    /// rest is read again for every decision.
+    record: Workspace,
+    pub provider: Provider,
+}
 
 pub struct Controller {
     pub config: Config,
-    pub providers: Vec<Provider>,
     config_path: PathBuf,
     state: Mutex<State>,
     changed: Condvar,
 }
 
 struct State {
-    slots: Vec<Slot>,
+    slots: BTreeMap<u64, Slot>,
+    next_slot: u64,
+    host: Host,
     /// Workers that exist or might exist, including ones not yet cleaned up.
     workers: usize,
     shutdown: bool,
 }
 
 struct Slot {
+    account: Arc<Account>,
+    /// Takes no more calls. Dropped once nothing of it is left.
+    removed: bool,
+    /// Whether its worker is always on.
+    kept: bool,
     phase: Phase,
+    /// A thread is cleaning up or starting a worker without a call.
+    recovering: bool,
     active: usize,
     waiting: usize,
     idle_since: Instant,
     evict: bool,
-    /// Only for `always_on`: when to start a worker without a call. Absent
-    /// while one is running, or while the workspace has no access.
+    /// When to clean up again or, if `kept`, to start a worker without a call.
     start_at: Option<Instant>,
     failures: u32,
 }
@@ -56,7 +83,7 @@ enum Phase {
     Starting,
     Running(Arc<Worker>),
     Stopping,
-    /// Cleanup could not be confirmed. Retried before the slot is used again.
+    /// Cleanup could not be confirmed. Retried until it is.
     Dirty(String),
 }
 
@@ -92,27 +119,85 @@ impl CancelHandle {
     }
 }
 
+impl Slot {
+    fn new(account: Arc<Account>) -> Self {
+        Self {
+            account,
+            removed: false,
+            kept: false,
+            phase: Phase::Empty,
+            recovering: false,
+            active: 0,
+            waiting: 0,
+            idle_since: Instant::now(),
+            evict: false,
+            start_at: None,
+            failures: 0,
+        }
+    }
+
+    fn retry(&mut self) {
+        self.failures += 1;
+        self.start_at = Some(Instant::now() + pause(self.failures));
+    }
+
+    fn remove(&mut self) {
+        self.removed = true;
+        self.kept = false;
+        self.start_at = matches!(self.phase, Phase::Dirty(_)).then(Instant::now);
+    }
+
+    fn finished(&self) -> bool {
+        let used = self.recovering || self.active + self.waiting > 0;
+        self.removed && !used && matches!(self.phase, Phase::Empty)
+    }
+}
+
+impl State {
+    /// A slot that a call or a thread of this file is using, so it still exists.
+    fn slot(&mut self, index: u64) -> &mut Slot {
+        self.slots.get_mut(&index).expect("slot is in use")
+    }
+
+    fn add(&mut self, account: Arc<Account>) -> u64 {
+        self.next_slot += 1;
+        self.slots.insert(self.next_slot, Slot::new(account));
+        self.next_slot
+    }
+
+    fn find(&self, id: &str) -> Option<u64> {
+        let mut slots = self.slots.iter();
+        slots.find_map(|(index, s)| (!s.removed && s.account.record.id == id).then_some(*index))
+    }
+
+    fn running(&self) -> Vec<Arc<Worker>> {
+        let running = self.slots.values().filter_map(|s| match &s.phase {
+            Phase::Running(w) => Some(w.clone()),
+            _ => None,
+        });
+        running.collect()
+    }
+
+    /// Workers that have not yet used all the memory they may take.
+    fn growing(&self) -> usize {
+        let growing = self.slots.values().filter(|s| match &s.phase {
+            Phase::Starting => true,
+            Phase::Running(worker) => worker.age() < host::GROWING,
+            _ => false,
+        });
+        growing.count()
+    }
+}
+
 impl Controller {
-    pub fn new(config: Config, providers: Vec<Provider>, config_path: PathBuf) -> Arc<Self> {
-        let slots = config
-            .workspaces
-            .iter()
-            .map(|_| Slot {
-                phase: Phase::Empty,
-                active: 0,
-                waiting: 0,
-                idle_since: Instant::now(),
-                evict: false,
-                start_at: None,
-                failures: 0,
-            })
-            .collect();
+    pub fn new(config: Config, config_path: PathBuf) -> Arc<Self> {
         let controller = Arc::new(Self {
             config,
-            providers,
             config_path,
             state: Mutex::new(State {
-                slots,
+                slots: BTreeMap::new(),
+                next_slot: 0,
+                host: Host::default(),
                 workers: 0,
                 shutdown: false,
             }),
@@ -129,28 +214,79 @@ impl Controller {
         self.changed.notify_all();
     }
 
-    /// Read the policy file again and return the workspace's current record.
-    fn authorize(&self, index: usize) -> Result<Workspace, CallError> {
-        let bound = &self.config.workspaces[index];
-        let current = Config::load(&self.config_path).map_err(|e| {
-            crate::log(&format!("denying access, configuration is unusable: {e}"));
-            CallError::Denied("workspace policy is unavailable")
-        })?;
+    fn policy(&self) -> Result<Config, String> {
+        let current = Config::load(&self.config_path)?;
         if current.instance != self.config.instance {
-            return Err(CallError::Denied("configuration changed; restart required"));
+            return Err("the instance name changed; restart required".into());
         }
-        let ws = current
-            .workspaces
-            .into_iter()
-            .find(|w| w.id == bound.id && w.enabled)
-            .ok_or(CallError::Denied("workspace is not authorized"))?;
-        if !ws.same_binding(bound) {
-            return Err(CallError::Denied("configuration changed; restart required"));
+        Ok(current)
+    }
+
+    /// The workspace's record now, from its file.
+    fn lookup(&self, id: &str) -> Result<Workspace, CallError> {
+        self.policy()
+            .and_then(|config| config.workspace(id))
+            .map_err(|e| {
+                crate::log(&format!("denying access, configuration is unusable: {e}"));
+                CallError::Denied("workspace policy is unavailable")
+            })?
+            .ok_or(NOT_AUTHORIZED)
+    }
+
+    /// Find or make the slot of a workspace. It need not be enabled yet.
+    pub fn bind(&self, id: &str) -> Result<u64, CallError> {
+        let record = self.lookup(id)?;
+        self.bind_record(record).map_err(|e| {
+            crate::log(&format!("workspace {id} is unusable: {e}"));
+            CallError::Denied("workspace policy is unavailable")
+        })
+    }
+
+    /// For the `login` command, which runs its own worker.
+    pub fn sign_in_slot(&self, id: &str) -> Result<(u64, Arc<Account>), String> {
+        let slot = self.bind(id).map_err(|_| "this workspace is unusable")?;
+        let state = self.state.lock().unwrap();
+        Ok((slot, state.slots[&slot].account.clone()))
+    }
+
+    fn bind_record(&self, record: Workspace) -> Result<u64, String> {
+        let same = |state: &State| {
+            let index = state.find(&record.id)?;
+            let bound = &state.slots[&index].account.record;
+            bound.same_account(&record).then_some(index)
+        };
+        if let Some(index) = same(&self.state.lock().unwrap()) {
+            return Ok(index);
+        }
+        let provider = Provider::new(&self.config, &record)?;
+        let mut state = self.state.lock().unwrap();
+        if let Some(index) = same(&state) {
+            return Ok(index);
+        }
+        if let Some(index) = state.find(&record.id) {
+            state.slot(index).remove();
+            self.changed.notify_all();
+        }
+        Ok(state.add(Arc::new(Account { record, provider })))
+    }
+
+    /// Read the policy again and return the workspace's current record.
+    fn authorize(&self, index: u64) -> Result<Workspace, CallError> {
+        let account = match self.state.lock().unwrap().slots.get(&index) {
+            Some(slot) if !slot.removed => slot.account.clone(),
+            _ => return Err(REPLACED),
+        };
+        let ws = self.lookup(&account.record.id)?;
+        if !ws.enabled {
+            return Err(NOT_AUTHORIZED);
+        }
+        if !ws.same_account(&account.record) {
+            return Err(REPLACED);
         }
         Ok(ws)
     }
 
-    pub fn operation_allowed(&self, index: usize, operation: &str) -> bool {
+    pub fn operation_allowed(&self, index: u64, operation: &str) -> bool {
         self.authorize(index)
             .is_ok_and(|ws| ws.operations.iter().any(|op| op == operation))
     }
@@ -162,7 +298,7 @@ impl Controller {
     }
 
     /// Discovery. Never touches worker state.
-    pub fn tools(&self, index: usize) -> Result<Vec<&'static Tool>, CallError> {
+    pub fn tools(&self, index: u64) -> Result<Vec<&'static Tool>, CallError> {
         let ws = self.authorize(index)?;
         Ok(Self::manifest(&ws)?
             .tools
@@ -171,19 +307,20 @@ impl Controller {
             .collect())
     }
 
-    fn authorize_tool(&self, index: usize, name: &str) -> Result<&'static Tool, CallError> {
+    fn authorize_tool(&self, index: u64, name: &str) -> Result<&'static Tool, CallError> {
         self.tools(index)?
             .into_iter()
             .find(|t| t.name == name)
             .ok_or(CallError::UnknownTool)
     }
 
-    /// The stored login of a native workspace. It must grant exactly what the
-    /// policy allows now, because the worker holds it and could use all of it.
-    fn native_login(&self, index: usize) -> Result<Option<Login>, CallError> {
+    /// The workspace's record and, in native mode, its stored login. That must
+    /// grant exactly what the policy allows now, because the worker holds it and
+    /// could use all of it.
+    fn ready(&self, index: u64) -> Result<(Workspace, Option<Login>), CallError> {
         let ws = self.authorize(index)?;
         if ws.provider != ProviderKind::Native {
-            return Ok(None);
+            return Ok((ws, None));
         }
         let login = Login::load(ws.credentials.as_deref().expect("checked on load"))
             .ok()
@@ -196,15 +333,18 @@ impl Controller {
                 "this workspace's permissions changed; run the login command again",
             ));
         }
-        Ok(Some(login))
+        Ok((ws, Some(login)))
     }
 
     /// Whether a worker still matches the policy and its workspace's login.
     fn current(&self, worker: &Worker) -> Result<(), CallError> {
         if worker.signing_in() {
-            return self.authorize(worker.workspace).map(|_| ());
+            return self.authorize(worker.slot).map(|_| ());
         }
-        let login = self.native_login(worker.workspace)?;
+        let (ws, login) = self.ready(worker.slot)?;
+        if !ws.same_worker(&worker.workspace) {
+            return Err(CallError::Denied("this workspace now uses another worker"));
+        }
         if login.as_ref().map(|l| l.generation.as_str()) == worker.generation() {
             Ok(())
         } else {
@@ -216,13 +356,13 @@ impl Controller {
     pub fn may_reach(&self, worker: &Worker, host: &str, port: u16) -> bool {
         self.current(worker).is_ok()
             && self
-                .authorize(worker.workspace)
+                .authorize(worker.slot)
                 .is_ok_and(|ws| native::may_reach(&ws.operations, host, port))
     }
 
     pub fn call(
         self: &Arc<Self>,
-        index: usize,
+        index: u64,
         tool: &str,
         arguments: &Map<String, Value>,
         cancel: &CancelHandle,
@@ -230,12 +370,12 @@ impl Controller {
     ) -> Result<Value, CallError> {
         self.authorize_tool(index, tool)?;
         self.drop_outdated(index);
-        self.native_login(index)?;
+        self.ready(index)?;
         let deadline = Instant::now() + self.config.limits.call_timeout();
         let worker = self.acquire(index, deadline, &cancel.flag)?;
         let result = self.call_worker(&worker, tool, arguments, cancel, events, deadline);
         let mut state = self.state.lock().unwrap();
-        let slot = &mut state.slots[index];
+        let slot = state.slot(index);
         slot.active -= 1;
         slot.idle_since = Instant::now();
         self.changed.notify_all();
@@ -288,7 +428,7 @@ impl Controller {
     /// Authorize again and revoke the worker if its workspace lost access.
     fn recheck(&self, worker: &Worker, tool: &str) -> Result<&'static Tool, CallError> {
         self.current(worker)
-            .and_then(|()| self.authorize_tool(worker.workspace, tool))
+            .and_then(|()| self.authorize_tool(worker.slot, tool))
             .inspect_err(|e| {
                 if matches!(e, CallError::Denied(_)) {
                     worker.close(self, "workspace access was revoked");
@@ -298,9 +438,12 @@ impl Controller {
 
     /// Close a worker that lost access, whose login was replaced, or whose clock
     /// is wrong.
-    fn drop_outdated(&self, index: usize) {
-        let running = match &self.state.lock().unwrap().slots[index].phase {
-            Phase::Running(worker) => worker.clone(),
+    fn drop_outdated(&self, index: u64) {
+        let running = match self.state.lock().unwrap().slots.get(&index) {
+            Some(Slot {
+                phase: Phase::Running(worker),
+                ..
+            }) => worker.clone(),
             _ => return,
         };
         if self.current(&running).is_err() {
@@ -313,17 +456,20 @@ impl Controller {
     /// Wait for a usable worker, starting one if needed, and take a call slot.
     fn acquire(
         self: &Arc<Self>,
-        index: usize,
+        index: u64,
         deadline: Instant,
         cancelled: &AtomicBool,
     ) -> Result<Arc<Worker>, CallError> {
         let limits = &self.config.limits;
         let mut state = self.state.lock().unwrap();
-        let slot = &mut state.slots[index];
+        let Some(slot) = state.slots.get_mut(&index) else {
+            return Err(REPLACED);
+        };
         if slot.active + slot.waiting >= limits.calls_per_worker + limits.max_queued_calls {
             return Err(CallError::Busy);
         }
         slot.waiting += 1;
+        let mut crowded = false;
         let result = loop {
             if state.shutdown {
                 break Err(CallError::Unavailable("controller is shutting down"));
@@ -332,10 +478,18 @@ impl Controller {
                 break Err(CallError::Cancelled);
             }
             if Instant::now() >= deadline {
-                break Err(CallError::Timeout);
+                break Err(if crowded {
+                    CallError::Unavailable("this computer is too busy to start another worker")
+                } else {
+                    CallError::Timeout
+                });
             }
+            crowded = false;
             let capacity = state.workers < limits.max_workers;
-            let slot = &mut state.slots[index];
+            let slot = state.slot(index);
+            if slot.removed {
+                break Err(REPLACED);
+            }
             match &slot.phase {
                 Phase::Running(worker)
                     if !slot.evict
@@ -347,13 +501,27 @@ impl Controller {
                     break Ok(worker);
                 }
                 Phase::Empty if capacity => {
-                    slot.phase = Phase::Starting;
+                    let (growing, workers) = (state.growing(), state.workers);
+                    match state.host.room(limits, growing, workers) {
+                        Room::Enough => {}
+                        room => {
+                            crowded = true;
+                            if room == Room::NoMemory {
+                                self.make_room(&mut state);
+                            }
+                            let wait = LOOK_AGAIN.min(remaining(deadline));
+                            state = self.changed.wait_timeout(state, wait).unwrap().0;
+                            continue;
+                        }
+                    }
+                    state.host.started();
+                    state.slot(index).phase = Phase::Starting;
                     state.workers += 1;
                     drop(state);
                     let started = self.start_worker(index);
                     state = self.state.lock().unwrap();
                     self.changed.notify_all();
-                    let slot = &mut state.slots[index];
+                    let slot = state.slot(index);
                     match started {
                         Ok(worker) => {
                             slot.phase = Phase::Running(worker);
@@ -365,23 +533,19 @@ impl Controller {
                             slot.phase = Phase::Empty;
                             state.workers -= 1;
                         }
-                        Err(Some(name)) => slot.phase = Phase::Dirty(name),
+                        Err(Some(name)) => {
+                            slot.phase = Phase::Dirty(name);
+                            slot.retry();
+                        }
                     }
                     break Err(CallError::Unavailable("worker could not be started"));
                 }
-                Phase::Dirty(name) => {
-                    let name = name.clone();
-                    slot.phase = Phase::Stopping;
-                    drop(state);
-                    let removed = podman::remove(&self.config, &name);
-                    state = self.state.lock().unwrap();
-                    self.changed.notify_all();
-                    if removed.is_ok() {
-                        state.slots[index].phase = Phase::Empty;
-                        state.workers -= 1;
+                Phase::Dirty(_) => {
+                    let cleaned;
+                    (state, cleaned) = self.clean(state, index);
+                    if cleaned {
                         continue;
                     }
-                    state.slots[index].phase = Phase::Dirty(name);
                     break Err(CallError::Unavailable("worker cleanup is incomplete"));
                 }
                 Phase::Empty => self.make_room(&mut state),
@@ -393,45 +557,72 @@ impl Controller {
                 .unwrap()
                 .0;
         };
-        state.slots[index].waiting -= 1;
+        state.slot(index).waiting -= 1;
+        if state.slot(index).finished() {
+            self.changed.notify_all();
+        }
         result
+    }
+
+    /// Try again to remove the container of a dirty slot.
+    fn clean<'a>(
+        &'a self,
+        mut state: MutexGuard<'a, State>,
+        index: u64,
+    ) -> (MutexGuard<'a, State>, bool) {
+        let slot = state.slot(index);
+        let Phase::Dirty(name) = std::mem::replace(&mut slot.phase, Phase::Stopping) else {
+            unreachable!("only called for a dirty slot");
+        };
+        slot.start_at = None;
+        drop(state);
+        let removed = podman::remove(&self.config, &name).is_ok();
+        let mut state = self.state.lock().unwrap();
+        self.changed.notify_all();
+        let slot = state.slot(index);
+        if removed {
+            slot.phase = Phase::Empty;
+            slot.failures = 0;
+            slot.start_at = slot.kept.then(Instant::now);
+            state.workers -= 1;
+        } else {
+            slot.phase = Phase::Dirty(name);
+            slot.retry();
+        }
+        (state, removed)
     }
 
     /// Ask for one idle worker to be retired, unless one is already leaving.
     fn make_room(&self, state: &mut State) {
-        let leaving = state
-            .slots
-            .iter()
-            .any(|s| s.evict || matches!(s.phase, Phase::Stopping));
-        if leaving {
+        let mut slots = state.slots.values();
+        if slots.any(|s| s.evict || matches!(s.phase, Phase::Stopping)) {
             return;
         }
-        let idle = state
-            .slots
-            .iter_mut()
-            .zip(&self.config.workspaces)
-            .filter(|(s, ws)| {
-                let idle = s.active == 0 && s.waiting == 0;
-                idle && !ws.always_on && matches!(s.phase, Phase::Running(_))
-            })
-            .min_by_key(|(s, _)| s.idle_since);
-        if let Some((slot, _)) = idle {
+        let idle = state.slots.values_mut().filter(|s| {
+            let idle = s.active == 0 && s.waiting == 0;
+            idle && !s.kept && matches!(s.phase, Phase::Running(_))
+        });
+        if let Some(slot) = idle.min_by_key(|s| s.idle_since) {
             slot.evict = true;
             self.changed.notify_all();
         }
     }
 
     /// On failure returns the container name if it may still exist.
-    fn start_worker(self: &Arc<Self>, index: usize) -> Result<Arc<Worker>, Option<String>> {
-        let ws = &self.config.workspaces[index].id;
+    fn start_worker(self: &Arc<Self>, index: u64) -> Result<Arc<Worker>, Option<String>> {
+        let (ws, login) = self.ready(index).map_err(|_| None)?;
+        let account = match self.state.lock().unwrap().slots.get(&index) {
+            Some(slot) => slot.account.clone(),
+            None => return Err(None),
+        };
         let suffix = random_hex(6).map_err(|_| None)?;
-        let name = format!("wsmcp-{}-{ws}-{suffix}", self.config.instance);
+        let name = format!("wsmcp-{}-{}-{suffix}", self.config.instance, ws.id);
         let began = Instant::now();
-        let session = self.native_login(index).map_err(|_| None)?.map(|login| {
-            let file = self.config.workspaces[index].credentials.clone();
+        let session = login.map(|login| {
+            let file = ws.credentials.clone();
             Session::serve(login, file.expect("checked on load"))
         });
-        match Worker::start(self, index, name.clone(), session) {
+        match Worker::start(self, index, ws, account, name.clone(), session) {
             Ok(worker) => {
                 let ms = began.elapsed().as_millis();
                 crate::log(&format!("worker {name} started ({ms} ms)"));
@@ -451,16 +642,22 @@ impl Controller {
             let now = Instant::now();
             let mut next: Option<Instant> = None;
             let shutdown = state.shutdown;
-            for (index, slot) in state.slots.iter_mut().enumerate() {
+            state.slots.retain(|_, slot| !slot.finished());
+            for (&index, slot) in &mut state.slots {
                 let Phase::Running(worker) = &slot.phase else {
-                    let stopped = matches!(slot.phase, Phase::Empty | Phase::Dirty(_));
-                    let Some(at) = slot.start_at.filter(|_| stopped && !shutdown) else {
+                    let dirty = matches!(slot.phase, Phase::Dirty(_));
+                    let stopped = dirty || matches!(slot.phase, Phase::Empty);
+                    let Some(at) = slot
+                        .start_at
+                        .filter(|_| stopped && !shutdown && !slot.recovering)
+                    else {
                         continue;
                     };
                     if now >= at {
                         slot.start_at = None;
+                        slot.recovering = true;
                         let controller = self.clone();
-                        std::thread::spawn(move || controller.keep(index));
+                        std::thread::spawn(move || controller.recover(index));
                     } else {
                         next = Some(next.map_or(at, |n| n.min(at)));
                     }
@@ -469,15 +666,14 @@ impl Controller {
                 if slot.active > 0 {
                     continue;
                 }
-                let kept = self.config.workspaces[index].always_on;
                 let due = slot.idle_since + idle;
-                let retired = !kept && now >= due;
+                let retired = slot.removed || !slot.kept && now >= due;
                 if shutdown || slot.evict || retired || worker.closed().is_some() {
                     let worker = worker.clone();
                     slot.phase = Phase::Stopping;
                     let controller = self.clone();
                     std::thread::spawn(move || controller.retire(index, &worker));
-                } else if !kept {
+                } else if !slot.kept {
                     next = Some(next.map_or(due, |n| n.min(due)));
                 }
             }
@@ -488,12 +684,32 @@ impl Controller {
         }
     }
 
-    /// Start the worker of an always-on workspace.
-    fn keep(self: Arc<Self>, index: usize) {
-        let id = &self.config.workspaces[index].id;
-        if let Err(e) = self.native_login(index) {
-            // The next call or SIGHUP after access returns starts it.
+    /// Clean up a slot, or start the worker of an always-on workspace.
+    fn recover(self: Arc<Self>, index: u64) {
+        let mut state = self.state.lock().unwrap();
+        let slot = state.slot(index);
+        let start = match slot.phase {
+            Phase::Dirty(_) => {
+                state = self.clean(state, index).0;
+                false // If a worker is wanted, that is due next.
+            }
+            Phase::Empty => slot.kept,
+            _ => false,
+        };
+        drop(state);
+        if start {
+            self.keep(index);
+        }
+        self.state.lock().unwrap().slot(index).recovering = false;
+        self.wake();
+    }
+
+    fn keep(self: &Arc<Self>, index: u64) {
+        if let Err(e) = self.ready(index) {
+            // The next call or reload after access returns starts it.
             if let CallError::Denied(reason) = e {
+                let state = self.state.lock().unwrap();
+                let id = &state.slots[&index].account.record.id;
                 crate::log(&format!("workspace {id} stays stopped: {reason}"));
             }
             return;
@@ -502,72 +718,132 @@ impl Controller {
         // It may first have to wait for another worker to make room.
         let deadline = Instant::now() + limits.start_timeout() + limits.call_timeout();
         let started = self.acquire(index, deadline, &AtomicBool::new(false));
-        // Access may have changed during the start, when `apply_policy` could
-        // not see this worker yet.
+        // Access may have changed during the start, when `reload` could not see
+        // this worker yet.
         if let Ok(worker) = &started
             && self.current(worker).is_err()
         {
-            worker.close(&self, "workspace access was revoked");
+            worker.close(self, "workspace access was revoked");
         }
         let mut state = self.state.lock().unwrap();
-        let slot = &mut state.slots[index];
+        let slot = state.slot(index);
         match started {
             Ok(_) => {
                 slot.active -= 1;
                 slot.idle_since = Instant::now();
             }
-            Err(_) => {
-                slot.failures += 1;
-                slot.start_at = Some(Instant::now() + pause(slot.failures));
-            }
+            // A slot that is still dirty has its next attempt planned.
+            Err(_) if slot.kept && slot.start_at.is_none() => slot.retry(),
+            Err(_) => {}
         }
-        self.changed.notify_all();
     }
 
-    fn retire(&self, index: usize, worker: &Worker) {
+    fn retire(&self, index: u64, worker: &Worker) {
         let steady = worker.age() >= STEADY;
         let clean = worker.stop(self);
         let mut state = self.state.lock().unwrap();
-        let slot = &mut state.slots[index];
+        let slot = state.slot(index);
         slot.evict = false;
-        if self.config.workspaces[index].always_on {
-            slot.failures = if steady { 0 } else { slot.failures + 1 };
-            slot.start_at = Some(Instant::now() + pause(slot.failures));
+        if steady {
+            slot.failures = 0;
         }
         if clean {
             slot.phase = Phase::Empty;
+            if slot.kept && steady {
+                slot.start_at = Some(Instant::now());
+            } else if slot.kept {
+                slot.retry();
+            }
             state.workers -= 1;
         } else {
             slot.phase = Phase::Dirty(worker.name.clone());
+            slot.retry();
         }
         self.changed.notify_all();
     }
 
-    fn running(state: &State) -> Vec<Arc<Worker>> {
-        let running = state.slots.iter().filter_map(|s| match &s.phase {
-            Phase::Running(w) => Some(w.clone()),
-            _ => None,
-        });
-        running.collect()
-    }
-
-    /// Apply the policy now instead of at the next call. Always-on workspaces
-    /// that have access get their workers.
-    pub fn apply_policy(&self) {
-        let running = {
-            let mut state = self.state.lock().unwrap();
-            for (slot, ws) in state.slots.iter_mut().zip(&self.config.workspaces) {
-                if ws.always_on && matches!(slot.phase, Phase::Empty | Phase::Dirty(_)) {
-                    slot.failures = 0;
-                    slot.start_at = Some(Instant::now());
-                }
-            }
-            self.changed.notify_all();
-            Self::running(&state)
-        };
+    /// Apply the policy now instead of at the next call: stop workers that lost
+    /// access, drop workspaces that are gone, and start always-on workers.
+    /// Returns what the user should know. A problem with one workspace does not
+    /// affect the others.
+    pub fn reload(&self) -> Vec<String> {
+        let mut problems = Vec::new();
+        match self.policy().and_then(|config| config.all()) {
+            Ok(found) => self.update(found, &mut problems),
+            // Nothing is authorized until it can be read again.
+            Err(e) => problems.push(format!("the configuration is unusable: {e}")),
+        }
+        let running = self.state.lock().unwrap().running();
         for worker in running {
             if self.current(&worker).is_err() {
                 worker.close(self, "workspace access was revoked");
+            }
+        }
+        self.wake();
+        for problem in &problems {
+            crate::log(problem);
+        }
+        problems
+    }
+
+    fn update(&self, found: Vec<Found>, problems: &mut Vec<String>) {
+        // An unusable record is remembered as `None`: no access, but not gone.
+        let mut known: HashMap<String, Option<Workspace>> = HashMap::new();
+        let mut always = Vec::new();
+        for (id, ws) in found {
+            match ws {
+                Ok(ws) => {
+                    if ws.always_on {
+                        always.push(id.clone());
+                    }
+                    known.insert(id, Some(ws));
+                }
+                Err(e) => {
+                    problems.push(e);
+                    known.entry(id).or_insert(None);
+                }
+            }
+        }
+        let mut state = self.state.lock().unwrap();
+        for slot in state.slots.values_mut().filter(|s| !s.removed) {
+            let record = &slot.account.record;
+            let keep = match known.get(&record.id) {
+                None => false,
+                Some(None) => true,
+                Some(Some(ws)) => ws.same_account(record),
+            };
+            if !keep {
+                slot.remove();
+            }
+        }
+        // The others need a worker too. Who is always on already comes first.
+        let others = usize::from(always.len() < known.len());
+        let most = self.config.limits.max_workers - others.min(self.config.limits.max_workers);
+        always.sort_by_key(|id| !state.find(id).is_some_and(|i| state.slots[&i].kept));
+        for id in always.split_off(most.min(always.len())) {
+            problems.push(format!(
+                "workspace {id} stays on demand: limits.max_workers is too low for more always-on workspaces"
+            ));
+        }
+        drop(state);
+        for id in &always {
+            if let Some(Some(ws)) = known.get(id)
+                && let Err(e) = self.bind_record(ws.clone())
+            {
+                problems.push(format!("workspace {id} is unusable: {e}"));
+            }
+        }
+        let always: HashSet<String> = always.into_iter().collect();
+        let mut state = self.state.lock().unwrap();
+        for slot in state.slots.values_mut().filter(|s| !s.removed) {
+            slot.kept = always.contains(&slot.account.record.id);
+            match slot.phase {
+                Phase::Empty | Phase::Dirty(_) if slot.kept => {
+                    slot.failures = 0;
+                    slot.start_at = Some(Instant::now());
+                }
+                Phase::Empty => slot.start_at = None,
+                _ => {}
             }
         }
     }
@@ -578,7 +854,7 @@ impl Controller {
             let mut state = self.state.lock().unwrap();
             state.shutdown = true;
             self.changed.notify_all();
-            Self::running(&state)
+            state.running()
         };
         for worker in running {
             worker.close(self, "controller is shutting down");
@@ -588,7 +864,7 @@ impl Controller {
             Instant::now() + limits.start_timeout() + limits.stop_grace() + Duration::from_secs(30);
         let mut state = self.state.lock().unwrap();
         loop {
-            let busy = state.slots.iter().any(|s| {
+            let busy = state.slots.values().any(|s| {
                 matches!(
                     s.phase,
                     Phase::Starting | Phase::Running(_) | Phase::Stopping

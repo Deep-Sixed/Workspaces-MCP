@@ -148,10 +148,11 @@ class Echo:
 
 
 class Client:
-    def __init__(self, path):
+    def __init__(self, runtime, ws):
         self.socket = socket.socket(socket.AF_UNIX)
         self.socket.settimeout(60)
-        self.socket.connect(str(path))
+        self.socket.connect(str(runtime / "controller.sock"))
+        self.socket.sendall((json.dumps({"workspace": ws}) + "\n").encode())
         self.reader = self.socket.makefile("r")
         self.request("initialize", {"protocolVersion": "2025-11-25"})
 
@@ -227,7 +228,7 @@ def main():
             "executable_within_budget": size < LIMITS["size"],
             "cold": sample(controller.pid, a.settle, a.seconds),
         }
-        clients = [Client(root / "run" / f"{ws}.sock") for ws in ("alpha", "beta")]
+        clients = [Client(root / "run", ws) for ws in ("alpha", "beta")]
         for client in clients:
             client.request("tools/list", {})
         report["workers_after_discovery"] = workers()

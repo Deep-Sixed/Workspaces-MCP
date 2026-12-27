@@ -22,7 +22,7 @@ import time
 import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
 
-from check_google_worker import CALENDAR, GMAIL, VERSION
+from check_google_worker import VERSION
 from measure_idle import Client, FakeGoogle, output, output_or, rss
 
 # Renewed tokens are due again after three seconds by the guest's clock, which
@@ -83,24 +83,23 @@ def main():
     instance = f"native-{os.getpid()}"
     config = root / "workspaces.toml"
     log = root / "log"
-    operations = {ws: CALENDAR + (GMAIL if n % 2 == 0 else []) for n, ws in enumerate(names)}
-    scopes = {ws: [SCOPES["calendar"]] + ([SCOPES["gmail"]] if n % 2 == 0 else []) for n, ws in enumerate(names)}
+    accounts = root / "accounts"
+    # One more, which is added while the others run.
+    extra = f"account-{a.accounts + 1}"
+    services = {ws: ["calendar"] + (["gmail"] if n % 2 == 0 else []) for n, ws in enumerate([*names, extra])}
+    scopes = {ws: [SCOPES[s] for s in services[ws]] for ws in services}
 
-    def configure(disabled=(), idle_ms=60_000, always_on=()):
+    def command(*args):
+        return output(a.binary, *args, "--config", str(config))
+
+    def configure(idle_ms=60_000):
         text = f"instance = '{instance}'\nruntime_dir = '{root}/run'\n[limits]\nworker_memory_mib = {a.memory}\n"
-        text += f"max_workers = {a.accounts}\nmax_connections = {8 * a.accounts}\nstart_timeout_ms = 60000\ncall_timeout_ms = 60000\nidle_timeout_ms = {idle_ms}\n"
+        text += f"max_workers = {a.accounts + 1}\nidle_timeout_ms = {idle_ms}\n"
         text += f"[podman]\npath = '{a.podman}'\nruntime = '{a.runtime}'\n{google.settings}"
-        for ws in names:
-            text += (
-                f"[[workspace]]\nid = '{ws}'\nenabled = {str(ws not in disabled).lower()}\nadapter = 'google-workspace'\n"
-                f"always_on = {str(ws in always_on).lower()}\n"
-                f"adapter_version = '{VERSION}'\nimage = '{a.image}'\nprovider = 'native'\n"
-                f"credentials = '{root}/{ws}.json'\noperations = {json.dumps(operations[ws])}\n"
-            )
-        new = root / "new.toml"
-        new.write_text(text)
-        new.chmod(0o600)
-        new.rename(config)
+        text += f"[accounts]\ndirectory = '{accounts}'\nprovider = 'native'\nimage = '{a.image}'\n"
+        text += f"adapter = 'google-workspace'\nadapter_version = '{VERSION}'\n"
+        config.write_text(text)
+        config.chmod(0o600)
 
     def workers():
         return output(
@@ -127,13 +126,20 @@ def main():
 
     def call(ws, name, **arguments):
         """The tool's text, or the error of the call."""
-        client = Client(root / "run" / f"{ws}.sock")
+        client = Client(root / "run", ws)
         message = {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": name, "arguments": arguments}}
         client.socket.sendall((json.dumps(message) + "\n").encode())
         reply = json.loads(client.reader.readline())
         client.reader.close()
         client.socket.close()
         return reply["result"]["content"][0]["text"] if "result" in reply else reply["error"]["message"]
+
+    def refusal(ws):
+        """What a client is told that asks for a workspace that does not exist."""
+        with socket.socket(socket.AF_UNIX) as client:
+            client.connect(str(root / "run" / "controller.sock"))
+            client.sendall((json.dumps({"workspace": ws}) + "\n").encode())
+            return client.makefile("r").readline()
 
     def works(ws):
         return f"{ws}@example.test" in call(ws, "calendar_list")
@@ -162,7 +168,7 @@ def main():
         return path.read_text().splitlines().count(f"renew native-{ws}") if path.exists() else 0
 
     def token(ws):
-        return json.loads((root / f"{ws}.json").read_text())["files"]["token"]
+        return json.loads((accounts / f"{ws}.json").read_text())["files"]["token"]
 
     def peak_memory(name):
         pid = output_or("", a.podman, "inspect", "--format={{.State.Pid}}", name)
@@ -174,9 +180,11 @@ def main():
 
     checks = {}
     report = {"accounts": a.accounts, "checks": checks, "worker_memory_limit_mib": a.memory}
-    for ws in names:
+    for ws in services:
         (google.root / f"scope-{ws}").write_text(" ".join(scopes[ws]))
     configure()
+    for ws in names:
+        command("add", ws, "--services", ",".join(services[ws]))
     controller = None
     try:
         with ThreadPoolExecutor(a.accounts) as pool:
@@ -190,8 +198,8 @@ def main():
             if not checks["one_command_signs_in"]:
                 sys.exit(f"sign-in failed: {signed}")
             report["sign_in_address_ms"] = [s[2] for s in signed]
-            modes = {(root / f"{ws}.json").stat().st_mode & 0o777 for ws in names}
-            stored = {ws: (root / f"{ws}.json").read_text() for ws in names}
+            modes = {(accounts / f"{ws}.json").stat().st_mode & 0o777 for ws in names}
+            stored = {ws: (accounts / f"{ws}.json").read_text() for ws in names}
             checks["logins_are_private_and_encrypted"] = (
                 modes == {0o600}
                 and len(set(stored.values())) == a.accounts
@@ -214,14 +222,29 @@ def main():
             report["controller_rss_bytes_with_all_active"] = rss(controller.pid)
 
             checks["sign_in_tools_are_not_offered"] = "unknown or unauthorized tool" in call(first, "auth_refreshToken")
-            configure(disabled=(second,))
-            controller.send_signal(signal.SIGHUP)
+            command("set", second, "--enabled", "no")
             checks["a_disabled_workspace_stops_alone"] = (
                 wait_for(lambda: len(workers()) == a.accounts - 1)
                 and "not authorized" in call(second, "calendar_list")
                 and works(first)
             )
-            configure()
+            command("set", second, "--enabled", "yes")
+            each(works)
+
+            # A new account joins and leaves while the others keep their workers.
+            before = set(workers())
+            command("add", extra, "--services", ",".join(services[extra]))
+            joined = sign_in(a.binary, config, extra, scopes[extra])
+            checks["an_account_can_join_while_others_run"] = (
+                joined[0] and everything(extra) and each(everything) and before < set(workers())
+            )
+            command("remove", extra)
+            checks["an_account_can_leave_while_others_run"] = (
+                wait_for(lambda: set(workers()) == before)
+                and "not authorized" in refusal(extra)
+                and not list(accounts.glob(f"{extra}.*"))
+                and each(works)
+            )
 
             # A clean restart. The new workers start from the stored logins.
             controller.send_signal(signal.SIGTERM)
@@ -267,7 +290,8 @@ def main():
             # One workspace always on, the others on demand.
             controller.send_signal(signal.SIGTERM)
             controller.wait(90)
-            configure(idle_ms=2000, always_on=(first,))
+            configure(idle_ms=2000)
+            command("set", first, "--always-on", "yes")
             controller = serve()
 
             def only_first():
@@ -288,7 +312,7 @@ def main():
             controller.wait(90)
             checks["nothing_is_left_running"] = workers() == []
         text = log.read_text()
-        kept = [json.loads((root / f"{ws}.json").read_text())["files"] for ws in names]
+        kept = [json.loads((accounts / f"{ws}.json").read_text())["files"] for ws in names]
         checks["logs_have_no_account_data"] = not re.search("access-|native-account|example.test", text) and not any(
             value in text for files in kept for value in files.values()
         )

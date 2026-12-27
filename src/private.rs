@@ -36,8 +36,12 @@ pub fn read_bounded(file: File) -> Result<Vec<u8>, String> {
     Ok(data)
 }
 
-/// Replace the file in one step, so nothing ever reads half of it.
 pub fn write(path: &Path, content: &impl serde::Serialize) -> io::Result<()> {
+    write_bytes(path, &serde_json::to_vec_pretty(content)?)
+}
+
+/// Replace the file in one step, so nothing ever reads half of it.
+pub fn write_bytes(path: &Path, content: &[u8]) -> io::Result<()> {
     let dir = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
     if !dir.exists() {
         DirBuilder::new().mode(0o700).create(dir)?;
@@ -54,7 +58,7 @@ pub fn write(path: &Path, content: &impl serde::Serialize) -> io::Result<()> {
         .mode(0o600)
         .open(&new)
         .and_then(|mut file| {
-            file.write_all(&serde_json::to_vec_pretty(content)?)?;
+            file.write_all(content)?;
             file.sync_all()
         })
         .and_then(|()| fs::rename(&new, path));

@@ -7,12 +7,24 @@ runtime_dir = "/run/user/1000/workspaces-mcp"
 path = "podman"
 runtime = "krun"
 
-# Every limit has a default; see src/config.rs.
+# Every limit has a default; see src/config.rs. These count running workers,
+# not accounts, which have no limit.
 [limits]
-# For six accounts at once: max_workers = 6 and max_connections = 48.
 max_workers = 2
 idle_timeout_ms = 60000
+# memory_reserve_mib = 512    # Must stay free when a worker starts.
+# cpu_reserve_percent = 0     # Must be idle before another worker starts.
 
+# Accounts for the add, set, remove and list commands. Keep the directory
+# outside this repository, because it also holds their logins.
+# [accounts]
+# directory = "/home/user/.config/workspaces-mcp/accounts"
+# provider = "native"  # Needs [google] test_server for now.
+# adapter = "google-workspace"
+# adapter_version = "0.0.8-089927e"
+# image = "localhost/workspaces-mcp-google:0.0.8-089927e"
+
+# Workspaces can also be written here.
 [[workspace]]
 id = "alpha"
 enabled = true

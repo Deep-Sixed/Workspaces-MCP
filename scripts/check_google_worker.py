@@ -76,7 +76,7 @@ def main():
     day = {"timeMin": "2030-01-01T09:00:00Z", "timeMax": "2030-01-01T18:00:00Z"}
 
     def calendar(ws):
-        client = Client(root / "run" / f"{ws}.sock")
+        client = Client(root / "run", ws)
         began = time.monotonic()
         listed = tool(client, "calendar_list")
         first = round((time.monotonic() - began) * 1000)

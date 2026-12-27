@@ -1,8 +1,11 @@
-//! One private Unix socket per workspace, speaking MCP as newline-delimited
-//! JSON-RPC. The socket a client connects to decides the workspace.
+//! The controller's private Unix socket. A client's first line names one
+//! workspace, for the whole connection. After it both sides speak MCP as
+//! newline-delimited JSON-RPC. One socket for all means that a workspace
+//! without clients needs no thread and no open file.
 
 use crate::controller::{CallError, CancelHandle, Controller};
 use crate::frame::{Line, read_line};
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 use std::io::{BufReader, Write};
@@ -15,11 +18,16 @@ use std::time::Duration;
 /// Newest first.
 const PROTOCOL_VERSIONS: [&str; 3] = ["2025-11-25", "2025-06-18", "2024-11-05"];
 const CLIENT_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_HELLO_BYTES: usize = 1024;
 const WORKSPACE_META: &str = "io.workspaces-mcp/workspace";
 
 struct Session {
     controller: Arc<Controller>,
-    workspace: usize,
+    /// The controller's number for the account.
+    slot: u64,
+    /// Its name.
+    workspace: String,
     stream: UnixStream,
     write: Mutex<()>,
     /// Calls in progress, keyed by the JSON text of the request id.
@@ -34,12 +42,7 @@ impl Drop for Slot {
     }
 }
 
-pub fn listen(
-    listener: UnixListener,
-    controller: Arc<Controller>,
-    workspace: usize,
-    connections: Arc<AtomicUsize>,
-) {
+pub fn listen(listener: UnixListener, controller: Arc<Controller>, connections: Arc<AtomicUsize>) {
     for stream in listener.incoming() {
         let Ok(stream) = stream else {
             // For example, out of file descriptors. Do not spin on it.
@@ -53,12 +56,30 @@ pub fn listen(
         let controller = controller.clone();
         std::thread::spawn(move || {
             let _slot = slot;
-            serve(stream, controller, workspace);
+            serve(stream, controller);
         });
     }
 }
 
-fn serve(stream: UnixStream, controller: Arc<Controller>, workspace: usize) {
+/// A client's first line.
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "lowercase", deny_unknown_fields)]
+pub enum Hello {
+    Workspace(String),
+    /// Apply changed files now. Answered with a list of problems.
+    Reload,
+}
+
+fn read_hello(stream: &UnixStream, reader: &mut BufReader<UnixStream>) -> Option<Hello> {
+    stream.set_read_timeout(Some(HELLO_TIMEOUT)).ok()?;
+    let Ok(Line::Data(line)) = read_line(reader, MAX_HELLO_BYTES) else {
+        return None;
+    };
+    stream.set_read_timeout(None).ok()?;
+    serde_json::from_slice(&line).ok()
+}
+
+fn serve(stream: UnixStream, controller: Arc<Controller>) {
     let Ok(input) = stream.try_clone() else {
         return;
     };
@@ -68,15 +89,32 @@ fn serve(stream: UnixStream, controller: Arc<Controller>, workspace: usize) {
     {
         return;
     }
+    let mut reader = BufReader::new(input);
+    let bound = match read_hello(&stream, &mut reader) {
+        Some(Hello::Workspace(id)) => controller.bind(&id).map(|slot| (slot, id)),
+        Some(Hello::Reload) => {
+            let answer = json!(controller.reload());
+            let _ = (&stream).write_all(format!("{answer}\n").as_bytes());
+            return;
+        }
+        None => Err(CallError::Denied("name a workspace first")),
+    };
+    let (slot, workspace, refused) = match bound {
+        Ok((slot, id)) => (slot, id, None),
+        Err(e) => (0, String::new(), Some(e)),
+    };
     let max = controller.config.limits.max_frame_bytes;
     let session = Arc::new(Session {
         controller,
+        slot,
         workspace,
         stream,
         write: Mutex::new(()),
         calls: Mutex::new(HashMap::new()),
     });
-    let mut reader = BufReader::new(input);
+    if let Some(e) = refused {
+        return session.fail(&Value::Null, e);
+    }
     let mut initialized = false;
     while let Ok(line) = read_line(&mut reader, max) {
         match line {
@@ -177,7 +215,7 @@ impl Session {
                     .into_iter()
                     .find(|v| Some(*v) == asked)
                     .unwrap_or(PROTOCOL_VERSIONS[0]);
-                let ws = &self.controller.config.workspaces[self.workspace].id;
+                let ws = &self.workspace;
                 self.result(
                     &id,
                     json!({
@@ -191,7 +229,7 @@ impl Session {
                 );
             }
             _ if !*initialized => self.error(&id, -32600, "initialize first"),
-            "tools/list" => match self.controller.tools(self.workspace) {
+            "tools/list" => match self.controller.tools(self.slot) {
                 Ok(tools) => {
                     let tools: Vec<Value> = tools
                         .iter()
@@ -243,18 +281,17 @@ impl Session {
             let outcome =
                 session
                     .controller
-                    .call(session.workspace, &tool, &arguments, &cancel, &events);
+                    .call(session.slot, &tool, &arguments, &cancel, &events);
             // Before answering: the client may reuse the id at once.
             session.calls.lock().unwrap().remove(&key);
             match outcome {
                 Ok(Value::Object(mut result)) => {
                     // Set by the controller, so a guest cannot claim another account.
-                    let ws = &session.controller.config.workspaces[session.workspace].id;
                     let meta = result.entry("_meta").or_insert_with(|| json!({}));
                     if !meta.is_object() {
                         *meta = json!({});
                     }
-                    meta[WORKSPACE_META] = json!(ws);
+                    meta[WORKSPACE_META] = json!(session.workspace);
                     session.result(&id, Value::Object(result));
                 }
                 Ok(_) => session.fail(&id, CallError::Unavailable("worker sent an invalid result")),
