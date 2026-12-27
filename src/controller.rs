@@ -58,6 +58,7 @@ struct State {
     /// Workers that exist or might exist, including ones not yet cleaned up.
     workers: usize,
     shutdown: bool,
+    reload_epoch: u64,
 }
 
 struct Slot {
@@ -200,6 +201,7 @@ impl Controller {
                 host: Host::default(),
                 workers: 0,
                 shutdown: false,
+                reload_epoch: 0,
             }),
             changed: Condvar::new(),
         });
@@ -519,26 +521,48 @@ impl Controller {
                     let started = self.start_worker(index);
                     state = self.state.lock().unwrap();
                     self.changed.notify_all();
-                    let slot = state.slot(index);
                     match started {
                         Ok(worker) => {
-                            slot.phase = Phase::Running(worker.clone());
+                            // Policy I/O takes the state lock itself. Publish under
+                            // the lock only if no reload crossed the check.
+                            let denial = loop {
+                                let epoch = state.reload_epoch;
+                                drop(state);
+                                let result = self.current(&worker);
+                                state = self.state.lock().unwrap();
+                                if state.shutdown || state.slots[&index].removed {
+                                    break Some(REPLACED);
+                                }
+                                if state.reload_epoch == epoch {
+                                    break result.err();
+                                }
+                                if Instant::now() >= deadline || cancelled.load(Ordering::SeqCst) {
+                                    break Some(CallError::Unavailable(
+                                        "policy changed during startup",
+                                    ));
+                                }
+                            };
+                            if denial.is_some() {
+                                drop(state);
+                                worker.close(self, "workspace access was revoked");
+                                state = self.state.lock().unwrap();
+                            }
+                            let slot = state.slot(index);
+                            slot.phase = Phase::Running(worker);
                             slot.idle_since = Instant::now();
                             slot.evict = false;
-                            // Publish first so a later reload sees us. Recheck outside
-                            // the mutex even if the caller has already cancelled.
-                            drop(state);
-                            if self.current(&worker).is_err() {
-                                worker.close(self, "workspace access was revoked");
+                            self.changed.notify_all();
+                            if let Some(e) = denial {
+                                break Err(e);
                             }
-                            state = self.state.lock().unwrap();
                             continue;
                         }
                         Err(None) => {
-                            slot.phase = Phase::Empty;
+                            state.slot(index).phase = Phase::Empty;
                             state.workers -= 1;
                         }
                         Err(Some(name)) => {
+                            let slot = state.slot(index);
                             slot.phase = Phase::Dirty(name);
                             slot.retry();
                         }
@@ -778,7 +802,11 @@ impl Controller {
             // Nothing is authorized until it can be read again.
             Err(e) => problems.push(format!("the configuration is unusable: {e}")),
         }
-        let running = self.state.lock().unwrap().running();
+        let running = {
+            let mut state = self.state.lock().unwrap();
+            state.reload_epoch = state.reload_epoch.wrapping_add(1);
+            state.running()
+        };
         for worker in running {
             if self.current(&worker).is_err() {
                 worker.close(self, "workspace access was revoked");

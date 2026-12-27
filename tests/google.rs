@@ -431,12 +431,17 @@ fn managed_login_cannot_resurrect_a_removed_workspace() {
                 .success()
         )
     };
-    cmd(&["add", "alpha", "--services", "calendar"]);
-    let (mut login, _out, url) = begin_login(&google, &rig);
-    cmd(&["remove", "alpha"]);
-    let code = format!("code=code-erin.{}", parameter(&url, "code_challenge"));
-    let state = parameter(&url, "state");
-    assert!(redirect(&url, &format!("state={state}&{code}")).starts_with("HTTP/1.1 200"));
-    assert!(!login.wait().unwrap().success());
-    assert!(!rig.dir.join("accounts/alpha.json").exists());
+    for recreate in [false, true] {
+        cmd(&["add", "alpha", "--services", "calendar"]);
+        let (mut login, _out, url) = begin_login(&google, &rig);
+        cmd(&["remove", "alpha"]);
+        if recreate {
+            cmd(&["add", "alpha", "--services", "calendar"]);
+        }
+        let code = format!("code=code-erin.{}", parameter(&url, "code_challenge"));
+        let state = parameter(&url, "state");
+        assert!(redirect(&url, &format!("state={state}&{code}")).starts_with("HTTP/1.1 200"));
+        assert!(!login.wait().unwrap().success());
+        assert!(!rig.dir.join("accounts/alpha.json").exists());
+    }
 }

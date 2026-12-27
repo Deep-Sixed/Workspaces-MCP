@@ -13,8 +13,9 @@ use serde::Deserialize;
 use serde_json::value::RawValue;
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet};
-use std::io::{BufReader, Read};
+use std::io::{BufReader, ErrorKind, Read};
 use std::process::{Child, ChildStderr, ChildStdout};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -186,8 +187,9 @@ impl Worker {
 
         std::thread::spawn(move || outbox.write_to(stdin));
         let diagnostics = Arc::new(Mutex::new(Vec::new()));
-        let sink = diagnostics.clone();
-        std::thread::spawn(move || drain_stderr(stderr, &sink));
+        let keep_diagnostics = Arc::new(AtomicBool::new(true));
+        let (sink, keep) = (diagnostics.clone(), keep_diagnostics.clone());
+        std::thread::spawn(move || drain_stderr(stderr, &sink, &keep));
         let (w, c) = (worker.clone(), controller.clone());
         std::thread::spawn(move || w.read_frames(stdout, &c));
 
@@ -195,9 +197,10 @@ impl Worker {
         // The sender is dropped, ending this wait, if the worker closes early.
         if sent.is_ok() && ready_rx.recv_timeout(config.limits.start_timeout()).is_ok() {
             // Later diagnostics could describe account data, so stop keeping them.
+            keep_diagnostics.store(false, Ordering::SeqCst);
             let mut kept = diagnostics.lock().unwrap();
             kept.clear();
-            kept.resize(START_DIAGNOSTIC_BYTES, 0);
+            kept.shrink_to_fit();
             return Ok(worker);
         }
         let reason = worker.closed().unwrap_or("worker did not become ready");
@@ -281,11 +284,11 @@ impl Worker {
     }
 
     /// A native worker only has connections while it serves a call.
-    fn settle(&self, state: &State) {
-        // Called with the same lock that withdrew the call. Neither an
-        // authorization check nor begin_call can interleave with teardown.
+    /// Called with `self.state` held so a concurrent `begin_call` cannot open
+    /// connections before `close_all` finishes.
+    fn settle_locked(&self, state: &State) {
         if let Some(native) = &self.native
-            && (state.closed.is_some() || !state.calls.values().any(|c| c.live))
+            && !(state.closed.is_none() && state.calls.values().any(|c| c.live))
         {
             native.relay.close_all("no call is active");
         }
@@ -321,7 +324,7 @@ impl Worker {
         self.send(Channel::Mcp, id, &request).inspect_err(|_| {
             let mut state = self.state.lock().unwrap();
             state.calls.remove(&id);
-            self.settle(&state);
+            self.settle_locked(&state);
         })?;
         Ok(id)
     }
@@ -333,7 +336,7 @@ impl Worker {
             if let Some(call) = state.calls.get_mut(&id) {
                 call.live = false;
             }
-            self.settle(&state);
+            self.settle_locked(&state);
         }
         let note = json!({
             "jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": id},
@@ -403,13 +406,15 @@ impl Worker {
                     (None, Some(error)) => Err(error),
                     _ => return Err(MALFORMED),
                 };
-                let mut state = self.state.lock().unwrap();
-                let call = state
-                    .calls
-                    .remove(&reply.id)
-                    .ok_or("worker answered an unknown call")?;
-                self.settle(&state);
-                drop(state);
+                let call = {
+                    let mut state = self.state.lock().unwrap();
+                    let call = state
+                        .calls
+                        .remove(&reply.id)
+                        .ok_or("worker answered an unknown call")?;
+                    self.settle_locked(&state);
+                    call
+                };
                 let _ = call.events.send(Event::Reply(outcome));
                 Ok(())
             }
@@ -535,16 +540,25 @@ impl Worker {
 }
 
 /// Keep the first bytes for start failures and discard everything after that.
-fn drain_stderr(mut stderr: ChildStderr, kept: &Mutex<Vec<u8>>) {
+fn drain_stderr(mut stderr: ChildStderr, kept: &Mutex<Vec<u8>>, keep: &AtomicBool) {
     let mut buf = [0u8; 1024];
     loop {
-        let n = match stderr.read(&mut buf) {
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Ok(n @ 1..) => n,
-            _ => break,
-        };
-        let mut kept = kept.lock().unwrap();
-        let room = START_DIAGNOSTIC_BYTES.saturating_sub(kept.len());
-        kept.extend_from_slice(&buf[..n.min(room)]);
+        match stderr.read(&mut buf) {
+            Ok(0) => return,
+            Ok(n) => {
+                if keep.load(Ordering::SeqCst) {
+                    let mut kept = kept.lock().unwrap();
+                    if keep.load(Ordering::SeqCst) {
+                        let room = START_DIAGNOSTIC_BYTES.saturating_sub(kept.len());
+                        kept.extend_from_slice(&buf[..n.min(room)]);
+                        if kept.len() >= START_DIAGNOSTIC_BYTES {
+                            keep.store(false, Ordering::SeqCst);
+                        }
+                    }
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Err(_) => return,
+        }
     }
 }

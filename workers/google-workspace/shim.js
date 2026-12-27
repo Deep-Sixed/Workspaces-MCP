@@ -152,7 +152,11 @@ class ProviderRequest extends Writable {
 /** Managed mode: turn the server's requests into operations for the controller. */
 function replaceProvider() {
   https.request = (url, options, onResponse) => {
-    const request = new ProviderRequest(new URL(url), (options.method || 'GET').toUpperCase());
+    if (typeof options === 'function') {
+      onResponse = options;
+      options = {};
+    }
+    const request = new ProviderRequest(new URL(url), (options?.method || 'GET').toUpperCase());
     if (onResponse) request.once('response', onResponse);
     return request;
   };

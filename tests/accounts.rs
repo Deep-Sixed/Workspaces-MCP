@@ -367,7 +367,7 @@ fn removing_an_account_deletes_its_login() {
     assert!(
         good(&rig, &["list"])
             .lines()
-            .any(|l| l.starts_with("one:") && l.contains("not signed in"))
+            .any(|l| l.starts_with("one:") && l.contains("permissions changed"))
     );
     assert!(
         !good(&rig, &["set", "one", "--services", "calendar,gmail"])
@@ -433,4 +433,155 @@ fn cancelled_start_cannot_keep_a_revoked_worker() {
             .contains(" started (")
     });
     wait_for("revoked worker to retire", || rig.containers().is_empty());
+}
+
+#[test]
+fn recreating_an_account_during_native_login_does_not_transfer_credentials() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpStream;
+    use std::process::Stdio;
+
+    let mut rig = empty("");
+    rig.signal("-TERM");
+    rig.controller.take().unwrap().wait().unwrap();
+    fs::write(rig.dir.join("ca.pem"), "test authority").unwrap();
+    let google = format!(
+        "[google]\ntest_server='127.0.0.1:1'\ntest_ca='{}/ca.pem'\n",
+        rig.dir.display()
+    );
+    rig.configure("", &[section(&rig, "native"), google]);
+    rig.start();
+    add(&rig, "one", "calendar");
+
+    // Start native login for the original `one`.
+    let mut process = Command::new(BIN)
+        .args(["login", "one", "--config"])
+        .arg(rig.config())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut out = BufReader::new(process.stdout.take().unwrap());
+    let mut url = String::new();
+    while !url.starts_with("https://") {
+        url.clear();
+        assert!(out.read_line(&mut url).unwrap() > 0, "no address was shown");
+    }
+    let state = url.trim().split("state=").nth(1).unwrap();
+    let state = state.replace("%3D", "=").replace("%2B", "+");
+    let state = base64::Engine::decode(&base64::prelude::BASE64_STANDARD, state).unwrap();
+    let state: Value = serde_json::from_slice(&state).unwrap();
+    let port: u16 = state["uri"]
+        .as_str()
+        .unwrap()
+        .strip_prefix("http://127.0.0.1:")
+        .unwrap()
+        .split('/')
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+
+    // Remove and recreate `one` under the exact same name while browser sign-in is pending.
+    good(&rig, &["remove", "one"]);
+    add(&rig, "one", "calendar");
+
+    // Complete the original browser redirect.
+    let query = format!(
+        "access_token=access-old&refresh_token=native-old&scope=https://www.googleapis.com/auth/calendar.readonly&token_type=Bearer&expiry_date=1&state={}",
+        "ab".repeat(16)
+    );
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    write!(stream, "GET /oauth2callback?{query} HTTP/1.1\r\n\r\n").unwrap();
+    let mut answer = String::new();
+    let _ = stream.read_to_string(&mut answer);
+
+    let mut text = String::new();
+    out.read_to_string(&mut text).unwrap();
+    process
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut text)
+        .unwrap();
+    assert!(!process.wait().unwrap().success(), "{text}");
+    assert!(
+        text.contains("changed or removed"),
+        "expected generation mismatch error: {text}"
+    );
+    assert!(
+        !file(&rig, "one.json").exists(),
+        "recreated account must not receive old credentials"
+    );
+    assert!(rig.containers().is_empty());
+}
+
+#[test]
+fn invalid_account_add_does_not_leave_a_file_behind() {
+    let mut rig = empty("");
+    rig.signal("-TERM");
+    rig.controller.take().unwrap().wait().unwrap();
+    // Native provider without [google] test_server is rejected by check_workspace.
+    rig.configure("", &[section(&rig, "native")]);
+    let (ok, text) = run(&rig, &["add", "one", "--services", "calendar"]);
+    assert!(!ok && text.contains("test_server"), "{text}");
+    assert!(
+        !file(&rig, "one.toml").exists(),
+        "failed add left one.toml behind"
+    );
+}
+
+#[test]
+fn list_reports_provider_mismatch_and_changed_native_scopes() {
+    let mut rig = empty("");
+    rig.signal("-TERM");
+    rig.controller.take().unwrap().wait().unwrap();
+    fs::write(rig.dir.join("ca.pem"), "test authority").unwrap();
+    let google = format!(
+        "[google]\ntest_server='127.0.0.1:1'\ntest_ca='{}/ca.pem'\n",
+        rig.dir.display()
+    );
+    rig.configure("", &[section(&rig, "native"), google]);
+    rig.start();
+    add(&rig, "one", "calendar,gmail");
+
+    // A managed-mode authorized_user file must not make a native workspace look signed in.
+    let wrong_mode = json!({
+        "type": "authorized_user",
+        "client_id": "test-client",
+        "client_secret": "test-secret",
+        "refresh_token": "refresh-alice",
+    });
+    fs::write(file(&rig, "one.json"), wrong_mode.to_string()).unwrap();
+    fs::set_permissions(file(&rig, "one.json"), fs::Permissions::from_mode(0o600)).unwrap();
+    let list = good(&rig, &["list"]);
+    assert!(list.contains("not signed in"), "{list}");
+
+    // A valid native login with matching scopes shows signed in.
+    let native_login = json!({
+        "type": "native_extension",
+        "generation": "one",
+        "scopes": [
+            "https://www.googleapis.com/auth/calendar.readonly",
+            "https://www.googleapis.com/auth/gmail.readonly"
+        ],
+        "files": {"key": "a2V5", "token": "dG9rZW4="},
+    });
+    fs::write(file(&rig, "one.json"), native_login.to_string()).unwrap();
+    fs::set_permissions(file(&rig, "one.json"), fs::Permissions::from_mode(0o600)).unwrap();
+    let list = good(&rig, &["list"]);
+    assert!(
+        list.contains("signed in") && !list.contains("not signed in"),
+        "{list}"
+    );
+
+    // Reordering the same services must not falsely warn that permissions changed.
+    let reordered = good(&rig, &["set", "one", "--services", "gmail,calendar"]);
+    assert!(!reordered.contains("permissions changed"), "{reordered}");
+
+    // Changing the services invalidates the native login's scope set.
+    let changed = good(&rig, &["set", "one", "--services", "calendar"]);
+    assert!(changed.contains("permissions changed"), "{changed}");
+    let list = good(&rig, &["list"]);
+    assert!(list.contains("permissions changed"), "{list}");
 }

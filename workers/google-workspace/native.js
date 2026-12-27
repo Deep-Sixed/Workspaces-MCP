@@ -55,7 +55,14 @@ class Connection extends Duplex {
       done();
       return;
     }
-    send('relay', this.id, { data: this.rest.subarray(0, chunkBytes).toString('base64') });
+    if (!send('relay', this.id, { data: this.rest.subarray(0, chunkBytes).toString('base64') })) {
+      const { done } = this;
+      this.done = null;
+      const error = new Error('relay frame is too large');
+      this.destroy(error);
+      done(error);
+      return;
+    }
     this.rest = this.rest.subarray(chunkBytes);
   }
 

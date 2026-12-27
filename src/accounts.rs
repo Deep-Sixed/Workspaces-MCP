@@ -1,7 +1,7 @@
 //! Commands that add, change and remove accounts. They only write files. The
 //! controller reads those for every decision, and is asked to look at once.
 
-use crate::config::{AccountFile, Accounts, Config, valid_name};
+use crate::config::{AccountFile, Accounts, Config, ProviderKind, valid_name};
 use crate::endpoint::Hello;
 use crate::{google, native, private, provider};
 use std::fs::{self, File};
@@ -262,23 +262,23 @@ pub fn list(config: &Path) -> Result<(), String> {
         } else {
             "on demand"
         };
-        let login = match &ws.credentials {
-            None => "made-up data",
-            Some(path)
-                if ws.provider == crate::config::ProviderKind::Google
-                    && google::Credentials::load(path).is_ok() =>
-            {
-                "signed in"
+        let login = match (ws.provider, &ws.credentials) {
+            (ProviderKind::Synthetic, _) | (_, None) => "made-up data",
+            (ProviderKind::Google, Some(path)) => {
+                if google::Credentials::load(path).is_ok() {
+                    "signed in"
+                } else {
+                    "not signed in"
+                }
             }
-            Some(path)
-                if ws.provider == crate::config::ProviderKind::Native
-                    && native::Login::load(path).is_ok_and(|l| {
-                        l.files.signed_in() && l.scopes == native::scopes(&ws.operations)
-                    }) =>
-            {
-                "signed in"
-            }
-            Some(_) => "not signed in",
+            (ProviderKind::Native, Some(path)) => match native::Login::load(path) {
+                Ok(login) if !login.files.signed_in() => "not signed in",
+                Ok(login) if login.scopes != native::scopes(&ws.operations) => {
+                    "sign in again (permissions changed)"
+                }
+                Ok(_) => "signed in",
+                Err(_) => "not signed in",
+            },
         };
         println!("{id}: {services}; {access}, {life}, {login}");
     }

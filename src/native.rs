@@ -217,6 +217,9 @@ impl Session {
             return Ok(());
         };
         let store = || {
+            if !path.try_exists().map_err(|e| e.to_string())? {
+                return Err("the workspace login was removed".into());
+            }
             let _lock = lock(path)?;
             let mut login = Login::load(path)?;
             if login.generation != self.generation {

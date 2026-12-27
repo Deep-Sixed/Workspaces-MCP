@@ -521,3 +521,32 @@ fn workers_get_isolation_options_and_logs_hold_no_secrets() {
     let log = fs::read_to_string(rig.dir.join("log")).unwrap();
     assert!(!log.contains(&lease) && !log.contains("event"), "{log}");
 }
+
+#[test]
+fn revocation_during_startup_retires_worker_without_another_request() {
+    let ws = |enabled: bool| format!("{}always_on=true\n", workspace("alpha", enabled, CAL));
+    let rig = Rig::new("idle_timeout_ms=60000", &[ws(false)]);
+    fs::write(rig.dir.join("slow-start"), "500").unwrap();
+    // Enable alpha and start a call so acquire() enters Phase::Starting.
+    rig.configure("idle_timeout_ms=60000", &[ws(true)]);
+    let mut c = rig.connect("alpha");
+    let call_id = c.begin("tools/call", json!({"name": "calendar_list_events"}));
+    wait_for("startup to begin", || rig.dir.join("last-run").exists());
+    // While Phase::Starting is in flight, disable alpha, reload, and cancel the call.
+    rig.configure("idle_timeout_ms=60000", &[ws(false)]);
+    rig.signal("-HUP");
+    c.write(&json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/cancelled",
+        "params": {"requestId": call_id},
+    }));
+    // Wait until the slow start finishes and the worker has been stopped cleanly,
+    // without making another call or sending another SIGHUP.
+    let log = || fs::read_to_string(rig.dir.join("log")).unwrap_or_default();
+    wait_for("worker to start and stop", || {
+        log().contains(" started (") && log().contains(" stopped (")
+    });
+    wait_for("revoked container to disappear", || {
+        rig.containers().is_empty()
+    });
+}

@@ -225,6 +225,27 @@ pub fn valid_name(name: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
+/// Compare through existing directory aliases, including when a new login
+/// has one or more missing parent directories. Never ignore lookup errors.
+fn resolve_path(path: &Path) -> Result<PathBuf, String> {
+    if !path.is_absolute() {
+        return Err("expected an absolute path".into());
+    }
+    for prefix in path.ancestors() {
+        match prefix.symlink_metadata() {
+            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+            Err(e) => return Err(format!("cannot inspect {}: {e}", prefix.display())),
+            Ok(_) => {
+                let resolved = prefix
+                    .canonicalize()
+                    .map_err(|e| format!("cannot resolve {}: {e}", prefix.display()))?;
+                return Ok(resolved.join(path.strip_prefix(prefix).expect("ancestor")));
+            }
+        }
+    }
+    Err("no existing ancestor".into())
+}
+
 impl Config {
     pub fn load(path: &Path) -> Result<Self, String> {
         let file = std::fs::OpenOptions::new()
@@ -298,6 +319,11 @@ impl Config {
             );
         }
         let mut seen = HashSet::new();
+        let accounts_dir = self
+            .accounts
+            .as_ref()
+            .map(|a| resolve_path(&a.directory))
+            .transpose()?;
         let mut logins = HashSet::new();
         for ws in &self.workspaces {
             if !valid_name(&ws.id) {
@@ -315,11 +341,14 @@ impl Config {
                 if parent(path) {
                     return Err("credential paths cannot contain ..".into());
                 }
-                if !logins.insert(path) {
+                let resolved = resolve_path(path)?;
+                if !logins.insert(resolved.clone()) {
                     return Err(format!("workspace {} shares its credentials file", ws.id));
                 }
-                let own = self.accounts.as_ref().map(|a| &a.directory);
-                if own.is_some_and(|dir| path.starts_with(dir)) {
+                if accounts_dir
+                    .as_ref()
+                    .is_some_and(|dir| resolved.starts_with(dir))
+                {
                     return Err(format!(
                         "workspace {} must keep its credentials outside accounts.directory",
                         ws.id
@@ -529,6 +558,37 @@ mod tests {
         );
         let c: Config = toml::from_str(&text).map_err(|e| e.message().to_string())?;
         c.validate().map(|()| c)
+    }
+
+    #[test]
+    fn config_load_rejects_non_regular_files_and_symlink_credential_aliases() {
+        let dir = std::env::temp_dir().join(format!(
+            "wsmcp-cfg-test-{}",
+            crate::worker::random_hex(12).unwrap()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::create_dir(dir.join("accounts")).unwrap();
+        // A directory is not a regular file.
+        assert!(Config::load(&dir).is_err());
+        // A FIFO must be rejected immediately without hanging (O_NONBLOCK + is_file).
+        let fifo = dir.join("config.fifo");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert!(Config::load(&fifo).is_err());
+        // A symlink pointing into accounts.directory must be rejected.
+        let link = dir.join("alias");
+        std::os::unix::fs::symlink(dir.join("accounts"), &link).unwrap();
+        let text = format!(
+            "instance='t'\nruntime_dir='/run/t'\n[accounts]\ndirectory='{}/accounts'\nprovider='google'\nadapter='mock'\nadapter_version='1'\nimage='i'\n[[workspace]]\nid='a'\nadapter='mock'\nadapter_version='1'\nimage='i'\nprovider='google'\ncredentials='{}/a.json'\n",
+            dir.display(),
+            link.display(),
+        );
+        let cfg: Config = toml::from_str(&text).unwrap();
+        assert!(cfg.validate().is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
