@@ -254,6 +254,79 @@ def sign_in(binary, config, ws, scopes, timeout=60):
     return good, text, round(offered * 1000)
 
 
+def remove_verified_worker_by_id(podman_bin, instance, workspace, worker_name, timeout=30):
+    """Remove a specific worker strictly by verified immutable 64-hex container ID."""
+    if not instance or not workspace or not worker_name:
+        return False, "missing instance, workspace, or worker_name for verified removal"
+    ps_cmd = [
+        podman_bin,
+        "ps",
+        "--all",
+        "--quiet",
+        "--no-trunc",
+        f"--filter=label=io.workspaces-mcp.instance={instance}",
+        f"--filter=label=io.workspaces-mcp.workspace={workspace}",
+        f"--filter=label=io.workspaces-mcp.worker={worker_name}",
+    ]
+    try:
+        ps_res = subprocess.run(ps_cmd, capture_output=True, text=True, timeout=timeout)
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        return False, f"podman ps failed: {type(exc).__name__}: {exc}"
+    if ps_res.returncode != 0:
+        return False, f"podman ps exited {ps_res.returncode}: {ps_res.stderr.strip()}"
+    ids = [line.strip() for line in ps_res.stdout.splitlines() if line.strip()]
+    if len(ids) != 1:
+        return False, f"expected 1 container matching worker tuple, found {len(ids)}"
+    cid = ids[0]
+    if not re.fullmatch(r"[0-9a-f]{64}", cid):
+        return False, f"refusing non-immutable container ID: {cid!r}"
+
+    inspect_cmd = [podman_bin, "inspect", "--type", "container", "--format", "json", cid]
+    try:
+        ins_res = subprocess.run(inspect_cmd, capture_output=True, text=True, timeout=timeout)
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        return False, f"podman inspect failed: {type(exc).__name__}: {exc}"
+    if ins_res.returncode != 0:
+        return False, f"podman inspect exited {ins_res.returncode}: {ins_res.stderr.strip()}"
+    try:
+        raw = json.loads(ins_res.stdout)
+    except json.JSONDecodeError as exc:
+        return False, f"invalid inspect JSON: {exc}"
+    if isinstance(raw, list):
+        if len(raw) != 1 or not isinstance(raw[0], dict):
+            return False, "inspect JSON list must contain exactly one object"
+        obj = raw[0]
+    elif isinstance(raw, dict):
+        obj = raw
+    else:
+        return False, "inspect JSON must be an object or single-element list"
+
+    if obj.get("Id") != cid:
+        return False, f"inspect Id mismatch: {obj.get('Id')!r} != {cid!r}"
+    inspected_name = (obj.get("Name") or "").lstrip("/") if isinstance(obj.get("Name"), str) else ""
+    if inspected_name != worker_name:
+        return False, f"inspect Name mismatch: {inspected_name!r} != {worker_name!r}"
+    config_obj = obj.get("Config")
+    labels = config_obj.get("Labels") if isinstance(config_obj, dict) else None
+    if not isinstance(labels, dict):
+        return False, "inspect Config.Labels missing or not an object"
+    if labels.get("io.workspaces-mcp.instance") != instance:
+        return False, f"inspect instance label mismatch: {labels.get('io.workspaces-mcp.instance')!r} != {instance!r}"
+    if labels.get("io.workspaces-mcp.workspace") != workspace:
+        return False, f"inspect workspace label mismatch: {labels.get('io.workspaces-mcp.workspace')!r} != {workspace!r}"
+    if labels.get("io.workspaces-mcp.worker") != worker_name:
+        return False, f"inspect worker label mismatch: {labels.get('io.workspaces-mcp.worker')!r} != {worker_name!r}"
+
+    rm_cmd = [podman_bin, "rm", "--force", "--time=0", cid]
+    try:
+        rm_res = subprocess.run(rm_cmd, capture_output=True, text=True, timeout=timeout)
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        return False, f"podman rm {cid} failed: {type(exc).__name__}: {exc}"
+    if rm_res.returncode != 0:
+        return False, f"podman rm {cid} exited {rm_res.returncode}: {rm_res.stderr.strip()}"
+    return True, cid
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--binary", default="target/release/workspaces-mcp")
@@ -637,9 +710,19 @@ def main():
             kept = workers()
             checks["an_always_on_worker_starts_by_itself"] = began and only_first()
             checks["only_the_others_retire"] = each(works) and wait_for(only_first) and workers() == kept
-            output(a.podman, "rm", "--force", "--time=0", kept[0])
+            if len(kept) == 1:
+                rm_ok, rm_detail = remove_verified_worker_by_id(a.podman, instance, first, kept[0])
+            else:
+                rm_ok, rm_detail = False, f"expected 1 always-on worker before recovery removal, found {len(kept)}"
+            if not rm_ok:
+                failures.append({
+                    "ws": first,
+                    "tool": "always_on_recovery_rm",
+                    "kind": "cleanup_error",
+                    "response": sanitize(rm_detail),
+                })
             checks["an_always_on_worker_comes_back"] = (
-                wait_for(lambda: only_first() and workers() != kept, 60) and works(first)
+                rm_ok and wait_for(lambda: only_first() and workers() != kept, 60) and works(first)
             )
 
             controller.send_signal(signal.SIGTERM)

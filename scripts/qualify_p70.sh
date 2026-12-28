@@ -120,6 +120,12 @@ RUN_SUBDIR="${TARGET_SHA:0:12}-${RUN_STAMP}-${RUN_ID}"
 # P1-08: Symlink-free, fd-verified evidence root & run directory preparation.
 EVIDENCE_DIR="$(python3 "$INVOKED_VALIDATOR" prepare-evidence-dir "$EVIDENCE_ROOT" "$REPO_ROOT" "$RUN_SUBDIR")"
 test -w "$EVIDENCE_DIR"
+export WSMCP_EVIDENCE_DIR="$EVIDENCE_DIR"
+exec {EVIDENCE_DIR_FD}<"$EVIDENCE_DIR"
+
+verify_evidence_dir() {
+  python3 "$VALIDATOR_BIN" verify-evidence-dir "$EVIDENCE_DIR" >/dev/null
+}
 
 WORKTREE="$EVIDENCE_DIR/worktree"
 export CARGO_TARGET_DIR="$EVIDENCE_DIR/target"
@@ -143,7 +149,9 @@ EXECUTION_ORDER="$EVIDENCE_DIR/execution-order.jsonl"
 : >"$EXECUTION_ORDER"
 
 VALIDATOR_BIN="$INVOKED_VALIDATOR"
+verify_evidence_dir
 EVENTS_PID=""
+OBSERVER_STOP_ATTEMPTED=0
 ORDER_SEQ=0
 CLEANUP_RAN=0
 
@@ -202,18 +210,53 @@ run_owned_cleanup() {
 
 stop_observer_bounded() {
   local stop_json="$1"
-  local obs_rc=0
+  local obs_rc=125
   local stop_rc=0
-  python3 "$VALIDATOR_BIN" stop-observer "$EVENTS_PID_FILE" "$stop_json" "$RUN_TOKEN" || stop_rc=$?
-  if [ -n "$EVENTS_PID" ] && [ -s "$stop_json" ]; then
-    local rem_alive
-    rem_alive="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("remaining_alive", 1))' "$stop_json" 2>/dev/null || echo 1)"
-    if [ "$rem_alive" = "0" ]; then
+  local confirmed="false"
+  local reaped=0
+  OBSERVER_STOP_ATTEMPTED=1
+  timeout --signal=TERM --kill-after=5 15 \
+    python3 "$VALIDATOR_BIN" stop-observer "$EVENTS_PID_FILE" "$stop_json" "$RUN_TOKEN" "$EVIDENCE_DIR" || stop_rc=$?
+  if [ -s "$stop_json" ]; then
+    confirmed="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print("true" if (d.get("terminated_confirmed") is True and d.get("remaining_alive") == 0) else "false")' "$stop_json" 2>/dev/null || echo false)"
+  fi
+  if [ -n "$EVENTS_PID" ] && [ "$confirmed" = "true" ]; then
+    # Never issue an unbounded wait on a live process; poll /proc until gone or zombie first.
+    if python3 - "$EVENTS_PID" <<'PY'
+import pathlib, sys, time
+pid = int(sys.argv[1])
+stat_path = pathlib.Path(f"/proc/{pid}/stat")
+deadline = time.monotonic() + 2.0
+while time.monotonic() < deadline:
+    try:
+        text = stat_path.read_text()
+        state = text.rsplit(") ", 1)[1].split()[0]
+        if state == "Z":
+            sys.exit(0)
+    except FileNotFoundError:
+        sys.exit(0)
+    except Exception:
+        sys.exit(1)
+    time.sleep(0.05)
+sys.exit(1)
+PY
+    then
+      obs_rc=0
       wait "$EVENTS_PID" || obs_rc=$?
+      reaped=1
+    else
+      if [ "$stop_rc" -eq 0 ]; then
+        stop_rc=1
+      fi
     fi
   fi
-  : >"$EVENTS_PID_FILE"
-  EVENTS_PID=""
+  if [ "$reaped" -eq 1 ]; then
+    EVENTS_PID=""
+  fi
+  # Retain events-pid.txt whenever observer termination is not confirmed and reaped.
+  if [ "$stop_rc" -eq 0 ] && [ "$confirmed" = "true" ] && [ "$reaped" -eq 1 ]; then
+    : >"$EVENTS_PID_FILE"
+  fi
   STOP_OBSERVER_RC="$stop_rc"
   STOP_OBSERVER_EXIT="$obs_rc"
   return "$stop_rc"
@@ -226,7 +269,7 @@ cleanup_trap() {
   fi
   CLEANUP_RAN=1
   set +e
-  if [ -n "$EVENTS_PID" ]; then
+  if [ -n "$EVENTS_PID" ] && [ "$OBSERVER_STOP_ATTEMPTED" -eq 0 ]; then
     stop_observer_bounded "$EVIDENCE_DIR/observer-stop.json" >/dev/null 2>&1 || true
   fi
   local c_rc=0
@@ -257,6 +300,7 @@ fi
 echo "PASS: available_kib=$AVAIL_KB" >"$EVIDENCE_DIR/g0-storage.validation.txt"
 
 # P1-08: Bounded clean detached worktree creation at exact TARGET_SHA (user tree untouched).
+verify_evidence_dir
 timeout --signal=TERM --kill-after=10 60 \
   git -C "$REPO_ROOT" worktree add --detach "$WORKTREE" "$TARGET_SHA" \
   >"$EVIDENCE_DIR/g0-worktree.stdout.log" 2>"$EVIDENCE_DIR/g0-worktree.stderr.log"
@@ -338,6 +382,7 @@ run_in_group() {
 run_cmd() {
   local name="$1"; shift
   local limit_sec="$1"; shift
+  verify_evidence_dir
   local args_file="$EVIDENCE_DIR/${name}.args.txt"
   local out="$EVIDENCE_DIR/${name}.stdout.log"
   local err="$EVIDENCE_DIR/${name}.stderr.log"
@@ -359,6 +404,7 @@ run_cmd() {
 run_json_gate() {
   local name="$1"; shift
   local limit_sec="$1"; shift
+  verify_evidence_dir
   local gate_label="$1"; shift
   local rep_label="$1"; shift
   local expected_image="$1"; shift
@@ -874,7 +920,8 @@ BARRIER_CID=""
 run_barrier_container "$BARRIER_INST" "$BARRIER_NAME" "$MOCK_IMAGE_ID" "observer-barrier" BARRIER_CID
 
 STOP_OBSERVER_RC=0
-STOP_OBSERVER_EXIT=0
+STOP_OBSERVER_EXIT=125
+verify_evidence_dir
 stop_observer_bounded "$EVIDENCE_DIR/observer-stop.json" || true
 
 python3 - "$EVIDENCE_DIR/observer-status.json" "$EVIDENCE_DIR/observer-stop.json" \
@@ -887,6 +934,9 @@ stop_rc = int(stop_rc_raw)
 alive = stop_doc.get("alive_before_stop") is True
 stop_sig = stop_doc.get("stop_signal")
 rem_alive = stop_doc.get("remaining_alive")
+terminated_confirmed = stop_doc.get("terminated_confirmed") is True
+process_state = stop_doc.get("process_state")
+timed_out = stop_doc.get("timed_out")
 ok = (
     stop_rc == 0
     and bool(logger)
@@ -895,6 +945,9 @@ ok = (
     and bool(bcid)
     and alive
     and stop_sig == "SIGTERM"
+    and terminated_confirmed
+    and process_state == "confirmed_terminated"
+    and timed_out is False
     and rem_alive == 0
     and obs_rc in (0, 143)
 )
@@ -907,6 +960,9 @@ doc = {
     "completion_barrier_seen": bool(bcid),
     "alive_before_stop": alive,
     "stop_signal": stop_sig,
+    "terminated_confirmed": terminated_confirmed,
+    "process_state": process_state,
+    "timed_out": timed_out,
     "remaining_alive": rem_alive,
     "observer_exit_code": obs_rc,
     "stop_verification": stop_doc.get("verification"),
@@ -951,6 +1007,7 @@ echo "PASS: cleanup verified (zero owned pids, zero owned containers, scratch & 
   >"$EVIDENCE_DIR/cleanup-verification.validation.txt"
 record_order "cleanup-verification" 0
 
+verify_evidence_dir
 python3 "$VALIDATOR_BIN" manifest "$EVIDENCE_DIR" \
   "$ACTUAL_SHA" "$EXPECTED_SCRIPT_SHA256" "$EXPECTED_VALIDATOR_SHA256" \
   >"$EVIDENCE_DIR/manifest-reconciliation.validation.txt" 2>&1

@@ -1225,4 +1225,289 @@ mod tests {
         drop(state);
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn late_container_created_before_creator_exits_is_removed_and_blocks_capacity_on_failure() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir =
+            std::env::temp_dir().join(format!("wsmcp-late-worker-{}", random_hex(8).unwrap()));
+        let accounts = dir.join("accounts");
+        fs::create_dir_all(&accounts).unwrap();
+        fs::set_permissions(&accounts, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let state_path = dir.join("state.json");
+        let rm_log = dir.join("rm.log");
+        let run_log = dir.join("run.log");
+        let ps_count_path = dir.join("ps.count");
+        let cid_path = dir.join("next.cid");
+        let creator_exited_path = dir.join("creator-exited-cleanly");
+        let block_rm_path = dir.join("block-rm");
+        let lock_path = dir.join("mock.lock");
+        let mock = dir.join("mock-podman");
+
+        fs::write(&state_path, "[]").unwrap();
+        fs::write(&ps_count_path, "0").unwrap();
+
+        let script = format!(
+            r#"#!/usr/bin/env python3
+import fcntl, json, pathlib, sys, time
+
+state_file = pathlib.Path({state:?})
+rm_log = pathlib.Path({rm_log:?})
+run_log = pathlib.Path({run_log:?})
+ps_count_file = pathlib.Path({ps_count:?})
+cid_file = pathlib.Path({cid_file:?})
+creator_exited = pathlib.Path({creator_exited:?})
+block_rm = pathlib.Path({block_rm:?})
+lock_file = pathlib.Path({lock_file:?})
+
+def with_lock(fn):
+    with open(lock_file, "a") as fh:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        try:
+            return fn()
+        finally:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+args = sys.argv[1:]
+while args and args[0].startswith("--"):
+    args.pop(0)
+cmd = args[0]
+
+if cmd == "run":
+    labels = {{}}
+    for a in args[1:]:
+        if a.startswith("--label="):
+            k, v = a.split("=", 1)[1].split("=", 1)
+            labels[k] = v
+    inst = labels["io.workspaces-mcp.instance"]
+    ws = labels["io.workspaces-mcp.workspace"]
+    worker = labels["io.workspaces-mcp.worker"]
+    with_lock(lambda: run_log.write_text((run_log.read_text() if run_log.exists() else "") + f"{{ws}}\n"))
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        cnt = with_lock(lambda: int(ps_count_file.read_text().strip() or "0"))
+        if cnt >= 4:
+            break
+        time.sleep(0.01)
+    else:
+        sys.exit(2)
+    def add_late():
+        cid = cid_file.read_text().strip()
+        items = json.loads(state_file.read_text())
+        items.append({{
+            "id": cid,
+            "name": worker,
+            "instance": inst,
+            "workspace": ws,
+            "worker": worker,
+        }})
+        state_file.write_text(json.dumps(items))
+    with_lock(add_late)
+    creator_exited.write_text("1")
+    sys.exit(0)
+
+if cmd == "ps":
+    filters = [a.split("=", 1)[1] for a in args if a.startswith("--filter=")]
+    def list_matching():
+        cnt = int(ps_count_file.read_text().strip() or "0") + 1
+        ps_count_file.write_text(str(cnt))
+        items = json.loads(state_file.read_text())
+        out = []
+        for c in items:
+            ok = True
+            for f in filters:
+                _, kv = f.split("=", 1)
+                k, v = kv.split("=", 1)
+                if k == "io.workspaces-mcp.instance" and c["instance"] != v: ok = False
+                if k == "io.workspaces-mcp.workspace" and c["workspace"] != v: ok = False
+                if k == "io.workspaces-mcp.worker" and c["worker"] != v: ok = False
+            if ok:
+                out.append(c["id"])
+        return out
+    for cid in with_lock(list_matching):
+        print(cid)
+    sys.exit(0)
+
+if cmd == "container" and args[1] == "exists":
+    t = args[2]
+    found = with_lock(lambda: any(c["id"] == t for c in json.loads(state_file.read_text())))
+    sys.exit(0 if found else 1)
+
+if cmd == "inspect":
+    t = args[-1]
+    c = with_lock(lambda: next((x for x in json.loads(state_file.read_text()) if x["id"] == t), None))
+    if c is None:
+        sys.exit(1)
+    print(json.dumps([{{
+        "Id": c["id"],
+        "Name": "/" + c["name"],
+        "Config": {{"Labels": {{
+            "io.workspaces-mcp.instance": c["instance"],
+            "io.workspaces-mcp.workspace": c["workspace"],
+            "io.workspaces-mcp.worker": c["worker"],
+        }}}}
+    }}]))
+    sys.exit(0)
+
+if cmd == "rm":
+    t = args[-1]
+    def do_rm():
+        rm_log.write_text((rm_log.read_text() if rm_log.exists() else "") + t + "\n")
+        if block_rm.exists():
+            return 1
+        items = json.loads(state_file.read_text())
+        new_items = [c for c in items if c["id"] != t]
+        state_file.write_text(json.dumps(new_items))
+        return 0 if len(new_items) < len(items) else 1
+    sys.exit(with_lock(do_rm))
+
+sys.exit(2)
+"#,
+            state = state_path.display().to_string(),
+            rm_log = rm_log.display().to_string(),
+            run_log = run_log.display().to_string(),
+            ps_count = ps_count_path.display().to_string(),
+            cid_file = cid_path.display().to_string(),
+            creator_exited = creator_exited_path.display().to_string(),
+            block_rm = block_rm_path.display().to_string(),
+            lock_file = lock_path.display().to_string(),
+        );
+        fs::write(&mock, script).unwrap();
+        fs::set_permissions(&mock, fs::Permissions::from_mode(0o700)).unwrap();
+
+        for id in ["alpha", "beta"] {
+            let p = accounts.join(format!("{id}.toml"));
+            fs::write(
+                &p,
+                "enabled = true\nalways_on = false\nservices = [\"calendar\"]\n",
+            )
+            .unwrap();
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+
+        let config_path = dir.join("workspaces.toml");
+        let config_text = format!(
+            "instance = 'late-test'\nruntime_dir = '{0}/run'\n\
+            [limits]\nmax_workers = 1\nmemory_reserve_mib = 0\ncpu_reserve_percent = 0\n\
+            start_timeout_ms = 200\nstop_grace_ms = 100\n\
+            [podman]\npath = '{1}'\n\
+            [accounts]\ndirectory = '{2}'\nprovider = 'synthetic'\n\
+            adapter = 'mock'\nadapter_version = '1'\nimage = 'mock:1'\n",
+            dir.display(),
+            mock.display(),
+            accounts.display(),
+        );
+        fs::write(&config_path, config_text).unwrap();
+        fs::set_permissions(&config_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let config = Config::load(&config_path).unwrap();
+        let controller = Arc::new(Controller {
+            config,
+            config_path: config_path.clone(),
+            reloading: Mutex::new(()),
+            reloading_waiters: std::sync::atomic::AtomicUsize::new(0),
+            state: Mutex::new(State {
+                slots: BTreeMap::new(),
+                next_slot: 0,
+                host: Host::default(),
+                workers: 0,
+                shutdown: false,
+                reload_epoch: 0,
+            }),
+            changed: Condvar::new(),
+        });
+        assert!(controller.reload().is_empty());
+        let alpha_index = controller.bind("alpha").unwrap();
+        let beta_index = controller.bind("beta").unwrap();
+
+        // Sub-scenario A: late container created after initial pre-exit removal check
+        // and creator exits cleanly within 5s. Post-exit sweep must remove it by ID.
+        let cid_a = "a".repeat(64);
+        fs::write(&cid_path, &cid_a).unwrap();
+        fs::write(&ps_count_path, "0").unwrap();
+        let res_a = controller.acquire(
+            alpha_index,
+            Instant::now() + Duration::from_secs(5),
+            &AtomicBool::new(false),
+        );
+        assert!(matches!(res_a, Err(CallError::Unavailable(_))));
+        assert!(
+            creator_exited_path.exists(),
+            "mock creator in sub-scenario A must exit cleanly without hitting kill or timeout"
+        );
+        assert!(
+            fs::read_to_string(&rm_log).unwrap().contains(&cid_a),
+            "late container cid_a must be removed by immutable ID"
+        );
+        let state_after_a: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&state_path).unwrap()).unwrap();
+        assert_eq!(state_after_a.as_array().unwrap().len(), 0);
+        assert_eq!(controller.state.lock().unwrap().workers, 0);
+
+        // Sub-scenario B: late container removal fails -> slot stays Dirty and capacity
+        // stays held (beta cannot start) until clean() removes the container.
+        let cid_b = "b".repeat(64);
+        fs::remove_file(&creator_exited_path).unwrap();
+        fs::write(&cid_path, &cid_b).unwrap();
+        fs::write(&ps_count_path, "0").unwrap();
+        fs::write(&block_rm_path, "1").unwrap();
+        let res_b = controller.acquire(
+            alpha_index,
+            Instant::now() + Duration::from_secs(5),
+            &AtomicBool::new(false),
+        );
+        assert!(matches!(res_b, Err(CallError::Unavailable(_))));
+        assert!(
+            creator_exited_path.exists(),
+            "mock creator in sub-scenario B must exit cleanly without hitting kill or timeout"
+        );
+        let state_after_b: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&state_path).unwrap()).unwrap();
+        assert_eq!(state_after_b.as_array().unwrap().len(), 1);
+        assert_eq!(state_after_b[0]["id"], cid_b);
+        {
+            let st = controller.state.lock().unwrap();
+            assert_eq!(
+                st.workers, 1,
+                "capacity must remain held while late container persists"
+            );
+            match &st.slots[&alpha_index].phase {
+                Phase::Dirty(dirty) => {
+                    assert_eq!(dirty.container_id.as_deref(), Some(cid_b.as_str()))
+                }
+                _ => panic!("alpha slot must remain Dirty until late container is confirmed gone"),
+            }
+        }
+        let beta_res = controller.acquire(
+            beta_index,
+            Instant::now() + Duration::from_millis(150),
+            &AtomicBool::new(false),
+        );
+        assert!(
+            matches!(beta_res, Err(CallError::Timeout)),
+            "beta should time out waiting on capacity held by Dirty alpha"
+        );
+        assert_eq!(
+            fs::read_to_string(&run_log).unwrap(),
+            "alpha\nalpha\n",
+            "beta must not launch while max_workers=1 capacity is held by Dirty alpha"
+        );
+
+        // Unblock rm and retry clean(): capacity is released only after cid_b is gone.
+        fs::remove_file(&block_rm_path).unwrap();
+        let st = controller.state.lock().unwrap();
+        let (st, cleaned) = controller.clean(st, alpha_index);
+        assert!(cleaned);
+        assert_eq!(st.workers, 0);
+        assert!(matches!(st.slots[&alpha_index].phase, Phase::Empty));
+        drop(st);
+        let state_final: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&state_path).unwrap()).unwrap();
+        assert_eq!(state_final.as_array().unwrap().len(), 0);
+        assert!(fs::read_to_string(&rm_log).unwrap().contains(&cid_b));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

@@ -303,7 +303,7 @@ pub fn remove_worker(
     known_cid: Option<&str>,
 ) -> Result<(), String> {
     if let Some(cid) = known_cid {
-        return remove_verified_id(config, cid, Some(workspace), Some(name));
+        remove_verified_id(config, cid, Some(workspace), Some(name))?;
     }
     let filters = worker_filters(config, workspace, name);
     let ids = list_ids(config, &filters)?;
@@ -498,6 +498,36 @@ sys.exit(2)
             serde_json::from_str(&fs::read_to_string(&state_path).unwrap()).unwrap();
         assert_eq!(remaining.as_array().unwrap().len(), 1);
         assert_eq!(remaining[0]["id"], cid_2);
+
+        // (g) Even when known_cid is Some(absent_cid), remove_worker sweeps the
+        // ownership-tuple inventory and removes any late-created matching container ID.
+        let cid_6 = "6".repeat(64);
+        let state_with_late = serde_json::json!([
+            {
+                "id": cid_2,
+                "name": "wsmcp-inst-alpha-1",
+                "instance": "foreign-inst",
+                "workspace": "alpha",
+                "worker": "other-worker"
+            },
+            {
+                "id": cid_6,
+                "name": "wsmcp-inst-alpha-late",
+                "instance": "inst",
+                "workspace": "alpha",
+                "worker": "wsmcp-inst-alpha-late"
+            }
+        ]);
+        fs::write(&state_path, state_with_late.to_string()).unwrap();
+        assert!(remove_worker(&cfg, "alpha", "wsmcp-inst-alpha-late", Some(&cid_1)).is_ok());
+        assert_eq!(
+            fs::read_to_string(&rm_log).unwrap(),
+            format!("{cid_4}\n{cid_3}\n{cid_6}\n")
+        );
+        let remaining_after_late: Value =
+            serde_json::from_str(&fs::read_to_string(&state_path).unwrap()).unwrap();
+        assert_eq!(remaining_after_late.as_array().unwrap().len(), 1);
+        assert_eq!(remaining_after_late[0]["id"], cid_2);
 
         let _ = fs::remove_dir_all(&dir);
     }

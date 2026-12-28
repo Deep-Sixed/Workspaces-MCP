@@ -563,19 +563,31 @@ impl Worker {
 
         let mut child = self.child.lock().unwrap();
         let graceful = podman::wait_until(&mut child, began + config.limits.stop_grace()).is_some();
-        let cid = self.container_id();
-        let mut result =
-            podman::remove_worker(config, &self.workspace.id, &self.name, cid.as_deref());
-        if !graceful
-            && podman::wait_until(&mut child, Instant::now() + Duration::from_secs(5)).is_none()
-        {
-            let _ = child.kill();
-            let _ = child.wait();
-            // The client could have created the container after the first removal.
+        let creator_exited = if graceful {
+            true
+        } else {
+            // Best-effort removal so an attached `podman run` can exit promptly.
             self.record_container_id(config);
             let cid = self.container_id();
-            result = podman::remove_worker(config, &self.workspace.id, &self.name, cid.as_deref());
-        }
+            let _ = podman::remove_worker(config, &self.workspace.id, &self.name, cid.as_deref());
+            if podman::wait_until(&mut child, Instant::now() + Duration::from_secs(5)).is_some() {
+                true
+            } else {
+                let _ = child.kill();
+                podman::wait_until(&mut child, Instant::now() + Duration::from_secs(5)).is_some()
+            }
+        };
+        let result = if !creator_exited {
+            Err(format!(
+                "worker {} creator process did not terminate",
+                self.name
+            ))
+        } else {
+            // Run final discovery and verified removal only after creator exit is confirmed.
+            self.record_container_id(config);
+            let cid = self.container_id();
+            podman::remove_worker(config, &self.workspace.id, &self.name, cid.as_deref())
+        };
         let how = if graceful { "cooperative" } else { "forced" };
         let ms = began.elapsed().as_millis();
         match &result {

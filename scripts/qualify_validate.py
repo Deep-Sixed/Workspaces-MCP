@@ -333,15 +333,294 @@ def load_jsonl_strict(path):
     return records, None
 
 
-def flock_append_line(path, line):
-    with open(path, "a", encoding="utf-8") as fh:
-        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
-        try:
-            fh.write(line)
+DIR_OPEN_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+
+
+def _inventory_line_matches_instance(line_text, inst):
+    """Match exact instance label in both Go-map (':') and key=value ('=') formats."""
+    return (
+        re.search(
+            rf"io\.workspaces-mcp\.instance[=:]{re.escape(inst)}(?=$|[\s,\]])",
+            line_text,
+        )
+        is not None
+    )
+
+
+def _validate_single_entry_name(name):
+    if not is_nonempty_str(name) or "/" in name or name in (".", "..") or "\x00" in name:
+        raise ValueError(f"invalid single directory entry name: {name!r}")
+
+
+def open_dir_nofollow_walk(abs_path):
+    """Open abs_path by walking from '/' one component at a time with O_NOFOLLOW."""
+    if not os.path.isabs(abs_path) or any(ch.isspace() for ch in abs_path):
+        raise ValueError(f"path must be absolute without whitespace: {abs_path!r}")
+    norm = os.path.normpath(abs_path)
+    if norm != abs_path:
+        raise ValueError(f"path is not normalized: {abs_path!r} != {norm!r}")
+    parts = pathlib.Path(abs_path).parts[1:]
+    if any(p in (".", "..") for p in parts):
+        raise ValueError(f"path must not contain dot segments: {abs_path!r}")
+
+    cur_fd = os.open("/", DIR_OPEN_FLAGS)
+    cur_path = "/"
+    chain = []
+    try:
+        root_st = os.fstat(cur_fd)
+        chain.append({"path": "/", "dev": root_st.st_dev, "ino": root_st.st_ino})
+        for part in parts:
+            next_fd = os.open(part, DIR_OPEN_FLAGS, dir_fd=cur_fd)
+            os.close(cur_fd)
+            cur_fd = next_fd
+            cur_path = os.path.join(cur_path, part)
+            st = os.fstat(cur_fd)
+            chain.append({"path": cur_path, "dev": st.st_dev, "ino": st.st_ino})
+        actual = os.readlink(f"/proc/self/fd/{cur_fd}")
+        if actual != abs_path:
+            raise OSError(errno.ESTALE, f"resolved path mismatch: {actual!r} != {abs_path!r}")
+        return cur_fd, chain
+    except Exception:
+        os.close(cur_fd)
+        raise
+
+
+def build_ancestor_chain(abs_path):
+    """Return the verified full ancestor_chain list for abs_path."""
+    fd, chain = open_dir_nofollow_walk(abs_path)
+    os.close(fd)
+    return chain
+
+
+def _read_text_nofollow_path(path):
+    """Read a regular file without following a symlink at the final component."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | _CLOEXEC)
+    except FileNotFoundError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(errno.EINVAL, f"not a regular file: {path}")
+        with os.fdopen(fd, "r", encoding="utf-8") as fh:
+            fd = None
+            return fh.read()
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
+def read_text_at(dir_fd, name):
+    """Read a regular file directly inside dir_fd without following symlinks."""
+    _validate_single_entry_name(name)
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | _CLOEXEC, dir_fd=dir_fd)
+    except FileNotFoundError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(errno.EINVAL, f"not a regular file: {name}")
+        with os.fdopen(fd, "r", encoding="utf-8") as fh:
+            fd = None
+            return fh.read()
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
+def write_file_at(dir_fd, name, text, mode=0o600, expected_canonical_path=None):
+    """Atomically write a regular file inside dir_fd without following symlinks."""
+    _validate_single_entry_name(name)
+    try:
+        existing = os.lstat(name, dir_fd=dir_fd)
+    except FileNotFoundError:
+        existing = None
+    if existing is not None and not stat.S_ISREG(existing.st_mode):
+        raise OSError(errno.ELOOP, f"refusing to replace non-regular entry: {name}")
+    if expected_canonical_path is not None:
+        actual = os.readlink(f"/proc/self/fd/{dir_fd}")
+        if actual != expected_canonical_path:
+            raise OSError(errno.ESTALE, f"directory moved: {actual!r} != {expected_canonical_path!r}")
+    tmp_name = f".{name}.tmp.{os.getpid()}.{time.time_ns()}"
+    tmp_fd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | _CLOEXEC, mode, dir_fd=dir_fd)
+    try:
+        with os.fdopen(tmp_fd, "w", encoding="utf-8") as fh:
+            tmp_fd = None
+            fh.write(text)
             fh.flush()
             os.fsync(fh.fileno())
+        if expected_canonical_path is not None:
+            actual = os.readlink(f"/proc/self/fd/{dir_fd}")
+            if actual != expected_canonical_path:
+                raise OSError(errno.ESTALE, f"directory moved: {actual!r} != {expected_canonical_path!r}")
+        os.replace(tmp_name, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+    except Exception:
+        if tmp_fd is not None:
+            os.close(tmp_fd)
+        try:
+            os.unlink(tmp_name, dir_fd=dir_fd)
+        except OSError:
+            pass
+        raise
+
+
+def flock_append_at(dir_fd, name, line):
+    """Append a single line to a regular file inside dir_fd under flock without following symlinks."""
+    _validate_single_entry_name(name)
+    lock_name = f"{name}.lock"
+    lock_fd = os.open(lock_name, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | _CLOEXEC, 0o600, dir_fd=dir_fd)
+    try:
+        lst = os.fstat(lock_fd)
+        if not stat.S_ISREG(lst.st_mode):
+            raise OSError(errno.EINVAL, f"lock file is not regular: {lock_name}")
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        try:
+            data_fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | _CLOEXEC, 0o600, dir_fd=dir_fd)
+            try:
+                dst = os.fstat(data_fd)
+                if not stat.S_ISREG(dst.st_mode):
+                    raise OSError(errno.EINVAL, f"target file is not regular: {name}")
+                payload = line.encode("utf-8")
+                view = memoryview(payload)
+                written = 0
+                while written < len(view):
+                    n = os.write(data_fd, view[written:])
+                    written += n
+                os.fsync(data_fd)
+            finally:
+                os.close(data_fd)
         finally:
-            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+    finally:
+        os.close(lock_fd)
+
+
+def clear_dir_at(dir_fd, budget_ok_fn=None):
+    """Recursively remove entries inside dir_fd without following symlinks or calling shutil.rmtree."""
+    ok = True
+    try:
+        entries = list(os.listdir(dir_fd))
+    except OSError:
+        return False
+    for entry in entries:
+        if budget_ok_fn is not None and not budget_ok_fn():
+            return False
+        try:
+            st = os.lstat(entry, dir_fd=dir_fd)
+            if stat.S_ISDIR(st.st_mode):
+                child_fd = os.open(entry, DIR_OPEN_FLAGS, dir_fd=dir_fd)
+                try:
+                    if not clear_dir_at(child_fd, budget_ok_fn):
+                        ok = False
+                finally:
+                    os.close(child_fd)
+                os.rmdir(entry, dir_fd=dir_fd)
+            else:
+                os.unlink(entry, dir_fd=dir_fd)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            ok = False
+    return ok
+
+
+def open_verified_evidence_dir(evidence_dir, verify_subdirs=False):
+    """Open evidence_dir via O_NOFOLLOW walk and verify identity, full ancestor chain, and mode."""
+    abs_ev = os.path.abspath(evidence_dir)
+    try:
+        ev_fd, chain = open_dir_nofollow_walk(abs_ev)
+    except (OSError, ValueError) as exc:
+        return None, None, f"cannot walk evidence directory {abs_ev!r} without symlinks: {exc}"
+    try:
+        ev_st = os.fstat(ev_fd)
+        my_uid = os.getuid()
+        if ev_st.st_uid != my_uid or (ev_st.st_mode & 0o077) != 0:
+            os.close(ev_fd)
+            return None, None, f"insecure evidence directory ownership/mode ({oct(ev_st.st_mode & 0o777)})"
+        try:
+            raw = read_text_at(ev_fd, "evidence-identity.json")
+        except OSError as exc:
+            os.close(ev_fd)
+            return None, None, f"cannot safely read evidence-identity.json: {exc}"
+        if raw is None:
+            os.close(ev_fd)
+            return None, None, f"missing evidence-identity.json in {abs_ev}"
+        try:
+            ident = json.loads(raw)
+        except Exception as exc:
+            os.close(ev_fd)
+            return None, None, f"invalid JSON in evidence-identity.json: {exc}"
+        if not isinstance(ident, dict):
+            os.close(ev_fd)
+            return None, None, "evidence-identity.json must be a JSON object"
+        actual_path = os.readlink(f"/proc/self/fd/{ev_fd}")
+        if ident.get("canonical_path") != abs_ev or actual_path != abs_ev:
+            os.close(ev_fd)
+            return None, None, f"evidence-identity canonical_path mismatch: {ident.get('canonical_path')!r} vs {actual_path!r}"
+        if ident.get("uid") != my_uid:
+            os.close(ev_fd)
+            return None, None, f"evidence-identity uid mismatch: {ident.get('uid')!r} != {my_uid}"
+        if ident.get("dev") != ev_st.st_dev or ident.get("ino") != ev_st.st_ino:
+            os.close(ev_fd)
+            return None, None, "evidence directory device/inode mismatch (possible path replacement)"
+        if len(chain) < 2 or ident.get("root_dev") != chain[-2]["dev"] or ident.get("root_ino") != chain[-2]["ino"]:
+            os.close(ev_fd)
+            return None, None, "evidence parent root device/inode mismatch (possible path replacement)"
+        expected_chain = ident.get("ancestor_chain")
+        if not isinstance(expected_chain, list) or not expected_chain or expected_chain != chain:
+            os.close(ev_fd)
+            return None, None, "evidence ancestor_chain mismatch (possible ancestor replacement)"
+        if verify_subdirs:
+            subdirs = ident.get("subdirs")
+            if not isinstance(subdirs, dict):
+                os.close(ev_fd)
+                return None, None, "evidence-identity.json missing subdirs identity map"
+            for sub_name, sub_meta in subdirs.items():
+                if not isinstance(sub_meta, dict):
+                    os.close(ev_fd)
+                    return None, None, f"invalid subdirs metadata for {sub_name!r}"
+                try:
+                    sub_fd = os.open(sub_name, DIR_OPEN_FLAGS, dir_fd=ev_fd)
+                except OSError as exc:
+                    os.close(ev_fd)
+                    return None, None, f"evidence subdir {sub_name!r} invalid or symlinked: {exc}"
+                try:
+                    sub_st = os.fstat(sub_fd)
+                    if (
+                        sub_st.st_uid != my_uid
+                        or (sub_st.st_mode & 0o077) != 0
+                        or sub_st.st_dev != sub_meta.get("dev")
+                        or sub_st.st_ino != sub_meta.get("ino")
+                    ):
+                        os.close(ev_fd)
+                        return None, None, f"evidence subdir {sub_name!r} identity/mode mismatch"
+                finally:
+                    os.close(sub_fd)
+        return ev_fd, ident, None
+    except Exception:
+        os.close(ev_fd)
+        raise
+
+
+def cmd_verify_evidence_dir(evidence_dir):
+    ev_fd, ident, err = open_verified_evidence_dir(evidence_dir, verify_subdirs=True)
+    if err:
+        sys.stderr.write(f"FAIL: {err}\n")
+        return 1
+    os.close(ev_fd)
+    print(f"PASS: verified evidence directory {ident['canonical_path']}")
+    return 0
+
+
+def flock_append_line(path, line):
+    abs_p = os.path.abspath(path)
+    dfd = os.open(os.path.dirname(abs_p), DIR_OPEN_FLAGS)
+    try:
+        flock_append_at(dfd, os.path.basename(abs_p), line)
+    finally:
+        os.close(dfd)
 
 
 def run_bounded(cmd, timeout=30):
@@ -394,21 +673,29 @@ def extract_requested_name(sub_args):
     return ""
 
 
-def read_lines_set(path):
-    p = pathlib.Path(path)
-    if not p.exists():
+def read_lines_set(path, dir_fd=None):
+    if dir_fd is not None:
+        text = read_text_at(dir_fd, path)
+        if text is None:
+            return set()
+        return {line.strip() for line in text.splitlines() if line.strip()}
+    text = _read_text_nofollow_path(path)
+    if text is None:
         return set()
-    return {line.strip() for line in p.read_text().splitlines() if line.strip()}
+    return {line.strip() for line in text.splitlines() if line.strip()}
 
 
-def parse_owned_containers(path, all_owned_instances):
+def parse_owned_containers(path, all_owned_instances, dir_fd=None):
     """Parse '<64-hex-cid> <instance> <workspace>' entries into {cid: (instance, workspace)}."""
-    p = pathlib.Path(path)
+    if dir_fd is not None:
+        text = read_text_at(dir_fd, path)
+    else:
+        text = _read_text_nofollow_path(path)
     mapping = {}
     invalid_count = 0
-    if not p.exists():
+    if text is None:
         return mapping, invalid_count
-    for line in p.read_text().splitlines():
+    for line in text.splitlines():
         stripped = line.strip()
         if not stripped:
             continue
@@ -449,6 +736,7 @@ def cmd_trace_podman(args):
     rep = os.environ.get("WSMCP_CURRENT_REP", "")
     allowed_ws_raw = os.environ.get("WSMCP_ALLOWED_WORKSPACES", "").strip()
     allowed_workspaces = {w.strip() for w in allowed_ws_raw.split(",") if w.strip()} if allowed_ws_raw else set()
+    ev_dir_env = os.environ.get("WSMCP_EVIDENCE_DIR", "").strip()
     if not (
         real_podman
         and registry
@@ -471,117 +759,153 @@ def cmd_trace_podman(args):
             sys.stderr.write(f"FAIL: exec {real_podman} failed: {exc}\n")
             return 127
 
-    allowed_instances = read_lines_set(allowed_file)
-    if expected_instance not in allowed_instances:
-        sys.stderr.write(f"FAIL: expected instance {expected_instance!r} not in allowed instances\n")
-        return 125
+    ev_fd = None
+    canonical_ev = None
+    if ev_dir_env:
+        ev_fd, ev_ident, ev_err = open_verified_evidence_dir(ev_dir_env)
+        if ev_err:
+            sys.stderr.write(f"FAIL: trace-podman evidence directory identity check failed: {ev_err}\n")
+            return 125
+        canonical_ev = ev_ident["canonical_path"]
 
-    req_name = extract_requested_name(sub_args)
-    create_started_ns = time.time_ns()
-    create_cmd = [real_podman, *global_args, "create", *sub_args]
-    c_rc, c_out, c_err, c_to = run_bounded(create_cmd, timeout=30)
-    cid = c_out.strip()
-    if c_to or c_rc != 0 or not is_hex(cid, 64):
-        flock_append_line(
+    def close_ev():
+        nonlocal ev_fd
+        if ev_fd is not None:
+            os.close(ev_fd)
+            ev_fd = None
+
+    def append_reg(target_path, line):
+        abs_t = os.path.abspath(target_path)
+        if ev_fd is not None and os.path.dirname(abs_t) == canonical_ev:
+            flock_append_at(ev_fd, os.path.basename(abs_t), line)
+        else:
+            flock_append_line(abs_t, line)
+
+    try:
+        try:
+            abs_allowed = os.path.abspath(allowed_file)
+            if ev_fd is not None and os.path.dirname(abs_allowed) == canonical_ev:
+                allowed_instances = read_lines_set(os.path.basename(abs_allowed), dir_fd=ev_fd)
+            else:
+                allowed_instances = read_lines_set(abs_allowed)
+        except OSError as exc:
+            sys.stderr.write(f"FAIL: trace-podman cannot safely read allowed instances: {exc}\n")
+            return 125
+        if expected_instance not in allowed_instances:
+            sys.stderr.write(f"FAIL: expected instance {expected_instance!r} not in allowed instances\n")
+            return 125
+
+        req_name = extract_requested_name(sub_args)
+        create_started_ns = time.time_ns()
+        create_cmd = [real_podman, *global_args, "create", *sub_args]
+        c_rc, c_out, c_err, c_to = run_bounded(create_cmd, timeout=30)
+        cid = c_out.strip()
+        if c_to or c_rc != 0 or not is_hex(cid, 64):
+            append_reg(
+                registry,
+                json.dumps({
+                    "action": "create_failed",
+                    "ts_utc": utc_now(),
+                    "create_started_ns": create_started_ns,
+                    "ts_ns": time.time_ns(),
+                    "exit_code": c_rc,
+                    "timed_out": c_to,
+                    "requested_name": req_name,
+                    "stderr": (c_err or c_out)[:500],
+                    "gate": gate,
+                    "repetition": str(rep),
+                }) + "\n",
+            )
+            if c_to:
+                sys.stderr.write("podman create timed out\n")
+                return 124
+            if c_err:
+                sys.stderr.write(c_err)
+            elif c_rc == 0:
+                sys.stderr.write(f"podman create returned invalid container ID: {cid!r}\n")
+            return c_rc if c_rc != 0 else 125
+
+        inspect_cmd = [real_podman, *global_args, "inspect", "--type", "container", "--format", "json", cid]
+        i_rc, i_out, i_err, i_to = run_bounded(inspect_cmd, timeout=15)
+        obj = parse_inspect_object(i_out) if (not i_to and i_rc == 0) else None
+
+        inspected_id = obj.get("Id") if obj else None
+        raw_img = obj.get("Image") if obj else None
+        norm_img = normalize_image_id(raw_img)
+        oci_runtime = obj.get("OCIRuntime") if obj else None
+        labels = ((obj.get("Config") or {}).get("Labels")) if (obj and isinstance(obj.get("Config"), dict)) else None
+        if not isinstance(labels, dict):
+            labels = {}
+        instance = labels.get("io.workspaces-mcp.instance")
+        workspace = labels.get("io.workspaces-mcp.workspace")
+        cname = (obj.get("Name") or "").lstrip("/") if obj and isinstance(obj.get("Name"), str) else ""
+
+        reason = None
+        if i_to:
+            reason = "inspect_timeout"
+        elif i_rc != 0:
+            reason = f"inspect_exit_{i_rc}"
+        elif obj is None:
+            reason = "inspect_invalid_json"
+        elif inspected_id != cid:
+            reason = f"id_mismatch:{inspected_id!r}"
+        elif norm_img != expected_image:
+            reason = f"image_mismatch:{norm_img!r}!={expected_image!r}"
+        elif oci_runtime != expected_runtime:
+            reason = f"runtime_mismatch:{oci_runtime!r}!={expected_runtime!r}"
+        elif not isinstance(instance, str) or instance != expected_instance or instance not in allowed_instances:
+            reason = f"instance_mismatch:{instance!r}!={expected_instance!r}"
+        elif not is_nonempty_str(workspace):
+            reason = "missing_workspace"
+        elif allowed_workspaces and workspace not in allowed_workspaces:
+            reason = f"unexpected_workspace:{workspace!r}"
+
+        if reason is not None:
+            append_reg(
+                registry,
+                json.dumps({
+                    "action": "inspect_failed",
+                    "ts_utc": utc_now(),
+                    "create_started_ns": create_started_ns,
+                    "ts_ns": time.time_ns(),
+                    "container_id": cid,
+                    "exit_code": i_rc,
+                    "timed_out": i_to,
+                    "reason": reason,
+                    "stderr": i_err[:500],
+                    "gate": gate,
+                    "repetition": str(rep),
+                }) + "\n",
+            )
+            # Only remove if exact ownership tuple was positively verified by inspect.
+            if obj is not None and inspected_id == cid and isinstance(instance, str) and instance == expected_instance and instance in allowed_instances:
+                run_bounded([real_podman, *global_args, "rm", "-f", "--time=0", cid], timeout=15)
+            sys.stderr.write(f"FAIL: trace-podman inspect rejected {cid}: {reason}\n")
+            return 124 if i_to else 125
+
+        append_reg(owned_containers, f"{cid} {instance} {workspace}\n")
+        append_reg(
             registry,
             json.dumps({
-                "action": "create_failed",
-                "ts_utc": utc_now(),
-                "create_started_ns": create_started_ns,
-                "ts_ns": time.time_ns(),
-                "exit_code": c_rc,
-                "timed_out": c_to,
-                "requested_name": req_name,
-                "stderr": (c_err or c_out)[:500],
-                "gate": gate,
-                "repetition": str(rep),
-            }) + "\n",
-        )
-        if c_to:
-            sys.stderr.write("podman create timed out\n")
-            return 124
-        if c_err:
-            sys.stderr.write(c_err)
-        elif c_rc == 0:
-            sys.stderr.write(f"podman create returned invalid container ID: {cid!r}\n")
-        return c_rc if c_rc != 0 else 125
-
-    inspect_cmd = [real_podman, *global_args, "inspect", "--type", "container", "--format", "json", cid]
-    i_rc, i_out, i_err, i_to = run_bounded(inspect_cmd, timeout=15)
-    obj = parse_inspect_object(i_out) if (not i_to and i_rc == 0) else None
-
-    inspected_id = obj.get("Id") if obj else None
-    raw_img = obj.get("Image") if obj else None
-    norm_img = normalize_image_id(raw_img)
-    oci_runtime = obj.get("OCIRuntime") if obj else None
-    labels = ((obj.get("Config") or {}).get("Labels")) if (obj and isinstance(obj.get("Config"), dict)) else None
-    if not isinstance(labels, dict):
-        labels = {}
-    instance = labels.get("io.workspaces-mcp.instance")
-    workspace = labels.get("io.workspaces-mcp.workspace")
-    cname = (obj.get("Name") or "").lstrip("/") if obj and isinstance(obj.get("Name"), str) else ""
-
-    reason = None
-    if i_to:
-        reason = "inspect_timeout"
-    elif i_rc != 0:
-        reason = f"inspect_exit_{i_rc}"
-    elif obj is None:
-        reason = "inspect_invalid_json"
-    elif inspected_id != cid:
-        reason = f"id_mismatch:{inspected_id!r}"
-    elif norm_img != expected_image:
-        reason = f"image_mismatch:{norm_img!r}!={expected_image!r}"
-    elif oci_runtime != expected_runtime:
-        reason = f"runtime_mismatch:{oci_runtime!r}!={expected_runtime!r}"
-    elif not isinstance(instance, str) or instance != expected_instance or instance not in allowed_instances:
-        reason = f"instance_mismatch:{instance!r}!={expected_instance!r}"
-    elif not is_nonempty_str(workspace):
-        reason = "missing_workspace"
-    elif allowed_workspaces and workspace not in allowed_workspaces:
-        reason = f"unexpected_workspace:{workspace!r}"
-
-    if reason is not None:
-        flock_append_line(
-            registry,
-            json.dumps({
-                "action": "inspect_failed",
+                "action": "created",
                 "ts_utc": utc_now(),
                 "create_started_ns": create_started_ns,
                 "ts_ns": time.time_ns(),
                 "container_id": cid,
-                "exit_code": i_rc,
-                "timed_out": i_to,
-                "reason": reason,
-                "stderr": i_err[:500],
+                "container_name": cname,
+                "image_id": norm_img,
+                "oci_runtime": oci_runtime,
+                "instance": instance,
+                "workspace": workspace,
                 "gate": gate,
                 "repetition": str(rep),
             }) + "\n",
         )
-        # Only remove if exact ownership tuple was positively verified by inspect.
-        if obj is not None and inspected_id == cid and isinstance(instance, str) and instance == expected_instance and instance in allowed_instances:
-            run_bounded([real_podman, *global_args, "rm", "-f", "--time=0", cid], timeout=15)
-        sys.stderr.write(f"FAIL: trace-podman inspect rejected {cid}: {reason}\n")
-        return 124 if i_to else 125
-
-    flock_append_line(owned_containers, f"{cid} {instance} {workspace}\n")
-    flock_append_line(
-        registry,
-        json.dumps({
-            "action": "created",
-            "ts_utc": utc_now(),
-            "create_started_ns": create_started_ns,
-            "ts_ns": time.time_ns(),
-            "container_id": cid,
-            "container_name": cname,
-            "image_id": norm_img,
-            "oci_runtime": oci_runtime,
-            "instance": instance,
-            "workspace": workspace,
-            "gate": gate,
-            "repetition": str(rep),
-        }) + "\n",
-    )
+    except OSError as exc:
+        sys.stderr.write(f"FAIL: trace-podman anchored I/O failed: {exc}\n")
+        return 125
+    finally:
+        close_ev()
 
     try:
         os.execvp(real_podman, [real_podman, *global_args, "start", "--attach", "--interactive", cid])
@@ -705,21 +1029,30 @@ def _pidfd_check_target(pid, expected_start, my_uid, token_bytes, skip_pids):
         raise
 
 
-def _pidfd_is_alive(fd, pid, expected_start, my_uid):
+def _pidfd_state(fd, pid, expected_start, my_uid):
+    """Return 'dead', 'alive', or 'unknown'; never conflate unreadable state with dead."""
     try:
         r, _, _ = select.select([fd], [], [], 0)
         if r:
-            return False
+            return "dead"
     except OSError:
-        return False
+        return "unknown"
     uid_st, uid = _read_proc_uid_strict(pid)
-    if uid_st != "ok" or uid != my_uid:
-        return False
+    if uid_st == "gone":
+        return "dead"
+    if uid_st != "ok":
+        return "unknown"
+    if uid != my_uid:
+        return "dead"
     st_kind, st_val = _read_proc_stat_strict(pid)
+    if st_kind == "gone":
+        return "dead"
     if st_kind != "ok":
-        return False
+        return "unknown"
     _, cur_start, cur_state = st_val
-    return cur_state != "Z" and cur_start == expected_start
+    if cur_state == "Z" or cur_start != expected_start:
+        return "dead"
+    return "alive"
 
 
 def ancestor_pids(seed_pids):
@@ -740,13 +1073,15 @@ def ancestor_pids(seed_pids):
 def _rewrite_active_procs(path, transform):
     lock_path = f"{path}.lock"
     tmp_path = f"{path}.tmp.{os.getpid()}"
-    with open(lock_path, "a", encoding="utf-8") as lock_fh:
+    cloexec = getattr(os, "O_CLOEXEC", 0)
+    lock_fd = os.open(lock_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | cloexec, 0o600)
+    with os.fdopen(lock_fd, "a", encoding="utf-8") as lock_fh:
         fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
         try:
             items = []
-            p = pathlib.Path(path)
-            if p.exists():
-                for line in p.read_text().splitlines():
+            text = _read_text_nofollow_path(path)
+            if text:
+                for line in text.splitlines():
                     if not line.strip():
                         continue
                     try:
@@ -756,14 +1091,15 @@ def _rewrite_active_procs(path, transform):
                     except Exception:
                         continue
             updated = transform(items)
-            with open(tmp_path, "w", encoding="utf-8") as out_fh:
+            tmp_fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | cloexec, 0o600)
+            with os.fdopen(tmp_fd, "w", encoding="utf-8") as out_fh:
                 for item in updated:
                     out_fh.write(json.dumps(item) + "\n")
                 out_fh.flush()
                 os.fsync(out_fh.fileno())
             os.replace(tmp_path, path)
         finally:
-            if os.path.exists(tmp_path):
+            if os.path.lexists(tmp_path):
                 try:
                     os.unlink(tmp_path)
                 except OSError:
@@ -796,70 +1132,160 @@ def cmd_proc_starttime(pid_str):
     return 0
 
 
-def cmd_stop_observer(events_pid_file, out_json_path, run_token):
-    """Stop the observer strictly via verified pidfd + run token (never cmdline substring)."""
+def cmd_stop_observer(events_pid_file, out_json_path, run_token, evidence_dir=None):
+    """Stop the observer strictly via verified pidfd + run token within a bounded deadline."""
+    began = time.monotonic()
     token_bytes = run_token.encode("utf-8")
     my_uid = os.getuid()
     skip_pids = ancestor_pids([os.getpid()])
+
+    ev_fd = None
+    canonical_ev = None
+    if evidence_dir:
+        ev_fd, ev_ident, ev_err = open_verified_evidence_dir(evidence_dir)
+        if ev_err:
+            sys.stderr.write(f"FAIL: evidence directory identity check failed: {ev_err}\n")
+            return 1
+        canonical_ev = ev_ident["canonical_path"]
+
+    def write_out(payload_doc):
+        text = json.dumps(payload_doc, indent=2) + "\n"
+        abs_out = os.path.abspath(out_json_path)
+        if ev_fd is not None and os.path.dirname(abs_out) == canonical_ev:
+            write_file_at(ev_fd, os.path.basename(abs_out), text, expected_canonical_path=canonical_ev)
+        else:
+            out_dir = os.path.dirname(abs_out)
+            out_name = os.path.basename(abs_out)
+            dfd = os.open(out_dir, DIR_OPEN_FLAGS)
+            try:
+                write_file_at(dfd, out_name, text)
+            finally:
+                os.close(dfd)
+
+    def read_pid_file():
+        abs_pid = os.path.abspath(events_pid_file)
+        if ev_fd is not None and os.path.dirname(abs_pid) == canonical_ev:
+            return read_text_at(ev_fd, os.path.basename(abs_pid))
+        return _read_text_nofollow_path(abs_pid)
+
     doc = {
         "alive_before_stop": False,
         "stop_signal": "NONE",
-        "remaining_alive": 0,
+        "terminated_confirmed": False,
+        "process_state": "unknown_unverified",
+        "remaining_alive": None,
+        "timed_out": False,
         "verification": "unavailable",
     }
-    p = pathlib.Path(events_pid_file)
-    if not p.exists() or not p.read_text().strip():
-        doc["verification"] = "no_pid_recorded"
-        pathlib.Path(out_json_path).write_text(json.dumps(doc, indent=2) + "\n")
-        return 1
-    parts = p.read_text().strip().split()
-    if len(parts) != 2 or not parts[0].isdigit():
-        doc["verification"] = "invalid_pid_file"
-        pathlib.Path(out_json_path).write_text(json.dumps(doc, indent=2) + "\n")
-        return 1
-    pid = int(parts[0])
-    expected_start = parts[1]
-    kind, handle = _pidfd_check_target(pid, expected_start, my_uid, token_bytes, skip_pids)
-    if kind == "gone":
-        doc["verification"] = "already_exited"
-        pathlib.Path(out_json_path).write_text(json.dumps(doc, indent=2) + "\n")
-        return 1
-    if kind != "ok":
-        doc["verification"] = kind
-        doc["remaining_alive"] = 0
-        pathlib.Path(out_json_path).write_text(json.dumps(doc, indent=2) + "\n")
-        return 1
-    fd, cur_start = handle
+
     try:
-        doc["alive_before_stop"] = True
-        doc["verification"] = "verified_pidfd_token"
-        doc["stop_signal"] = "SIGTERM"
+        deadline_sec, dl_ok = _parse_bounded_float_env("WSMCP_OBSERVER_STOP_DEADLINE_SEC", 7.0, 0.2, 30.0)
+        if not dl_ok:
+            doc["verification"] = "invalid_deadline"
+            doc["process_state"] = "invalid_config"
+            write_out(doc)
+            return 1
+        overall_deadline = began + deadline_sec
+        term_budget = min(5.0, deadline_sec * 0.7)
+
         try:
-            signal.pidfd_send_signal(fd, signal.SIGTERM)
-        except ProcessLookupError:
-            pass
-        deadline = time.monotonic() + 5.0
-        while time.monotonic() < deadline:
-            if not _pidfd_is_alive(fd, pid, cur_start, my_uid):
-                break
-            time.sleep(0.05)
-        if _pidfd_is_alive(fd, pid, cur_start, my_uid):
-            doc["stop_signal"] = "SIGKILL"
+            raw = read_pid_file()
+        except OSError as exc:
+            doc["verification"] = f"unreadable_pid_file:{exc.errno}"
+            doc["process_state"] = "unknown_unverified"
+            write_out(doc)
+            return 1
+
+        if raw is None or not raw.strip():
+            doc["verification"] = "no_pid_recorded"
+            doc["process_state"] = "no_pid_recorded"
+            write_out(doc)
+            return 1
+        parts = raw.strip().split()
+        if len(parts) != 2 or not parts[0].isdigit():
+            doc["verification"] = "invalid_pid_file"
+            doc["process_state"] = "invalid_record"
+            write_out(doc)
+            return 1
+        pid = int(parts[0])
+        expected_start = parts[1]
+        kind, handle = _pidfd_check_target(pid, expected_start, my_uid, token_bytes, skip_pids)
+        if kind == "gone":
+            doc["verification"] = "already_exited"
+            doc["process_state"] = "already_exited"
+            doc["terminated_confirmed"] = True
+            doc["remaining_alive"] = 0
+            write_out(doc)
+            return 1
+        if kind != "ok":
+            doc["verification"] = kind
+            doc["process_state"] = "unknown_unverified"
+            doc["terminated_confirmed"] = False
+            doc["remaining_alive"] = None
+            write_out(doc)
+            return 1
+        fd, cur_start = handle
+        try:
+            doc["alive_before_stop"] = True
+            doc["verification"] = "verified_pidfd_token"
+            doc["stop_signal"] = "SIGTERM"
             try:
-                signal.pidfd_send_signal(fd, signal.SIGKILL)
+                signal.pidfd_send_signal(fd, signal.SIGTERM)
             except ProcessLookupError:
                 pass
-            kill_deadline = time.monotonic() + 2.0
-            while time.monotonic() < kill_deadline:
-                if not _pidfd_is_alive(fd, pid, cur_start, my_uid):
+            term_deadline = min(overall_deadline, began + term_budget)
+            while time.monotonic() < term_deadline:
+                if _pidfd_state(fd, pid, cur_start, my_uid) == "dead":
                     break
                 time.sleep(0.05)
-        alive_after = _pidfd_is_alive(fd, pid, cur_start, my_uid)
-        doc["remaining_alive"] = 1 if alive_after else 0
+            state_after_term = _pidfd_state(fd, pid, cur_start, my_uid)
+            if state_after_term != "dead":
+                if state_after_term == "alive":
+                    doc["stop_signal"] = "SIGKILL"
+                    try:
+                        signal.pidfd_send_signal(fd, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                while time.monotonic() < overall_deadline:
+                    if _pidfd_state(fd, pid, cur_start, my_uid) == "dead":
+                        break
+                    time.sleep(0.05)
+            final_state = _pidfd_state(fd, pid, cur_start, my_uid)
+            if final_state == "dead":
+                doc["terminated_confirmed"] = True
+                doc["process_state"] = "confirmed_terminated"
+                doc["remaining_alive"] = 0
+                doc["timed_out"] = False
+            elif final_state == "alive":
+                doc["terminated_confirmed"] = False
+                doc["process_state"] = "still_alive"
+                doc["remaining_alive"] = 1
+                doc["timed_out"] = True
+            else:
+                doc["terminated_confirmed"] = False
+                doc["process_state"] = "unknown_unverified"
+                doc["remaining_alive"] = None
+                doc["timed_out"] = True
+        finally:
+            os.close(fd)
+        write_out(doc)
+        return (
+            0
+            if (
+                doc["terminated_confirmed"] is True
+                and doc["process_state"] == "confirmed_terminated"
+                and doc["remaining_alive"] == 0
+                and doc["stop_signal"] == "SIGTERM"
+                and doc["timed_out"] is False
+            )
+            else 1
+        )
+    except OSError as exc:
+        sys.stderr.write(f"FAIL: stop-observer anchored I/O failed: {exc}\n")
+        return 1
     finally:
-        os.close(fd)
-    pathlib.Path(out_json_path).write_text(json.dumps(doc, indent=2) + "\n")
-    return 0 if (doc["remaining_alive"] == 0 and doc["stop_signal"] == "SIGTERM") else 1
+        if ev_fd is not None:
+            os.close(ev_fd)
 
 
 def _parse_bounded_float_env(name, default, low, high):
@@ -875,8 +1301,11 @@ def _parse_bounded_float_env(name, default, low, high):
 
 def cmd_cleanup(evidence_dir, real_podman, repo_root, worktree, run_id, run_token, runner_pid_str, events_pid_file):
     cleanup_began = time.monotonic()
-    ev = pathlib.Path(evidence_dir)
-    cleanup_json = ev / "cleanup-status.json"
+    ev_fd, ev_ident, ev_err = open_verified_evidence_dir(evidence_dir)
+    if ev_err:
+        sys.stderr.write(f"FAIL: evidence directory identity check failed: {ev_err}\n")
+        return 1
+    canonical_ev = ev_ident["canonical_path"]
     my_uid = os.getuid()
     token_bytes = run_token.encode("utf-8")
     runner_pid = int(runner_pid_str) if runner_pid_str.isdigit() else 0
@@ -888,7 +1317,9 @@ def cmd_cleanup(evidence_dir, real_podman, repo_root, worktree, run_id, run_toke
     failed_removals = 0
     ownership_mismatches = 0
     late_containers_detected = 0
+    final_inventory_owned_containers = 0
     stale_or_recycled_pids = 0
+    unresolved_observer_records = 0
     unreadable_proc_metadata = 0
     terminated_pids = 0
     remaining_pids = 0
@@ -927,25 +1358,40 @@ def cmd_cleanup(evidence_dir, real_podman, repo_root, worktree, run_id, run_toke
                 pass
         verified_handles.clear()
 
-    def register_pid_handle(pid, expected_start):
-        nonlocal stale_or_recycled_pids, unreadable_proc_metadata, cleanup_rc
-        if not is_valid_int(pid, 2) or pid in skip_pids or pid in verified_handles:
+    def register_pid_handle(pid, expected_start, is_observer_record=False):
+        nonlocal stale_or_recycled_pids, unresolved_observer_records, unreadable_proc_metadata, cleanup_rc
+        if not is_valid_int(pid, 2) or pid in skip_pids:
+            if is_observer_record:
+                unresolved_observer_records += 1
+                cleanup_rc = 1
+            return
+        if pid in verified_handles:
             return
         kind, handle = _pidfd_check_target(pid, expected_start, my_uid, token_bytes, skip_pids)
         if kind == "ok":
             verified_handles[pid] = handle
-        elif kind == "gone" or kind == "skip":
+        elif kind == "gone":
             return
         elif kind == "unreadable":
             unreadable_proc_metadata += 1
+            if is_observer_record:
+                unresolved_observer_records += 1
             cleanup_rc = 1
         else:
             stale_or_recycled_pids += 1
+            if is_observer_record:
+                unresolved_observer_records += 1
+                cleanup_rc = 1
 
     try:
-        active_file = ev / "active-procs.jsonl"
-        if active_file.exists():
-            for line in active_file.read_text().splitlines():
+        try:
+            active_text = read_text_at(ev_fd, "active-procs.jsonl")
+        except OSError as exc:
+            sys.stderr.write(f"FAIL: cannot safely read active-procs.jsonl: {exc}\n")
+            cleanup_rc = 1
+            active_text = None
+        if active_text:
+            for line in active_text.splitlines():
                 if not line.strip():
                     continue
                 try:
@@ -958,17 +1404,30 @@ def cmd_cleanup(evidence_dir, real_podman, repo_root, worktree, run_id, run_toke
                     stale_or_recycled_pids += 1
                     cleanup_rc = 1
                     continue
-                register_pid_handle(rec.get("pid"), str(rec.get("starttime") or ""))
+                register_pid_handle(rec.get("pid"), str(rec.get("starttime") or ""), is_observer_record=False)
 
-        ev_pid_path = pathlib.Path(events_pid_file)
-        if ev_pid_path.exists():
-            content = ev_pid_path.read_text().strip()
+        try:
+            abs_ev_pid = os.path.abspath(events_pid_file) if events_pid_file else ""
+            if abs_ev_pid and os.path.dirname(abs_ev_pid) == canonical_ev:
+                ev_pid_content = read_text_at(ev_fd, os.path.basename(abs_ev_pid))
+            elif abs_ev_pid:
+                ev_pid_content = _read_text_nofollow_path(abs_ev_pid)
+            else:
+                ev_pid_content = None
+        except OSError as exc:
+            sys.stderr.write(f"FAIL: cannot safely read events_pid_file: {exc}\n")
+            unresolved_observer_records += 1
+            cleanup_rc = 1
+            ev_pid_content = None
+        if ev_pid_content is not None:
+            content = ev_pid_content.strip()
             if content:
                 parts = content.split()
                 if len(parts) == 2 and parts[0].isdigit():
-                    register_pid_handle(int(parts[0]), parts[1])
+                    register_pid_handle(int(parts[0]), parts[1], is_observer_record=True)
                 else:
                     stale_or_recycled_pids += 1
+                    unresolved_observer_records += 1
                     cleanup_rc = 1
 
         proc_root = pathlib.Path("/proc")
@@ -1018,7 +1477,8 @@ def cmd_cleanup(evidence_dir, real_podman, repo_root, worktree, run_id, run_toke
         for pid, (fd, cur_start) in list(verified_handles.items()):
             if rem(1.0) <= 0:
                 break
-            if _pidfd_is_alive(fd, pid, cur_start, my_uid):
+            pstate = _pidfd_state(fd, pid, cur_start, my_uid)
+            if pstate == "alive":
                 try:
                     signal.pidfd_send_signal(fd, signal.SIGTERM)
                     terminated_pids += 1
@@ -1027,11 +1487,14 @@ def cmd_cleanup(evidence_dir, real_podman, repo_root, worktree, run_id, run_toke
                 except PermissionError:
                     stale_or_recycled_pids += 1
                     cleanup_rc = 1
+            elif pstate == "unknown":
+                unreadable_proc_metadata += 1
+                cleanup_rc = 1
 
         term_wait = min(5.0, max(0.0, overall_deadline - time.monotonic()))
         term_deadline = time.monotonic() + term_wait
         while time.monotonic() < term_deadline:
-            if not any(_pidfd_is_alive(fd, p, s, my_uid) for p, (fd, s) in verified_handles.items()):
+            if not any(_pidfd_state(fd, p, s, my_uid) != "dead" for p, (fd, s) in verified_handles.items()):
                 break
             time.sleep(0.05)
 
@@ -1045,7 +1508,7 @@ def cmd_cleanup(evidence_dir, real_podman, repo_root, worktree, run_id, run_toke
         for pid, (fd, cur_start) in list(verified_handles.items()):
             if rem(1.0) <= 0:
                 break
-            if _pidfd_is_alive(fd, pid, cur_start, my_uid):
+            if _pidfd_state(fd, pid, cur_start, my_uid) == "alive":
                 try:
                     signal.pidfd_send_signal(fd, signal.SIGKILL)
                 except ProcessLookupError:
@@ -1057,24 +1520,46 @@ def cmd_cleanup(evidence_dir, real_podman, repo_root, worktree, run_id, run_toke
         kill_wait = min(2.0, max(0.0, overall_deadline - time.monotonic()))
         kill_deadline = time.monotonic() + kill_wait
         while time.monotonic() < kill_deadline:
-            if not any(_pidfd_is_alive(fd, p, s, my_uid) for p, (fd, s) in verified_handles.items()):
+            if not any(_pidfd_state(fd, p, s, my_uid) != "dead" for p, (fd, s) in verified_handles.items()):
                 break
             time.sleep(0.05)
 
-        alive_verified = sum(1 for p, (fd, s) in verified_handles.items() if _pidfd_is_alive(fd, p, s, my_uid))
+        alive_verified = 0
+        unknown_verified = 0
+        for p, (fd, s) in verified_handles.items():
+            pstate = _pidfd_state(fd, p, s, my_uid)
+            if pstate == "alive":
+                alive_verified += 1
+            elif pstate == "unknown":
+                unknown_verified += 1
+        if unknown_verified > 0:
+            unreadable_proc_metadata += unknown_verified
+            cleanup_rc = 1
         rescanned = scan_token_handles()
         for fd, _ in rescanned.values():
             os.close(fd)
-        remaining_pids = max(alive_verified, len(rescanned))
+        remaining_pids = max(alive_verified + unknown_verified, len(rescanned))
         if remaining_pids > 0:
             cleanup_rc = 1
 
         # 2. Collect strictly verified container IDs with exact (instance, workspace) tuples.
-        owned_instances = read_lines_set(ev / "owned-instances.txt")
-        aux_instances = read_lines_set(ev / "auxiliary-instances.txt")
+        try:
+            owned_instances = read_lines_set("owned-instances.txt", dir_fd=ev_fd)
+            aux_instances = read_lines_set("auxiliary-instances.txt", dir_fd=ev_fd)
+        except OSError as exc:
+            sys.stderr.write(f"FAIL: cannot safely read instance registries: {exc}\n")
+            owned_instances = set()
+            aux_instances = set()
+            cleanup_rc = 1
         all_owned_instances = owned_instances | aux_instances
 
-        registered_map, invalid_entries = parse_owned_containers(ev / "owned-containers.txt", all_owned_instances)
+        try:
+            registered_map, invalid_entries = parse_owned_containers(
+                "owned-containers.txt", all_owned_instances, dir_fd=ev_fd
+            )
+        except OSError as exc:
+            sys.stderr.write(f"FAIL: cannot safely read owned-containers.txt: {exc}\n")
+            registered_map, invalid_entries = {}, 1
         if invalid_entries > 0:
             ownership_mismatches += invalid_entries
             cleanup_rc = 1
@@ -1212,25 +1697,22 @@ def cmd_cleanup(evidence_dir, real_podman, repo_root, worktree, run_id, run_toke
             sweep3 = sweep_owned()
             remaining_containers = max(remaining_containers, len(sweep3))
 
-        if remaining_containers > 0:
-            cleanup_rc = 1
-
-        # Capture final raw inventory (fail closed on error/timeout/malformed output).
-        final_inv = ev / "final-inventory.txt"
-        final_err = ev / "final-inventory.txt.stderr.log"
+        # Capture final raw inventory anchored to ev_fd and fail closed if any registered
+        # container ID or run-owned instance appears (Go-map or equals format).
+        final_inv_matched_cids = set()
         inv_to = rem(30)
         if inv_to > 0:
             fi_rc, fi_out, fi_err, fi_timed = run_bounded(
                 [real_podman, "ps", "--all", "--no-trunc", "--format", "{{.ID}} {{.Names}} {{.Labels}}"],
                 timeout=inv_to,
             )
-            final_err.write_text(fi_err)
+            final_err_text = fi_err
             if fi_timed or fi_rc != 0:
-                final_inv.write_text(f"UNAVAILABLE (podman ps exit={fi_rc} timed_out={fi_timed})\n")
+                final_inv_text = f"UNAVAILABLE (podman ps exit={fi_rc} timed_out={fi_timed})\n"
                 inventory_status = "UNAVAILABLE"
                 cleanup_rc = 1
             else:
-                final_inv.write_text(fi_out)
+                final_inv_text = fi_out
                 for line in fi_out.splitlines():
                     s = line.strip()
                     if not s:
@@ -1239,103 +1721,163 @@ def cmd_cleanup(evidence_dir, real_podman, repo_root, worktree, run_id, run_toke
                         inventory_status = "UNAVAILABLE"
                         cleanup_rc = 1
                         break
+                    line_cid = s.split(None, 1)[0]
+                    if line_cid in registered_cids or any(
+                        _inventory_line_matches_instance(s, inst) for inst in all_owned_instances
+                    ):
+                        final_inventory_owned_containers += 1
+                        final_inv_matched_cids.add(line_cid)
+                        cleanup_rc = 1
         else:
-            final_err.write_text("overall cleanup deadline exceeded\n")
-            final_inv.write_text("UNAVAILABLE (overall cleanup deadline exceeded)\n")
+            final_err_text = "overall cleanup deadline exceeded\n"
+            final_inv_text = "UNAVAILABLE (overall cleanup deadline exceeded)\n"
             inventory_status = "UNAVAILABLE"
             cleanup_rc = 1
 
-        # Clean up any leftover scratch directories created under evidence/scratch.
-        scratch_dir = ev / "scratch"
-        if scratch_dir.is_dir() and not scratch_dir.is_symlink():
-            for child in list(scratch_dir.iterdir()):
-                if rem(1.0) <= 0:
-                    break
-                try:
-                    if child.is_dir() and not child.is_symlink():
-                        shutil.rmtree(child)
-                    else:
-                        child.unlink()
-                except OSError:
-                    cleanup_rc = 1
-            scratch_dirs_remaining = len(list(scratch_dir.iterdir()))
-            if scratch_dirs_remaining > 0:
-                cleanup_rc = 1
+        remaining_containers = max(remaining_containers, len(final_inv_matched_cids))
+        if remaining_containers > 0:
+            cleanup_rc = 1
 
-        # 4. Bounded detached worktree removal.
-        if worktree and os.path.isdir(worktree):
-            wt_to = rem(30)
-            if wt_to <= 0:
+        try:
+            write_file_at(ev_fd, "final-inventory.txt.stderr.log", final_err_text, expected_canonical_path=canonical_ev)
+            write_file_at(ev_fd, "final-inventory.txt", final_inv_text, expected_canonical_path=canonical_ev)
+        except OSError as exc:
+            sys.stderr.write(f"FAIL: anchored write of final inventory failed: {exc}\n")
+            inventory_status = "UNAVAILABLE"
+            cleanup_rc = 1
+
+        # Clean up any leftover scratch contents strictly via dir_fd (never shutil.rmtree).
+        expected_scratch = (ev_ident.get("subdirs") or {}).get("scratch") if isinstance(ev_ident.get("subdirs"), dict) else None
+        try:
+            scratch_fd = os.open("scratch", DIR_OPEN_FLAGS, dir_fd=ev_fd)
+        except FileNotFoundError:
+            scratch_dirs_remaining = 0
+        except OSError as exc:
+            sys.stderr.write(f"FAIL: scratch directory invalid or symlinked: {exc}\n")
+            scratch_dirs_remaining = 1
+            cleanup_rc = 1
+        else:
+            try:
+                scratch_st = os.fstat(scratch_fd)
+                if (
+                    not isinstance(expected_scratch, dict)
+                    or scratch_st.st_dev != expected_scratch.get("dev")
+                    or scratch_st.st_ino != expected_scratch.get("ino")
+                ):
+                    sys.stderr.write("FAIL: scratch directory device/inode missing or mismatch (refusing deletion)\n")
+                    scratch_dirs_remaining = 1
+                    cleanup_rc = 1
+                else:
+                    if not clear_dir_at(scratch_fd, lambda: rem(1.0) > 0):
+                        cleanup_rc = 1
+                    scratch_dirs_remaining = len(os.listdir(scratch_fd))
+                    if scratch_dirs_remaining > 0:
+                        cleanup_rc = 1
+            finally:
+                os.close(scratch_fd)
+
+        # 4. Bounded detached worktree removal anchored to ev_fd.
+        if worktree:
+            abs_wt = os.path.abspath(worktree)
+            if os.path.dirname(abs_wt) != canonical_ev:
+                sys.stderr.write(f"FAIL: refusing worktree removal outside verified evidence dir: {abs_wt}\n")
                 worktree_removed = False
                 cleanup_rc = 1
             else:
-                wt_rc, _, _, wt_timed = run_bounded(
-                    ["git", "-C", repo_root, "worktree", "remove", "--force", worktree],
-                    timeout=wt_to,
-                )
-                if wt_timed or wt_rc != 0:
+                wt_name = os.path.basename(abs_wt)
+                try:
+                    wt_fd = os.open(wt_name, DIR_OPEN_FLAGS, dir_fd=ev_fd)
+                except FileNotFoundError:
+                    pass
+                except OSError as exc:
+                    sys.stderr.write(f"FAIL: worktree path invalid or symlinked: {exc}\n")
                     worktree_removed = False
                     cleanup_rc = 1
+                else:
+                    try:
+                        actual_wt = os.readlink(f"/proc/self/fd/{wt_fd}")
+                    except OSError as exc:
+                        os.close(wt_fd)
+                        sys.stderr.write(f"FAIL: cannot verify worktree fd path: {exc}\n")
+                        worktree_removed = False
+                        cleanup_rc = 1
+                    else:
+                        os.close(wt_fd)
+                        if actual_wt != abs_wt:
+                            sys.stderr.write(f"FAIL: worktree resolved path mismatch: {actual_wt!r} != {abs_wt!r}\n")
+                            worktree_removed = False
+                            cleanup_rc = 1
+                        else:
+                            wt_to = rem(30)
+                            if wt_to <= 0:
+                                worktree_removed = False
+                                cleanup_rc = 1
+                            else:
+                                wt_rc, _, _, wt_timed = run_bounded(
+                                    ["git", "-C", repo_root, "worktree", "remove", "--force", abs_wt],
+                                    timeout=wt_to,
+                                )
+                                if wt_timed or wt_rc != 0:
+                                    worktree_removed = False
+                                    cleanup_rc = 1
+
+        status = (
+            "PASS"
+            if (
+                cleanup_rc == 0
+                and inventory_status == "OK"
+                and remaining_pids == 0
+                and remaining_containers == 0
+                and final_inventory_owned_containers == 0
+                and unresolved_observer_records == 0
+                and late_containers_detected == 0
+                and ownership_mismatches == 0
+                and failed_removals == 0
+                and unreadable_proc_metadata == 0
+                and scratch_dirs_remaining == 0
+                and cleanup_timed_out is False
+                and worktree_removed is True
+            )
+            else "FAIL"
+        )
+        doc = {
+            "run_id": run_id,
+            "cleanup_exit_code": cleanup_rc,
+            "inventory_status": inventory_status,
+            "removed_owned_containers_count": removed_containers,
+            "failed_removals_count": failed_removals,
+            "remaining_owned_containers_count": remaining_containers,
+            "final_inventory_owned_containers_count": final_inventory_owned_containers,
+            "late_containers_detected_count": late_containers_detected,
+            "ownership_mismatches_count": ownership_mismatches,
+            "stale_or_recycled_pids_skipped": stale_or_recycled_pids,
+            "unresolved_observer_records_count": unresolved_observer_records,
+            "unreadable_proc_metadata_count": unreadable_proc_metadata,
+            "terminated_owned_pids_count": terminated_pids,
+            "remaining_owned_pids_count": remaining_pids,
+            "scratch_dirs_remaining_count": scratch_dirs_remaining,
+            "cleanup_timed_out": cleanup_timed_out,
+            "worktree_removed": worktree_removed,
+            "stability_seconds": stability_sec,
+            "deadline_seconds": deadline_sec,
+            "cleanup_duration_ms": round((time.monotonic() - cleanup_began) * 1000, 1),
+            "status": status,
+            "finished_utc": utc_now(),
+        }
+        try:
+            write_file_at(
+                ev_fd,
+                "cleanup-status.json",
+                json.dumps(doc, indent=2) + "\n",
+                expected_canonical_path=canonical_ev,
+            )
+        except OSError as exc:
+            sys.stderr.write(f"FAIL: anchored write of cleanup-status.json failed: {exc}\n")
+            return 1
+        return 0 if status == "PASS" else 1
     finally:
         close_all_handles()
-
-    status = (
-        "PASS"
-        if (
-            cleanup_rc == 0
-            and inventory_status == "OK"
-            and remaining_pids == 0
-            and remaining_containers == 0
-            and late_containers_detected == 0
-            and ownership_mismatches == 0
-            and failed_removals == 0
-            and unreadable_proc_metadata == 0
-            and scratch_dirs_remaining == 0
-            and cleanup_timed_out is False
-            and worktree_removed is True
-        )
-        else "FAIL"
-    )
-    doc = {
-        "run_id": run_id,
-        "cleanup_exit_code": cleanup_rc,
-        "inventory_status": inventory_status,
-        "removed_owned_containers_count": removed_containers,
-        "failed_removals_count": failed_removals,
-        "remaining_owned_containers_count": remaining_containers,
-        "late_containers_detected_count": late_containers_detected,
-        "ownership_mismatches_count": ownership_mismatches,
-        "stale_or_recycled_pids_skipped": stale_or_recycled_pids,
-        "unreadable_proc_metadata_count": unreadable_proc_metadata,
-        "terminated_owned_pids_count": terminated_pids,
-        "remaining_owned_pids_count": remaining_pids,
-        "scratch_dirs_remaining_count": scratch_dirs_remaining,
-        "cleanup_timed_out": cleanup_timed_out,
-        "worktree_removed": worktree_removed,
-        "stability_seconds": stability_sec,
-        "deadline_seconds": deadline_sec,
-        "cleanup_duration_ms": round((time.monotonic() - cleanup_began) * 1000, 1),
-        "status": status,
-        "finished_utc": utc_now(),
-    }
-    cleanup_json.write_text(json.dumps(doc, indent=2) + "\n")
-    return 0 if status == "PASS" else 1
-
-
-def _has_ancestor_symlink(abs_path):
-    cur = pathlib.Path("/")
-    parts = pathlib.Path(abs_path).parts[1:]
-    for part in parts:
-        cur = cur / part
-        try:
-            st = os.lstat(cur)
-        except FileNotFoundError:
-            return False, None
-        except OSError as exc:
-            return True, f"cannot lstat {cur}: {exc}"
-        if stat.S_ISLNK(st.st_mode):
-            return True, f"symlink component rejected: {cur}"
-    return False, None
+        os.close(ev_fd)
 
 
 def cmd_prepare_evidence_dir(evidence_root, repo_root, run_subdir):
@@ -1347,36 +1889,22 @@ def cmd_prepare_evidence_dir(evidence_root, repo_root, run_subdir):
     if any(ch.isspace() for ch in abs_root):
         sys.stderr.write(f"FAIL: evidence root must not contain whitespace: {abs_root!r}\n")
         return 1
-    real_root = os.path.realpath(abs_root)
-    if real_root != abs_root:
-        sys.stderr.write(f"FAIL: evidence root contains symlink traversal: {abs_root} -> {real_root}\n")
-        return 1
-    bad, err_msg = _has_ancestor_symlink(abs_root)
-    if bad:
-        sys.stderr.write(f"FAIL: {err_msg}\n")
-        return 1
-
-    real_repo = os.path.realpath(repo_root)
-    if real_root == real_repo or real_root.startswith(real_repo + os.sep):
-        ig_rc, _, _, ig_to = run_bounded(["git", "-C", real_repo, "check-ignore", "-q", abs_root], timeout=15)
-        if ig_to or ig_rc != 0:
-            sys.stderr.write(f"FAIL: evidence root inside repository must be git-ignored: {abs_root}\n")
-            return 1
-
-    my_uid = os.getuid()
     parent = os.path.dirname(abs_root)
     leaf = os.path.basename(abs_root)
     if not leaf:
         sys.stderr.write(f"FAIL: evidence root cannot be filesystem root: {abs_root}\n")
         return 1
 
-    flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0)
     try:
-        parent_fd = os.open(parent, flags)
+        parent_fd, parent_chain = open_dir_nofollow_walk(parent)
     except OSError as exc:
-        sys.stderr.write(f"FAIL: cannot open evidence parent {parent} without symlinks: {exc}\n")
+        sys.stderr.write(f"FAIL: cannot walk evidence parent {parent} without symlinks: {exc}\n")
+        return 1
+    except ValueError as exc:
+        sys.stderr.write(f"FAIL: {exc}\n")
         return 1
 
+    my_uid = os.getuid()
     root_fd = None
     run_fd = None
     try:
@@ -1385,9 +1913,13 @@ def cmd_prepare_evidence_dir(evidence_root, repo_root, run_subdir):
         except FileExistsError:
             pass
         try:
-            root_fd = os.open(leaf, flags, dir_fd=parent_fd)
+            root_fd = os.open(leaf, DIR_OPEN_FLAGS, dir_fd=parent_fd)
         except OSError as exc:
             sys.stderr.write(f"FAIL: evidence root is not a real directory or symlink rejected: {exc}\n")
+            return 1
+        actual_root = os.readlink(f"/proc/self/fd/{root_fd}")
+        if actual_root != abs_root:
+            sys.stderr.write(f"FAIL: evidence root resolved path mismatch: {actual_root!r} != {abs_root!r}\n")
             return 1
         root_st = os.fstat(root_fd)
         if root_st.st_uid != my_uid:
@@ -1397,30 +1929,60 @@ def cmd_prepare_evidence_dir(evidence_root, repo_root, run_subdir):
             sys.stderr.write(f"FAIL: evidence root mode {oct(root_st.st_mode & 0o777)} is too permissive\n")
             return 1
 
+        real_repo = os.path.realpath(repo_root)
+        if actual_root == real_repo or actual_root.startswith(real_repo + os.sep):
+            ig_rc, _, _, ig_to = run_bounded(["git", "-C", real_repo, "check-ignore", "-q", actual_root], timeout=15)
+            if ig_to or ig_rc != 0:
+                sys.stderr.write(f"FAIL: evidence root inside repository must be git-ignored: {actual_root}\n")
+                return 1
+
         os.mkdir(run_subdir, 0o700, dir_fd=root_fd)
-        run_fd = os.open(run_subdir, flags, dir_fd=root_fd)
+        run_fd = os.open(run_subdir, DIR_OPEN_FLAGS, dir_fd=root_fd)
+        canonical_path = os.path.join(actual_root, run_subdir)
+        actual_run = os.readlink(f"/proc/self/fd/{run_fd}")
+        if actual_run != canonical_path:
+            sys.stderr.write(f"FAIL: evidence run dir resolved path mismatch: {actual_run!r} != {canonical_path!r}\n")
+            return 1
         run_st = os.fstat(run_fd)
         if run_st.st_uid != my_uid or (run_st.st_mode & 0o077) != 0:
             sys.stderr.write("FAIL: created evidence run directory failed ownership/mode check\n")
             return 1
 
+        subdirs = {}
         for sub in ("bin", "target", "scratch"):
             os.mkdir(sub, 0o700, dir_fd=run_fd)
+            sub_fd = os.open(sub, DIR_OPEN_FLAGS, dir_fd=run_fd)
+            try:
+                sub_st = os.fstat(sub_fd)
+                if sub_st.st_uid != my_uid or (sub_st.st_mode & 0o077) != 0:
+                    sys.stderr.write(f"FAIL: created subdir {sub} failed ownership/mode check\n")
+                    return 1
+                subdirs[sub] = {"dev": sub_st.st_dev, "ino": sub_st.st_ino}
+            finally:
+                os.close(sub_fd)
 
-        canonical_path = os.path.join(abs_root, run_subdir)
+        ancestor_chain = [
+            *parent_chain,
+            {"path": actual_root, "dev": root_st.st_dev, "ino": root_st.st_ino},
+            {"path": canonical_path, "dev": run_st.st_dev, "ino": run_st.st_ino},
+        ]
         ident = {
             "canonical_path": canonical_path,
-            "root_path": abs_root,
+            "root_path": actual_root,
             "dev": run_st.st_dev,
             "ino": run_st.st_ino,
             "root_dev": root_st.st_dev,
             "root_ino": root_st.st_ino,
             "uid": my_uid,
+            "ancestor_chain": ancestor_chain,
+            "subdirs": subdirs,
         }
-        wflags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+        wflags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
         id_fd = os.open("evidence-identity.json", wflags, 0o600, dir_fd=run_fd)
         try:
-            os.write(id_fd, (json.dumps(ident, indent=2) + "\n").encode("utf-8"))
+            payload = (json.dumps(ident, indent=2) + "\n").encode("utf-8")
+            os.write(id_fd, payload)
+            os.fsync(id_fd)
         finally:
             os.close(id_fd)
     except OSError as exc:
@@ -2221,11 +2783,14 @@ def check_workers(registry_path, events_path, plan_or_path, evidence_dir):
     )
 
 
-def _check_inventory(path, label, forbidden_instances=None):
-    p = pathlib.Path(path)
-    if not p.exists():
-        return 2, f"PARTIAL: missing {label} ({path})"
-    text = p.read_text()
+def _check_inventory(path, label, forbidden_instances=None, forbidden_cids=None, text_override=None):
+    if text_override is not None:
+        text = text_override
+    else:
+        p = pathlib.Path(path)
+        if not p.exists():
+            return 2, f"PARTIAL: missing {label} ({path})"
+        text = p.read_text()
     if text.strip().startswith("UNAVAILABLE"):
         return 1, f"FAIL: {label} unavailable: {text.strip()}"
     for lineno, line in enumerate(text.splitlines(), 1):
@@ -2234,9 +2799,12 @@ def _check_inventory(path, label, forbidden_instances=None):
             continue
         if not INVENTORY_LINE_RE.match(s):
             return 1, f"FAIL: malformed {label} line {lineno}: {s!r}"
+        line_cid = s.split(None, 1)[0]
+        if forbidden_cids and line_cid in forbidden_cids:
+            return 1, f"FAIL: {label} still lists registered container ID {line_cid}: {s!r}"
         if forbidden_instances:
             for inst in forbidden_instances:
-                if f"io.workspaces-mcp.instance={inst}" in s:
+                if _inventory_line_matches_instance(s, inst):
                     return 1, f"FAIL: {label} still lists run-owned container for instance {inst}: {s!r}"
     return 0, ""
 
@@ -2327,28 +2895,28 @@ def check_manifest(evidence_dir, target_sha, expected_script_sha256, expected_va
     if not is_hex(expected_script_sha256, 64) or not is_hex(expected_validator_sha256, 64):
         return 1, "FAIL: invalid expected script/validator SHA-256"
 
-    # 0. Evidence directory identity and symlink-free containment (P1-08).
-    abs_ev = os.path.abspath(evidence_dir)
-    if os.path.realpath(root) != abs_ev:
-        return 1, f"FAIL: evidence directory contains symlink traversal: {abs_ev}"
-    bad_anc, anc_err = _has_ancestor_symlink(abs_ev)
-    if bad_anc:
-        return 1, f"FAIL: {anc_err}"
-    root_lst = os.lstat(root)
-    if stat.S_ISLNK(root_lst.st_mode) or not stat.S_ISDIR(root_lst.st_mode):
-        return 1, "FAIL: evidence directory must be a non-symlink directory"
-    if root_lst.st_uid != os.getuid() or (root_lst.st_mode & 0o077) != 0:
-        return 1, f"FAIL: insecure evidence directory ownership/mode ({oct(root_lst.st_mode & 0o777)})"
-    ident, err = load_json_result(root / "evidence-identity.json")
-    if err:
-        return err
-    if ident.get("canonical_path") != abs_ev:
-        return 1, f"FAIL: evidence-identity canonical_path {ident.get('canonical_path')!r} != {abs_ev!r}"
-    if ident.get("dev") != root_lst.st_dev or ident.get("ino") != root_lst.st_ino:
-        return 1, "FAIL: evidence directory device/inode mismatch (possible path replacement)"
-    parent_lst = os.lstat(root.parent)
-    if ident.get("root_dev") != parent_lst.st_dev or ident.get("root_ino") != parent_lst.st_ino:
-        return 1, "FAIL: evidence parent root device/inode mismatch (possible path replacement)"
+    # 0. Evidence directory identity, full ancestor chain, and symlink-free containment (P1-08).
+    ev_fd, ident, ev_err = open_verified_evidence_dir(evidence_dir, verify_subdirs=True)
+    if ev_err:
+        return 1, f"FAIL: {ev_err}"
+    try:
+        try:
+            final_inv_text = read_text_at(ev_fd, "final-inventory.txt")
+        except OSError as exc:
+            return 1, f"FAIL: cannot safely read final-inventory.txt: {exc}"
+        try:
+            scratch_fd = os.open("scratch", DIR_OPEN_FLAGS, dir_fd=ev_fd)
+        except FileNotFoundError:
+            scratch_leftovers = []
+        except OSError as exc:
+            return 1, f"FAIL: scratch directory invalid or symlinked: {exc}"
+        else:
+            try:
+                scratch_leftovers = os.listdir(scratch_fd)
+            finally:
+                os.close(scratch_fd)
+    finally:
+        os.close(ev_fd)
 
     # 1. Baseline inventory, storage, provenance, retained binaries, ELF, images, observer, cleanup.
     rc, msg = _check_inventory(root / "baseline-inventory.txt", "baseline-inventory")
@@ -2496,6 +3064,9 @@ def check_manifest(evidence_dir, target_sha, expected_script_sha256, expected_va
         or obs.get("completion_barrier_seen") is not True
         or obs.get("alive_before_stop") is not True
         or obs.get("stop_signal") != "SIGTERM"
+        or obs.get("terminated_confirmed") is not True
+        or obs.get("process_state") != "confirmed_terminated"
+        or obs.get("timed_out") is not False
         or obs.get("remaining_alive") != 0
         or not is_valid_int(obs.get("observer_exit_code"), 0)
         or obs.get("observer_exit_code") not in (0, 143)
@@ -2525,6 +3096,8 @@ def check_manifest(evidence_dir, target_sha, expected_script_sha256, expected_va
         or cleanup.get("inventory_status") != "OK"
         or cleanup.get("remaining_owned_pids_count") != 0
         or cleanup.get("remaining_owned_containers_count") != 0
+        or cleanup.get("final_inventory_owned_containers_count") != 0
+        or cleanup.get("unresolved_observer_records_count") != 0
         or cleanup.get("late_containers_detected_count") != 0
         or cleanup.get("ownership_mismatches_count") != 0
         or cleanup.get("failed_removals_count") != 0
@@ -2545,14 +3118,37 @@ def check_manifest(evidence_dir, target_sha, expected_script_sha256, expected_va
     if exp_gates_doc != canonical_plan:
         return 1, "FAIL: gate-expectations.json diverges from authoritative canonical qualification plan"
 
-    rc, msg = _check_inventory(root / "final-inventory.txt", "final-inventory", all_run_instances)
+    all_known_cids = {probe_cid, barrier_cid}
+    reg_path = root / "worker-registry.jsonl"
+    if reg_path.exists():
+        reg_items, reg_err = load_jsonl_strict(reg_path)
+        if not reg_err and reg_items:
+            for rec in reg_items:
+                rcid = rec.get("container_id")
+                if is_hex(rcid, 64):
+                    all_known_cids.add(rcid)
+    owned_path = root / "owned-containers.txt"
+    if owned_path.exists():
+        for ln in owned_path.read_text().splitlines():
+            parts = ln.strip().split()
+            if parts and is_hex(parts[0], 64):
+                all_known_cids.add(parts[0])
+
+    if final_inv_text is None:
+        return 2, f"PARTIAL: missing final-inventory ({root / 'final-inventory.txt'})"
+    rc, msg = _check_inventory(
+        root / "final-inventory.txt",
+        "final-inventory",
+        all_run_instances,
+        forbidden_cids=all_known_cids,
+        text_override=final_inv_text,
+    )
     if rc:
         return rc, msg
     if not (root / "final-inventory.txt.stderr.log").exists():
         return 2, "PARTIAL: missing final-inventory.txt.stderr.log"
 
-    scratch_dir = root / "scratch"
-    if scratch_dir.exists() and (scratch_dir.is_symlink() or any(scratch_dir.iterdir())):
+    if scratch_leftovers:
         return 1, "FAIL: scratch directory contains leftover files or is a symlink"
 
     # 2. Execution order reconciliation (37 gates with monotonic ts_ns).
@@ -2700,7 +3296,7 @@ def check_manifest(evidence_dir, target_sha, expected_script_sha256, expected_va
 def main():
     if len(sys.argv) < 2:
         print(
-            "usage: qualify_validate.py <microvm|google-worker|native|resource|workers|manifest|trace-podman|cleanup|stop-observer|prepare-evidence-dir|verify-elf|wait-event|active-proc-add|active-proc-remove|proc-starttime> ...",
+            "usage: qualify_validate.py <microvm|google-worker|native|resource|workers|manifest|trace-podman|cleanup|stop-observer|prepare-evidence-dir|verify-evidence-dir|verify-elf|wait-event|active-proc-add|active-proc-remove|proc-starttime> ...",
             file=sys.stderr,
         )
         sys.exit(1)
@@ -2714,9 +3310,12 @@ def main():
     elif mode == "proc-starttime" and len(sys.argv) >= 3:
         sys.exit(cmd_proc_starttime(sys.argv[2]))
     elif mode == "stop-observer" and len(sys.argv) >= 5:
-        sys.exit(cmd_stop_observer(sys.argv[2], sys.argv[3], sys.argv[4]))
+        ev_dir = sys.argv[5] if len(sys.argv) >= 6 else None
+        sys.exit(cmd_stop_observer(sys.argv[2], sys.argv[3], sys.argv[4], ev_dir))
     elif mode == "prepare-evidence-dir" and len(sys.argv) >= 5:
         sys.exit(cmd_prepare_evidence_dir(sys.argv[2], sys.argv[3], sys.argv[4]))
+    elif mode == "verify-evidence-dir" and len(sys.argv) >= 3:
+        sys.exit(cmd_verify_evidence_dir(sys.argv[2]))
     elif mode == "cleanup" and len(sys.argv) >= 10:
         sys.exit(cmd_cleanup(*sys.argv[2:10]))
     elif mode == "verify-elf" and len(sys.argv) >= 7:

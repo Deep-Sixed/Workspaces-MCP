@@ -90,6 +90,36 @@ def sha256_of(path):
     return hashlib.sha256(pathlib.Path(path).read_bytes()).hexdigest()
 
 
+def write_test_evidence_identity(ev_dir):
+    ev = pathlib.Path(ev_dir)
+    ev.mkdir(mode=0o700, exist_ok=True)
+    ev.chmod(0o700)
+    subdirs = {}
+    for sub in ("bin", "target", "scratch"):
+        sd = ev / sub
+        sd.mkdir(mode=0o700, exist_ok=True)
+        sd.chmod(0o700)
+        sst = os.lstat(sd)
+        subdirs[sub] = {"dev": sst.st_dev, "ino": sst.st_ino}
+    abs_ev = os.path.abspath(str(ev))
+    chain = qv.build_ancestor_chain(abs_ev)
+    ev_st = os.lstat(ev)
+    pst = os.lstat(ev.parent)
+    ident = {
+        "canonical_path": abs_ev,
+        "root_path": os.path.dirname(abs_ev),
+        "dev": ev_st.st_dev,
+        "ino": ev_st.st_ino,
+        "root_dev": pst.st_dev,
+        "root_ino": pst.st_ino,
+        "uid": os.getuid(),
+        "ancestor_chain": chain,
+        "subdirs": subdirs,
+    }
+    (ev / "evidence-identity.json").write_text(json.dumps(ident, indent=2) + "\n")
+    return ident
+
+
 def make_resource_doc(
     instance,
     workload,
@@ -305,6 +335,9 @@ if cmd == "ps":
             print(out_id)
         else:
             print(f"{out_id} {c['name']} io.workspaces-mcp.instance={c.get('instance', '')}")
+    final_extra = os.environ.get("MOCK_PODMAN_FINAL_PS_EXTRA", "")
+    if final_extra and not quiet and "{{.Labels}}" in " ".join(args):
+        print(final_extra)
     sys.exit(0)
 
 if cmd == "container" and len(args) >= 3 and args[1] == "exists":
@@ -583,7 +616,7 @@ class CleanupSafetyTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="wsmcp-cleanup-") as td:
             root = pathlib.Path(td)
             ev = root / "evidence"
-            ev.mkdir(mode=0o700)
+            write_test_evidence_identity(ev)
             mock_podman = root / "mock-podman"
             mock_podman.write_text(MOCK_PODMAN)
             mock_podman.chmod(0o700)
@@ -661,7 +694,7 @@ class CleanupSafetyTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="wsmcp-unread-") as td:
             root = pathlib.Path(td)
             ev = root / "evidence"
-            ev.mkdir(mode=0o700)
+            write_test_evidence_identity(ev)
             mock_podman = root / "mock-podman"
             mock_podman.write_text(MOCK_PODMAN)
             mock_podman.chmod(0o700)
@@ -744,7 +777,7 @@ class CleanupSafetyTests(unittest.TestCase):
             with tempfile.TemporaryDirectory(prefix=f"wsmcp-trap-{scenario}-") as td:
                 root = pathlib.Path(td)
                 ev = root / "evidence"
-                ev.mkdir(mode=0o700)
+                write_test_evidence_identity(ev)
                 mock_podman = root / "mock-podman"
                 mock_podman.write_text(MOCK_PODMAN)
                 mock_podman.chmod(0o700)
@@ -1126,8 +1159,7 @@ class ResourceAndManifestTests(unittest.TestCase):
 
     def _build_valid_evidence_dir(self, root):
         run_id = "q12345678"
-        (root / "bin").mkdir(mode=0o700)
-        (root / "scratch").mkdir(mode=0o700)
+        write_test_evidence_identity(root)
         exe_file = root / "bin" / "workspaces-mcp"
         exe_file.write_bytes(b"fake-stripped-controller")
         exe_bytes = exe_file.stat().st_size
@@ -1135,17 +1167,6 @@ class ResourceAndManifestTests(unittest.TestCase):
         mock_file = root / "bin" / "mock_worker"
         mock_file.write_bytes(b"fake-musl-mock-worker")
         mock_sha = sha256_of(mock_file)
-        st = os.lstat(root)
-        pst = os.lstat(root.parent)
-        (root / "evidence-identity.json").write_text(json.dumps({
-            "canonical_path": str(root),
-            "root_path": str(root.parent),
-            "dev": st.st_dev,
-            "ino": st.st_ino,
-            "root_dev": pst.st_dev,
-            "root_ino": pst.st_ino,
-            "uid": os.getuid(),
-        }))
         (root / "baseline-inventory.txt").write_text("")
         (root / "baseline-inventory.txt.stderr.log").write_text("")
         (root / "final-inventory.txt").write_text("")
@@ -1230,6 +1251,9 @@ class ResourceAndManifestTests(unittest.TestCase):
             "completion_barrier_seen": True,
             "alive_before_stop": True,
             "stop_signal": "SIGTERM",
+            "terminated_confirmed": True,
+            "process_state": "confirmed_terminated",
+            "timed_out": False,
             "remaining_alive": 0,
             "observer_exit_code": 143,
         }))
@@ -1239,6 +1263,8 @@ class ResourceAndManifestTests(unittest.TestCase):
             "inventory_status": "OK",
             "remaining_owned_pids_count": 0,
             "remaining_owned_containers_count": 0,
+            "final_inventory_owned_containers_count": 0,
+            "unresolved_observer_records_count": 0,
             "late_containers_detected_count": 0,
             "ownership_mismatches_count": 0,
             "failed_removals_count": 0,
@@ -1562,6 +1588,420 @@ class ResourceAndManifestTests(unittest.TestCase):
             # Overlap with after_cycles window
             write_evs(c_ts_a=2_000_005, r_ts_a=5_100_000)
             self.assertEqual(run_validator("workers", str(root / "reg.jsonl"), str(root / "ev.jsonl"), str(root / "exp.json"), str(root)).returncode, 1)
+
+
+class OptionBSafetyTests(unittest.TestCase):
+    def _run_cleanup_custom(self, containers, extra_env=None, owned_lines=None, events_pid_text="", token="tok-optb"):
+        with tempfile.TemporaryDirectory(prefix="wsmcp-optb-cleanup-") as td:
+            root = pathlib.Path(td)
+            ev = root / "evidence"
+            write_test_evidence_identity(ev)
+            mock_podman = root / "mock-podman"
+            mock_podman.write_text(MOCK_PODMAN)
+            mock_podman.chmod(0o700)
+            state = root / "state.json"
+            state.write_text(json.dumps(containers))
+            (ev / "owned-instances.txt").write_text("q12345678-g2\n")
+            (ev / "auxiliary-instances.txt").write_text("")
+            (ev / "owned-containers.txt").write_text("\n".join(owned_lines or []) + ("\n" if owned_lines else ""))
+            (ev / "active-procs.jsonl").write_text("")
+            ev_pid_file = ev / "events-pid.txt"
+            ev_pid_file.write_text(events_pid_text)
+            env = {
+                **os.environ,
+                "MOCK_PODMAN_STATE": str(state),
+                "WSMCP_CLEANUP_STABILITY_SEC": "0.05",
+                **(extra_env or {}),
+            }
+            res = run_validator(
+                "cleanup", str(ev), str(mock_podman), str(REPO), str(ev / "nonexistent-wt"),
+                "q12345678", token, str(os.getpid()), str(ev_pid_file),
+                env=env,
+            )
+            doc = json.loads((ev / "cleanup-status.json").read_text())
+            return res.returncode, doc, ev
+
+    def test_option_b_final_inventory_rejects_registered_cid_and_go_map_or_eq_instance(self):
+        unrel = [{"id": CID_UNREL_PLAIN, "name": "other", "instance": "", "workspace": ""}]
+        # (a) Go-map format appearing only in final raw inventory must FAIL cleanup.
+        rc_map, doc_map, _ = self._run_cleanup_custom(
+            unrel,
+            extra_env={
+                "MOCK_PODMAN_FINAL_PS_EXTRA": (
+                    f"{CID_LATE} wsmcp-late map[io.workspaces-mcp.instance:q12345678-g2 io.workspaces-mcp.workspace:alpha]"
+                )
+            },
+        )
+        self.assertNotEqual(rc_map, 0)
+        self.assertEqual(doc_map["status"], "FAIL")
+        self.assertEqual(doc_map["final_inventory_owned_containers_count"], 1)
+        self.assertGreaterEqual(doc_map["remaining_owned_containers_count"], 1)
+
+        # (b) Equals format appearing only in final raw inventory must FAIL cleanup.
+        rc_eq, doc_eq, _ = self._run_cleanup_custom(
+            unrel,
+            extra_env={
+                "MOCK_PODMAN_FINAL_PS_EXTRA": (
+                    f"{CID_LATE} wsmcp-late io.workspaces-mcp.instance=q12345678-g2,io.workspaces-mcp.workspace=alpha"
+                )
+            },
+        )
+        self.assertNotEqual(rc_eq, 0)
+        self.assertEqual(doc_eq["status"], "FAIL")
+        self.assertEqual(doc_eq["final_inventory_owned_containers_count"], 1)
+
+        # (c) Registered container ID appearing with empty/unrelated labels must FAIL cleanup.
+        rc_cid, doc_cid, _ = self._run_cleanup_custom(
+            unrel,
+            owned_lines=[f"{CID_OWNED} q12345678-g2 alpha"],
+            extra_env={"MOCK_PODMAN_FINAL_PS_EXTRA": f"{CID_OWNED} renamed-container map[]"},
+        )
+        self.assertNotEqual(rc_cid, 0)
+        self.assertEqual(doc_cid["status"], "FAIL")
+        self.assertEqual(doc_cid["final_inventory_owned_containers_count"], 1)
+
+        # (d) Prefix lookalike instance (q12345678-g20) must NOT false-match q12345678-g2.
+        rc_ok, doc_ok, _ = self._run_cleanup_custom(
+            unrel,
+            extra_env={
+                "MOCK_PODMAN_FINAL_PS_EXTRA": (
+                    f"{CID_UNREL_LABELED} other map[io.workspaces-mcp.instance:q12345678-g20 io.workspaces-mcp.workspace:beta]"
+                )
+            },
+        )
+        self.assertEqual(rc_ok, 0)
+        self.assertEqual(doc_ok["status"], "PASS")
+        self.assertEqual(doc_ok["final_inventory_owned_containers_count"], 0)
+
+        # (e) check_manifest rejects Go-map owned instance AND registered CID_PROBE in final-inventory.txt.
+        manifest_helper = ResourceAndManifestTests()
+        with tempfile.TemporaryDirectory(prefix="wsmcp-optb-manifest-") as td:
+            root = pathlib.Path(td) / "run1"
+            manifest_helper._build_valid_evidence_dir(root)
+            self.assertEqual(run_validator("manifest", str(root), COMMIT, SCRIPT_SHA, VALIDATOR_SHA).returncode, 0)
+            (root / "final-inventory.txt").write_text(
+                f"{CID_LATE} wsmcp-late map[io.workspaces-mcp.instance:q12345678-g2]\n"
+            )
+            self.assertEqual(run_validator("manifest", str(root), COMMIT, SCRIPT_SHA, VALIDATOR_SHA).returncode, 1)
+            (root / "final-inventory.txt").write_text(f"{CID_PROBE} probe-renamed map[]\n")
+            self.assertEqual(run_validator("manifest", str(root), COMMIT, SCRIPT_SHA, VALIDATOR_SHA).returncode, 1)
+
+    def test_option_b_bounded_observer_shutdown_unknown_state_and_retained_records(self):
+        # (a) Tokenless observer -> unknown_unverified, remaining_alive is None, terminated_confirmed is False.
+        tokenless = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(60)"],
+            env={k: v for k, v in os.environ.items() if k != "WSMCP_QUAL_RUN_TOKEN"},
+        )
+        try:
+            start = qv.read_proc_stat(tokenless.pid)[1]
+            with tempfile.TemporaryDirectory(prefix="wsmcp-optb-obs-") as td:
+                ev = pathlib.Path(td) / "evidence"
+                write_test_evidence_identity(ev)
+                ev_pid_file = ev / "events-pid.txt"
+                ev_pid_file.write_text(f"{tokenless.pid} {start}\n")
+                stop_json = ev / "observer-stop.json"
+                rc = qv.cmd_stop_observer(str(ev_pid_file), str(stop_json), "tok-optb-diff", str(ev))
+                self.assertNotEqual(rc, 0)
+                self.assertIsNone(tokenless.poll())
+                doc = json.loads(stop_json.read_text())
+                self.assertIs(doc["terminated_confirmed"], False)
+                self.assertEqual(doc["process_state"], "unknown_unverified")
+                self.assertIsNone(doc["remaining_alive"])
+                self.assertIs(doc["timed_out"], False)
+
+                # (c) Exact stop_observer_bounded from qualify_p70.sh returns boundedly and retains events-pid.txt.
+                runbook_text = RUNBOOK.read_text()
+                m = re.search(r"(stop_observer_bounded\(\) \{.*?\n\})", runbook_text, flags=re.S)
+                self.assertIsNotNone(m, "stop_observer_bounded not found in qualify_p70.sh")
+                fn_body = m.group(1)
+                driver = pathlib.Path(td) / "stop-driver.sh"
+                driver.write_text(f"""#!/usr/bin/env bash
+set -euo pipefail
+VALIDATOR_BIN="{VALIDATOR}"
+EVIDENCE_DIR="{ev}"
+EVENTS_PID_FILE="{ev_pid_file}"
+RUN_TOKEN="tok-optb-diff"
+EVENTS_PID="{tokenless.pid}"
+OBSERVER_STOP_ATTEMPTED=0
+{fn_body}
+rc=0
+stop_observer_bounded "{stop_json}" || rc=$?
+echo "RC=$rc EXIT=$STOP_OBSERVER_EXIT PID_VAR=$EVENTS_PID"
+""")
+                driver.chmod(0o700)
+                t0 = time.monotonic()
+                sh_res = subprocess.run([str(driver)], capture_output=True, text=True, timeout=5)
+                elapsed = time.monotonic() - t0
+                self.assertLess(elapsed, 3.0)
+                self.assertEqual(sh_res.returncode, 0)
+                self.assertIn("RC=1", sh_res.stdout)
+                self.assertIn("EXIT=125", sh_res.stdout)
+                self.assertIsNone(tokenless.poll(), "shell stop_observer_bounded must not kill tokenless process")
+                self.assertEqual(ev_pid_file.read_text().strip(), f"{tokenless.pid} {start}")
+
+                # (d) Retained unresolved events-pid.txt (tokenless and malformed) fails cmd_cleanup without signaling.
+                rc_tok, doc_tok, _ = self._run_cleanup_custom(
+                    [], events_pid_text=f"{tokenless.pid} {start}\n", token="tok-optb-diff"
+                )
+                self.assertNotEqual(rc_tok, 0)
+                self.assertIsNone(tokenless.poll(), "cleanup must not signal tokenless observer")
+                self.assertGreaterEqual(doc_tok["unresolved_observer_records_count"], 1)
+                self.assertEqual(doc_tok["status"], "FAIL")
+
+                rc_mal, doc_mal, _ = self._run_cleanup_custom([], events_pid_text="corrupt-record\n")
+                self.assertNotEqual(rc_mal, 0)
+                self.assertGreaterEqual(doc_mal["unresolved_observer_records_count"], 1)
+                self.assertEqual(doc_mal["status"], "FAIL")
+        finally:
+            tokenless.terminate()
+            tokenless.wait(5)
+
+        # (b) Unreadable /proc stat during stop-observer polling -> bounded timeout, unknown_unverified, remaining_alive None.
+        token = f"tok-optb-unread-{os.getpid()}-{time.time_ns()}"
+        with tempfile.TemporaryDirectory(prefix="wsmcp-optb-unr-") as td:
+            ready = pathlib.Path(td) / "ready"
+            owned = subprocess.Popen(
+                [
+                    sys.executable, "-c",
+                    f"import pathlib, signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+                    f"pathlib.Path({str(ready)!r}).write_text('1'); time.sleep(60)",
+                ],
+                env={**os.environ, "WSMCP_QUAL_RUN_TOKEN": token},
+            )
+            try:
+                r_deadline = time.monotonic() + 5.0
+                while not ready.exists() and time.monotonic() < r_deadline:
+                    time.sleep(0.02)
+                self.assertTrue(ready.exists())
+                start = qv.read_proc_stat(owned.pid)[1]
+                ev = pathlib.Path(td) / "evidence"
+                write_test_evidence_identity(ev)
+                ev_pid_file = ev / "events-pid.txt"
+                ev_pid_file.write_text(f"{owned.pid} {start}\n")
+                stop_json = ev / "observer-stop.json"
+                orig_stat = qv._read_proc_stat_strict
+                calls = {"n": 0}
+                def flaky_stat(pid):
+                    if pid == owned.pid:
+                        calls["n"] += 1
+                        if calls["n"] >= 2:
+                            return "unreadable", None
+                    return orig_stat(pid)
+                old_dl = os.environ.get("WSMCP_OBSERVER_STOP_DEADLINE_SEC")
+                os.environ["WSMCP_OBSERVER_STOP_DEADLINE_SEC"] = "0.3"
+                qv._read_proc_stat_strict = flaky_stat
+                try:
+                    t0 = time.monotonic()
+                    rc_unr = qv.cmd_stop_observer(str(ev_pid_file), str(stop_json), token, str(ev))
+                    elapsed = time.monotonic() - t0
+                finally:
+                    qv._read_proc_stat_strict = orig_stat
+                    if old_dl is None:
+                        os.environ.pop("WSMCP_OBSERVER_STOP_DEADLINE_SEC", None)
+                    else:
+                        os.environ["WSMCP_OBSERVER_STOP_DEADLINE_SEC"] = old_dl
+                self.assertNotEqual(rc_unr, 0)
+                self.assertLess(elapsed, 2.5)
+                doc_unr = json.loads(stop_json.read_text())
+                self.assertIs(doc_unr["terminated_confirmed"], False)
+                self.assertEqual(doc_unr["process_state"], "unknown_unverified")
+                self.assertIsNone(doc_unr["remaining_alive"])
+                self.assertIs(doc_unr["timed_out"], True)
+            finally:
+                owned.kill()
+                owned.wait(5)
+
+    def test_option_b_evidence_dir_ancestor_replacement_and_symlink_containment(self):
+        with tempfile.TemporaryDirectory(prefix="wsmcp-optb-anc-") as td:
+            base = pathlib.Path(td)
+            anc = base / "anc"
+            ev_root = anc / "ev-root"
+            ev_root.mkdir(parents=True, mode=0o700)
+            ev_root.chmod(0o700)
+            prep = run_validator("prepare-evidence-dir", str(ev_root), str(REPO), "run1")
+            self.assertEqual(prep.returncode, 0, prep.stderr)
+            ev = pathlib.Path(prep.stdout.strip())
+            orig_ident_text = (ev / "evidence-identity.json").read_text()
+            self.assertEqual(run_validator("verify-evidence-dir", str(ev)).returncode, 0)
+
+            mock_podman = base / "mock-podman"
+            mock_podman.write_text(MOCK_PODMAN)
+            mock_podman.chmod(0o700)
+            state = base / "state.json"
+            state.write_text("[]")
+            env = {**os.environ, "MOCK_PODMAN_STATE": str(state), "WSMCP_CLEANUP_STABILITY_SEC": "0.05"}
+
+            # (a1) Ancestor renamed and replaced with a new real directory carrying copied evidence-identity.json.
+            anc_orig = base / "anc.orig"
+            os.rename(anc, anc_orig)
+            replaced_ev = base / "anc" / "ev-root" / "run1"
+            replaced_ev.mkdir(parents=True, mode=0o700)
+            (base / "anc" / "ev-root").chmod(0o700)
+            replaced_ev.chmod(0o700)
+            (replaced_ev / "evidence-identity.json").write_text(orig_ident_text)
+            self.assertNotEqual(run_validator("verify-evidence-dir", str(ev)).returncode, 0)
+            cl_rep = run_validator(
+                "cleanup", str(ev), str(mock_podman), str(REPO), str(ev / "wt"),
+                "q12345678", "tok", str(os.getpid()), str(ev / "events-pid.txt"), env=env,
+            )
+            self.assertNotEqual(cl_rep.returncode, 0)
+            self.assertFalse((replaced_ev / "cleanup-status.json").exists())
+            self.assertNotEqual(run_validator("manifest", str(ev), COMMIT, SCRIPT_SHA, VALIDATOR_SHA).returncode, 0)
+
+            # (a2) Ancestor replaced with a symlink to anc.orig.
+            (replaced_ev / "evidence-identity.json").unlink()
+            for child in (replaced_ev, base / "anc" / "ev-root", base / "anc"):
+                child.rmdir()
+            os.symlink(anc_orig, base / "anc")
+            self.assertNotEqual(run_validator("verify-evidence-dir", str(ev)).returncode, 0)
+            cl_sym = run_validator(
+                "cleanup", str(ev), str(mock_podman), str(REPO), str(ev / "wt"),
+                "q12345678", "tok", str(os.getpid()), str(ev / "events-pid.txt"), env=env,
+            )
+            self.assertNotEqual(cl_sym.returncode, 0)
+            self.assertFalse((anc_orig / "ev-root" / "run1" / "cleanup-status.json").exists())
+
+            # Restore original ancestor for sub-element tests.
+            os.unlink(base / "anc")
+            os.rename(anc_orig, anc)
+            self.assertEqual(run_validator("verify-evidence-dir", str(ev)).returncode, 0)
+
+            # (b) scratch replaced with symlink to outside directory containing a canary file.
+            outside = base / "outside"
+            outside.mkdir(mode=0o700)
+            canary = outside / "canary.txt"
+            canary.write_text("KEEP-ME")
+            (ev / "scratch").rmdir()
+            os.symlink(outside, ev / "scratch")
+            self.assertNotEqual(run_validator("verify-evidence-dir", str(ev)).returncode, 0)
+            cl_scr_sym = run_validator(
+                "cleanup", str(ev), str(mock_podman), str(REPO), str(ev / "no-wt"),
+                "q12345678", "tok", str(os.getpid()), str(ev / "events-pid.txt"), env=env,
+            )
+            self.assertNotEqual(cl_scr_sym.returncode, 0)
+            self.assertTrue(canary.exists())
+            self.assertEqual(canary.read_text(), "KEEP-ME")
+            self.assertEqual(json.loads((ev / "cleanup-status.json").read_text())["status"], "FAIL")
+
+            # (c) scratch replaced with a different real directory (mismatched dev/ino).
+            os.unlink(ev / "scratch")
+            swapped_scratch = ev / "scratch"
+            swapped_scratch.mkdir(mode=0o700)
+            swapped_canary = swapped_scratch / "swapped.txt"
+            swapped_canary.write_text("KEEP-SWAPPED")
+            self.assertNotEqual(run_validator("verify-evidence-dir", str(ev)).returncode, 0)
+            cl_scr_ino = run_validator(
+                "cleanup", str(ev), str(mock_podman), str(REPO), str(ev / "no-wt"),
+                "q12345678", "tok", str(os.getpid()), str(ev / "events-pid.txt"), env=env,
+            )
+            self.assertNotEqual(cl_scr_ino.returncode, 0)
+            self.assertTrue(swapped_canary.exists())
+
+            # (d) final-inventory.txt replaced with symlink to outside canary file.
+            inv_canary = outside / "inv-canary.txt"
+            inv_canary.write_text("DO-NOT-OVERWRITE")
+            (ev / "final-inventory.txt").unlink()
+            os.symlink(inv_canary, ev / "final-inventory.txt")
+            cl_inv_sym = run_validator(
+                "cleanup", str(ev), str(mock_podman), str(REPO), str(ev / "no-wt"),
+                "q12345678", "tok", str(os.getpid()), str(ev / "events-pid.txt"), env=env,
+            )
+            self.assertNotEqual(cl_inv_sym.returncode, 0)
+            self.assertEqual(inv_canary.read_text(), "DO-NOT-OVERWRITE")
+            os.unlink(ev / "final-inventory.txt")
+
+            # (e) worktree replaced with symlink to outside directory.
+            os.symlink(outside, ev / "wt-link")
+            cl_wt_sym = run_validator(
+                "cleanup", str(ev), str(mock_podman), str(REPO), str(ev / "wt-link"),
+                "q12345678", "tok", str(os.getpid()), str(ev / "events-pid.txt"), env=env,
+            )
+            self.assertNotEqual(cl_wt_sym.returncode, 0)
+            doc_wt = json.loads((ev / "cleanup-status.json").read_text())
+            self.assertIs(doc_wt["worktree_removed"], False)
+            self.assertEqual(doc_wt["status"], "FAIL")
+            self.assertTrue(canary.exists())
+
+    def test_option_b_check_native_verified_immutable_id_removal(self):
+        # (a) Source-level verification: no name-based podman rm or kept[0] passed to rm.
+        src = (SCRIPTS / "check_native.py").read_text()
+        self.assertNotIn('"rm", "--force", "--time=0", kept[0]', src)
+        self.assertIn("remove_verified_worker_by_id(", src)
+
+        with tempfile.TemporaryDirectory(prefix="wsmcp-optb-native-rm-") as td:
+            root = pathlib.Path(td)
+            state_path = root / "state.json"
+            rm_log = root / "rm.log"
+            mock = root / "mock-podman"
+            mock.write_text(f"""#!/usr/bin/env python3
+import json, pathlib, sys
+state_file = pathlib.Path({str(state_path)!r})
+rm_log = pathlib.Path({str(rm_log)!r})
+args = sys.argv[1:]
+items = json.loads(state_file.read_text())
+if args[0] == "ps":
+    filters = [a.split("=", 1)[1] for a in args if a.startswith("--filter=")]
+    for c in items:
+        ok = True
+        for f in filters:
+            _, kv = f.split("=", 1)
+            k, v = kv.split("=", 1)
+            if k == "io.workspaces-mcp.instance" and c["ps_instance"] != v: ok = False
+            if k == "io.workspaces-mcp.workspace" and c["ps_workspace"] != v: ok = False
+            if k == "io.workspaces-mcp.worker" and c["ps_worker"] != v: ok = False
+        if ok:
+            print(c["id"])
+    sys.exit(0)
+if args[0] == "inspect":
+    t = args[-1]
+    for c in items:
+        if c["id"] == t:
+            print(json.dumps([{{
+                "Id": c.get("inspect_id", c["id"]),
+                "Name": "/" + c.get("inspect_name", c["ps_worker"]),
+                "Config": {{"Labels": {{
+                    "io.workspaces-mcp.instance": c.get("inspect_instance", c["ps_instance"]),
+                    "io.workspaces-mcp.workspace": c.get("inspect_workspace", c["ps_workspace"]),
+                    "io.workspaces-mcp.worker": c.get("inspect_worker", c["ps_worker"]),
+                }}}}
+            }}]))
+            sys.exit(0)
+    sys.exit(1)
+if args[0] == "rm":
+    with open(rm_log, "a") as fh:
+        fh.write(args[-1] + "\\n")
+    sys.exit(0)
+sys.exit(2)
+""")
+            mock.chmod(0o700)
+
+            base_item = {
+                "id": CID_A,
+                "ps_instance": "inst-1",
+                "ps_workspace": "account-1",
+                "ps_worker": "wsmcp-inst-1-account-1-abc",
+            }
+            # (b) Positive match: removes strictly by 64-hex container ID.
+            state_path.write_text(json.dumps([base_item]))
+            ok, detail = check_native.remove_verified_worker_by_id(str(mock), "inst-1", "account-1", base_item["ps_worker"])
+            self.assertTrue(ok, detail)
+            self.assertEqual(detail, CID_A)
+            self.assertEqual(rm_log.read_text(), f"{CID_A}\n")
+
+            # (c) Negative cases: refuse rm on every mismatch / invalid ID / non-unique ps result.
+            negatives = [
+                ("foreign_instance", [{**base_item, "inspect_instance": "foreign"}]),
+                ("mismatched_workspace", [{**base_item, "inspect_workspace": "account-2"}]),
+                ("mismatched_name", [{**base_item, "inspect_name": "replaced-worker"}]),
+                ("non_hex_id", [{**base_item, "id": "short-id"}]),
+                ("zero_containers", []),
+                ("two_containers", [base_item, {**base_item, "id": CID_B}]),
+            ]
+            for label, items in negatives:
+                state_path.write_text(json.dumps(items))
+                ok_n, _ = check_native.remove_verified_worker_by_id(str(mock), "inst-1", "account-1", base_item["ps_worker"])
+                self.assertFalse(ok_n, label)
+            self.assertEqual(rm_log.read_text(), f"{CID_A}\n")
 
 
 if __name__ == "__main__":
