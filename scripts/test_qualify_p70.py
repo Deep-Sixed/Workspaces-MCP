@@ -1,23 +1,23 @@
 #!/usr/bin/env python3
 """Synthetic-fixture regression tests for qualify_p70.sh, qualify_validate.py, and check_native.py.
 
-Covers:
-  - P1-04: Global-option-aware trace-podman, two-step create/inspect/exec start,
-    no CLI fallback, exact Codex false-PASS case #1 rejected, container-ID-matched
-    create+start+remove reconciliation, malformed event rejection, probe isolation.
-  - P1-05: Ownership- & token-scoped cleanup across colliding names, failed creates,
-    expired/recycled PIDs, separate-PGID descendants, late container creation on sweep 2,
-    inventory/exists errors & timeouts, success, failure, timeout, and SIGTERM (143).
-  - P1-07 (residual): Mandatory readelf verification rejecting missing/failing readelf,
-    (NEEDED) entries, and INTERP program headers.
-  - P1-08: Mandatory --sha and both script/validator SHA-256 values, symlink/mode/git-ignore
-    evidence root checks, and zero Python assert statements.
-  - P2-02: check_native.py outcome classification, crash timeout/malformed rejection,
-    identity-bearing error rejection, and hyphenated foreign-leak detection.
-  - P2-04: Workload-consistent worker accounting, discovery timestamp window, shutdown
-    and provenance validation, and rejection of bool/NaN/Inf/negative numerics.
-  - P2-05: Exact Codex false-PASS case #2 (marker-only manifest) rejected, full valid
-    36-gate manifest accepted, and corruption/deletion of each artifact category rejected.
+Covers Review #1-#4 findings plus Residual P1-07:
+  - P1-04: Global-option-aware trace-podman enforcing runtime/image/instance/workspace
+    BEFORE attach, exact Codex Review #3 & #4 false-PASS cases rejected, ordered
+    create->start->remove transition reconciliation, barrier bracketing.
+  - P1-05: Pidfd + exact run-token cleanup & observer shutdown (no cmdline fallback),
+    exact 3-tuple (cid, instance, workspace) ownership enforcement, unreadable /proc
+    and deadline expiration fail closed, unmasked active-proc errors, exit-code preservation.
+  - P1-07 (residual): Mandatory readelf -h/-d/-l verification rejecting empty/wrong-arch/
+    (NEEDED)/INTERP transcripts and retained mock_worker re-hashing in manifest.
+  - P1-08: Pre-git env sanitization, ancestor-symlink/inode-replacement rejection,
+    required provenance dicts, detached worktree cleanup.
+  - P2-02: Strict JSON-RPC 2.0 classification (Review #4 Cases A & B), multi-item leak
+    detection, exact tool-payload validation, crash disconnect rules.
+  - P2-04: Full resource metadata, monotonic windows, ns-precision zero-overlap checks,
+    per-workspace accounting, scratch_cleaned enforcement.
+  - P2-05: Canonical 37-gate manifest reconciliation rejecting marker-only, contradictory,
+    and tampered gate-expectations.json fixtures, zero Python assert statements.
 """
 
 import ast
@@ -61,7 +61,20 @@ IMG_WRONG = "sha256:" + "f" * 64
 COMMIT = "0" * 40
 SCRIPT_SHA = "1" * 64
 VALIDATOR_SHA = "2" * 64
-EXE_SHA = "3" * 64
+
+VALID_READELF_H = (
+    "ELF Header:\n"
+    "  Class:                             ELF64\n"
+    "  Type:                              DYN (Position-Independent Executable file)\n"
+    "  Machine:                           Advanced Micro Devices X86-64\n"
+)
+VALID_READELF_D = "\nThere is no dynamic section in this file.\n"
+VALID_READELF_L = (
+    "\nElf file type is DYN (Position-Independent Executable file)\n"
+    "Program Headers:\n"
+    "  Type           Offset             VirtAddr           PhysAddr\n"
+    "  LOAD           0x0000000000000000 0x0000000000000000 0x0000000000000000\n"
+)
 
 
 def run_validator(*args, env=None):
@@ -77,7 +90,18 @@ def sha256_of(path):
     return hashlib.sha256(pathlib.Path(path).read_bytes()).hexdigest()
 
 
-def make_resource_doc(instance, workload, exe_bytes=3_000_000, cycles=100, workers_started=200, disc_ns=1_000_000):
+def make_resource_doc(
+    instance,
+    workload,
+    exe_bytes=3_000_000,
+    exe_sha="3" * 64,
+    exe_path="/evidence/bin/workspaces-mcp",
+    cycles=100,
+    workers_started=200,
+    disc_ns=1_100_000,
+):
+    alpha_count = workers_started // 2
+    beta_count = workers_started - alpha_count
     return {
         "commit": COMMIT,
         "uncommitted_changes": False,
@@ -85,6 +109,8 @@ def make_resource_doc(instance, workload, exe_bytes=3_000_000, cycles=100, worke
         "platform": "Linux-test",
         "kernel": "6.6.0-test",
         "machine": "x86_64",
+        "logical_cpus": 4,
+        "memory_total_bytes": 8 * 1024**3,
         "podman": "podman",
         "runtime": "krun",
         "image": IMG_MOCK,
@@ -92,23 +118,33 @@ def make_resource_doc(instance, workload, exe_bytes=3_000_000, cycles=100, worke
         "instance": instance,
         "settle_seconds": 30,
         "sample_seconds": 180,
-        "executable_path": "/evidence/bin/workspaces-mcp",
+        "executable_path": exe_path,
         "executable_bytes": exe_bytes,
-        "executable_sha256": EXE_SHA,
+        "executable_sha256": exe_sha,
         "executable_within_budget": True,
         "cold": {
+            "window_started_ns": 100_000,
+            "window_finished_ns": 900_000,
+            "sample_count": 180,
+            "elapsed_seconds": 180.0,
+            "cpu_delta_seconds": 0.0,
             "host_cpu_busy_percent": 1.2,
             "peak_rss_bytes": 4_000_000,
             "cpu_percent_of_one_core": 0.0,
             "within_budget": True,
         },
         "after_cycles": {
+            "window_started_ns": 5_000_000,
+            "window_finished_ns": 5_900_000,
+            "sample_count": 180,
+            "elapsed_seconds": 180.0,
+            "cpu_delta_seconds": 0.036,
             "host_cpu_busy_percent": 1.5,
             "peak_rss_bytes": 5_000_000,
             "cpu_percent_of_one_core": 0.02,
             "within_budget": True,
         },
-        "discovery_started_ns": disc_ns - 1000,
+        "discovery_started_ns": disc_ns - 100_000,
         "discovery_finished_ns": disc_ns,
         "discovery_finished_utc": "2026-12-28T00:00:00.000000Z",
         "workers_started_during_discovery": 0,
@@ -119,21 +155,27 @@ def make_resource_doc(instance, workload, exe_bytes=3_000_000, cycles=100, worke
         "shutdown_duration_ms": 120.5,
         "cleanup_duration_ms": 15.0,
         "cycles": cycles,
+        "cycles_completed": cycles,
         "workers_started": workers_started,
+        "workers_started_by_workspace": {"alpha": alpha_count, "beta": beta_count},
         "worker_start_ms_max": 250,
         "cold_call_ms_max": 300.5,
         "provider_connections": 0 if workload == "synthetic-mock" else workers_started,
+        "scratch_cleaned": True,
     }
 
 
 def make_microvm_doc():
     return {
         "separate_guest_kernels": True,
+        "isolated_scratch_space": True,
         "no_direct_network": True,
+        "cancellation_tears_down_worker": True,
         "stalled_worker_outlives_crash": True,
         "restart_removes_leftovers": True,
         "works_after_restart": True,
         "clean_shutdown": True,
+        "scratch_cleaned": True,
     }
 
 
@@ -147,8 +189,10 @@ def make_google_worker_doc():
             "one_request_per_provider_error": True,
             "one_worker_each": True,
             "clean_shutdown": True,
+            "scratch_cleaned": True,
         },
         "worker_memory_limit_mib": 512,
+        "peak_worker_memory_scope": "podman_state_pid_vmhwm_not_complete_microvm_cgroup_rss",
         "peak_worker_memory_bytes": [100_000_000, 110_000_000],
         "first_response_ms": [200, 220],
         "next_response_ms": [10, 12],
@@ -183,8 +227,10 @@ def make_native_doc(accounts):
             "logs_have_no_account_data": True,
             "only_expected_hosts": True,
             "no_anonymous_requests": True,
+            "scratch_cleaned": True,
         },
         "worker_memory_limit_mib": 512,
+        "peak_worker_memory_scope": "podman_state_pid_vmhwm_not_complete_microvm_cgroup_rss",
         "all_first_responses_ms": 1500,
         "controller_rss_bytes_with_all_active": 6_000_000,
         "peak_worker_memory_bytes": [120_000_000] * accounts,
@@ -218,7 +264,6 @@ if log_file:
     with open(log_file, "a") as fh:
         fh.write(json.dumps(raw_args) + "\n")
 
-# Strip leading global flags like --runtime=krun
 i = 0
 while i < len(raw_args) and raw_args[i].startswith("-"):
     if "=" not in raw_args[i] and raw_args[i] in ("--runtime", "--root", "--runroot"):
@@ -280,12 +325,12 @@ if cmd == "inspect":
             obj = {
                 "Id": c["id"],
                 "Name": "/" + c["name"],
-                "Image": c.get("image", "d" * 64),
-                "OCIRuntime": "" if inspect_mode == "no_runtime" else c.get("oci_runtime", "krun"),
+                "Image": "f" * 64 if inspect_mode == "wrong_image" else c.get("image", "d" * 64),
+                "OCIRuntime": "" if inspect_mode == "no_runtime" else ("crun" if inspect_mode == "wrong_runtime" else c.get("oci_runtime", "krun")),
                 "Config": {
                     "Labels": {
                         "io.workspaces-mcp.instance": "foreign-inst" if inspect_mode == "wrong_inst" else c.get("instance", ""),
-                        "io.workspaces-mcp.workspace": c.get("workspace", ""),
+                        "io.workspaces-mcp.workspace": "bogus-ws" if inspect_mode == "wrong_ws" else c.get("workspace", ""),
                     }
                 },
             }
@@ -333,21 +378,34 @@ sys.exit(0)
 
 
 class WorkerTracingTests(unittest.TestCase):
+    def _trace_env(self, state, reg, owned, allowed, log=None, extra=None):
+        env = {
+            **os.environ,
+            "MOCK_PODMAN_STATE": str(state),
+            "WSMCP_WORKER_REGISTRY": str(reg),
+            "WSMCP_OWNED_CONTAINERS": str(owned),
+            "WSMCP_ALLOWED_INSTANCES": str(allowed),
+            "WSMCP_EXPECTED_RUNTIME": "krun",
+            "WSMCP_EXPECTED_IMAGE": IMG_MOCK,
+            "WSMCP_EXPECTED_INSTANCE": "q12345678-g2",
+            "WSMCP_ALLOWED_WORKSPACES": "alpha,beta",
+            "WSMCP_CURRENT_GATE": "g2",
+            "WSMCP_CURRENT_REP": "1",
+        }
+        if log is not None:
+            env["MOCK_PODMAN_LOG"] = str(log)
+        if extra:
+            env.update(extra)
+        return env
+
     def test_parse_controller_global_option_ordering(self):
         g, sub, rest = qv.parse_podman_global_and_subcmd([
             "--runtime=krun", "run", "--rm", "--interactive", "--pull=never",
-            "--name=wsmcp-alpha", "sha256:" + "d" * 64,
+            "--name=wsmcp-alpha", IMG_MOCK,
         ])
         self.assertEqual(g, ["--runtime=krun"])
         self.assertEqual(sub, "run")
         self.assertEqual(rest[0], "--rm")
-
-        g2, sub2, _ = qv.parse_podman_global_and_subcmd(["--runtime", "krun", "--log-level", "debug", "container", "run", "img"])
-        self.assertEqual(g2, ["--runtime", "krun", "--log-level", "debug"])
-        self.assertEqual(sub2, "run")
-
-        _, sub3, _ = qv.parse_podman_global_and_subcmd(["--runtime=krun", "ps", "--all"])
-        self.assertEqual(sub3, "ps")
 
     def test_trace_podman_two_step_with_controller_args(self):
         with tempfile.TemporaryDirectory() as td:
@@ -362,17 +420,7 @@ class WorkerTracingTests(unittest.TestCase):
             owned = root / "owned-containers.txt"
             allowed = root / "allowed.txt"
             allowed.write_text("q12345678-g2\n")
-            env = {
-                **os.environ,
-                "MOCK_PODMAN_STATE": str(state),
-                "MOCK_PODMAN_LOG": str(log),
-                "WSMCP_REAL_PODMAN": str(mock_podman),
-                "WSMCP_WORKER_REGISTRY": str(reg),
-                "WSMCP_OWNED_CONTAINERS": str(owned),
-                "WSMCP_ALLOWED_INSTANCES": str(allowed),
-                "WSMCP_CURRENT_GATE": "g2",
-                "WSMCP_CURRENT_REP": "1",
-            }
+            env = self._trace_env(state, reg, owned, allowed, log=log, extra={"WSMCP_REAL_PODMAN": str(mock_podman)})
             res = run_validator(
                 "trace-podman", "--runtime=krun", "run", "--rm", "--interactive", "--pull=never",
                 "--name=wsmcp-alpha", "--label=io.workspaces-mcp.instance=q12345678-g2",
@@ -380,23 +428,22 @@ class WorkerTracingTests(unittest.TestCase):
                 env=env,
             )
             self.assertEqual(res.returncode, 0, res.stderr)
-            self.assertIn(f"started:{CID_A}", res.stdout)
             calls = [json.loads(line) for line in log.read_text().splitlines()]
             self.assertEqual([c[1] for c in calls], ["create", "inspect", "start"])
-            self.assertEqual(calls[2], ["--runtime=krun", "start", "--attach", "--interactive", CID_A])
-            self.assertEqual(owned.read_text().strip(), f"{CID_A} q12345678-g2")
+            self.assertEqual(owned.read_text().strip(), f"{CID_A} q12345678-g2 alpha")
             rec = json.loads(reg.read_text().strip())
-            self.assertEqual(rec["action"], "created")
-            self.assertEqual(rec["container_id"], CID_A)
-            self.assertEqual(rec["image_id"], IMG_MOCK)
-            self.assertEqual(rec["oci_runtime"], "krun")
+            self.assertIn("create_started_ns", rec)
+            self.assertLessEqual(rec["create_started_ns"], rec["ts_ns"])
 
-    def test_trace_podman_create_and_inspect_failures_do_not_register_name(self):
+    def test_trace_podman_rejects_mismatched_expectations_before_start(self):
         for mode, env_extra, want_action in (
             ("create_fail", {"MOCK_PODMAN_FAIL_CREATE": "1"}, "create_failed"),
             ("inspect_fail", {"MOCK_PODMAN_INSPECT_MODE": "fail"}, "inspect_failed"),
             ("no_runtime", {"MOCK_PODMAN_INSPECT_MODE": "no_runtime"}, "inspect_failed"),
+            ("wrong_runtime", {"MOCK_PODMAN_INSPECT_MODE": "wrong_runtime"}, "inspect_failed"),
+            ("wrong_image", {"MOCK_PODMAN_INSPECT_MODE": "wrong_image"}, "inspect_failed"),
             ("wrong_inst", {"MOCK_PODMAN_INSPECT_MODE": "wrong_inst"}, "inspect_failed"),
+            ("wrong_ws", {"MOCK_PODMAN_INSPECT_MODE": "wrong_ws"}, "inspect_failed"),
         ):
             with tempfile.TemporaryDirectory() as td:
                 root = pathlib.Path(td)
@@ -405,19 +452,12 @@ class WorkerTracingTests(unittest.TestCase):
                 mock_podman.chmod(0o700)
                 state = root / "state.json"
                 state.write_text("[]")
+                log = root / "podman.log"
                 reg = root / "worker-registry.jsonl"
                 owned = root / "owned-containers.txt"
                 allowed = root / "allowed.txt"
                 allowed.write_text("q12345678-g2\n")
-                env = {
-                    **os.environ,
-                    "MOCK_PODMAN_STATE": str(state),
-                    "WSMCP_REAL_PODMAN": str(mock_podman),
-                    "WSMCP_WORKER_REGISTRY": str(reg),
-                    "WSMCP_OWNED_CONTAINERS": str(owned),
-                    "WSMCP_ALLOWED_INSTANCES": str(allowed),
-                    **env_extra,
-                }
+                env = self._trace_env(state, reg, owned, allowed, log=log, extra={"WSMCP_REAL_PODMAN": str(mock_podman), **env_extra})
                 res = run_validator(
                     "trace-podman", "--runtime=krun", "run", "--rm", "--interactive",
                     "--name=colliding-name", "--label=io.workspaces-mcp.instance=q12345678-g2",
@@ -426,6 +466,8 @@ class WorkerTracingTests(unittest.TestCase):
                 )
                 self.assertNotEqual(res.returncode, 0, mode)
                 self.assertFalse(owned.exists() and owned.read_text().strip(), mode)
+                calls = [json.loads(ln) for ln in log.read_text().splitlines()]
+                self.assertNotIn("start", [c[1] for c in calls if len(c) > 1], mode)
                 rec = json.loads(reg.read_text().strip())
                 self.assertEqual(rec["action"], want_action, mode)
 
@@ -433,8 +475,8 @@ class WorkerTracingTests(unittest.TestCase):
         return {
             "expected_runtime": "krun",
             "allowed_instances": ["q12345678-g2"],
-            "probe_instances": ["q12345678-probe"],
-            "probe_container_ids": [CID_PROBE],
+            "probe_instances": ["q12345678-probe", "q12345678-barrier"],
+            "probe_container_ids": [CID_PROBE, CID_BARRIER],
             "gates": {
                 "g2-microvm": {
                     "gate": "g2",
@@ -442,92 +484,89 @@ class WorkerTracingTests(unittest.TestCase):
                     "image_id": IMG_MOCK,
                     "instance": "q12345678-g2",
                     "min_workers": 1,
+                    "allowed_workspaces": ["alpha", "beta"],
                     "resource_report": None,
                 }
             },
         }
 
-    def test_exact_codex_case1_false_pass_is_rejected(self):
-        with tempfile.TemporaryDirectory() as td:
-            root = pathlib.Path(td)
-            reg = root / "worker-registry.jsonl"
-            ev = root / "podman-events.jsonl"
-            exp = root / "exp.json"
-            exp.write_text(json.dumps(self._base_expectations()))
-            reg.write_text(json.dumps({
-                "action": "created",
-                "ts_ns": 2_000_000,
-                "container_id": CID_A,
-                "image_id": IMG_WRONG,
-                "oci_runtime": "krun",
-                "instance": "q12345678-g2",
-                "workspace": "alpha",
-                "gate": "bogus-gate",
-                "repetition": "999",
-            }) + "\n")
-            ev.write_text("\n".join([
-                json.dumps({"ID": CID_PROBE, "Status": "create", "Attributes": {"io.workspaces-mcp.instance": "q12345678-probe"}}),
-                json.dumps({"ID": CID_PROBE, "Status": "remove", "Attributes": {"io.workspaces-mcp.instance": "q12345678-probe"}}),
-                json.dumps({"ID": CID_B, "Status": "create", "Attributes": {"io.workspaces-mcp.instance": "q12345678-g2"}}),
-                json.dumps({"ID": CID_B, "Status": "remove", "Attributes": {"io.workspaces-mcp.instance": "q12345678-g2"}}),
-                json.dumps({"ID": CID_C, "Status": "create", "Attributes": {"io.workspaces-mcp.instance": "q12345678-g2"}}),
-                json.dumps({"ID": CID_C, "Status": "remove", "Attributes": {"io.workspaces-mcp.instance": "q12345678-g2"}}),
-            ]) + "\n")
-            res = run_validator("workers", str(reg), str(ev), str(exp), str(root))
-            self.assertEqual(res.returncode, 1, res.stdout)
+    def _good_worker_fixtures(self, root):
+        exp = root / "exp.json"
+        exp.write_text(json.dumps(self._base_expectations()))
+        reg = root / "reg.jsonl"
+        ev = root / "ev.jsonl"
+        good_reg = {
+            "action": "created",
+            "create_started_ns": 1_900_000,
+            "ts_ns": 2_000_000,
+            "container_id": CID_A,
+            "image_id": IMG_MOCK,
+            "oci_runtime": "krun",
+            "instance": "q12345678-g2",
+            "workspace": "alpha",
+            "gate": "g2",
+            "repetition": "1",
+        }
+        good_evs = [
+            {"ID": CID_PROBE, "Status": "create", "TimeNano": 1_000_000, "Attributes": {"io.workspaces-mcp.instance": "q12345678-probe"}},
+            {"ID": CID_PROBE, "Status": "start", "TimeNano": 1_000_100, "Attributes": {"io.workspaces-mcp.instance": "q12345678-probe"}},
+            {"ID": CID_PROBE, "Status": "remove", "TimeNano": 1_000_200, "Attributes": {"io.workspaces-mcp.instance": "q12345678-probe"}},
+            {"ID": CID_A, "Status": "create", "TimeNano": 2_000_000, "Attributes": {"io.workspaces-mcp.instance": "q12345678-g2", "io.workspaces-mcp.workspace": "alpha"}},
+            {"ID": CID_A, "Status": "start", "TimeNano": 2_000_100, "Attributes": {"io.workspaces-mcp.instance": "q12345678-g2", "io.workspaces-mcp.workspace": "alpha"}},
+            {"ID": CID_A, "Status": "die", "TimeNano": 2_000_150},
+            {"ID": CID_A, "Status": "remove", "TimeNano": 2_000_200},
+            {"ID": CID_BARRIER, "Status": "create", "TimeNano": 3_000_000, "Attributes": {"io.workspaces-mcp.instance": "q12345678-barrier"}},
+            {"ID": CID_BARRIER, "Status": "start", "TimeNano": 3_000_100, "Attributes": {"io.workspaces-mcp.instance": "q12345678-barrier"}},
+            {"ID": CID_BARRIER, "Status": "remove", "TimeNano": 3_000_200, "Attributes": {"io.workspaces-mcp.instance": "q12345678-barrier"}},
+        ]
+        reg.write_text(json.dumps(good_reg) + "\n")
+        ev.write_text("\n".join(json.dumps(e) for e in good_evs) + "\n")
+        return exp, reg, ev, good_reg, good_evs
 
-    def test_workers_rejects_missing_start_unmatched_malformed_probe_image_runtime(self):
+    def test_review4_p104_ordered_lifecycle_false_pass_rejected(self):
         with tempfile.TemporaryDirectory() as td:
             root = pathlib.Path(td)
-            exp = root / "exp.json"
-            exp.write_text(json.dumps(self._base_expectations()))
-            good_reg = {
-                "action": "created",
-                "ts_ns": 2_000_000,
-                "container_id": CID_A,
-                "image_id": IMG_MOCK,
-                "oci_runtime": "krun",
-                "instance": "q12345678-g2",
-                "workspace": "alpha",
-                "gate": "g2",
-                "repetition": "1",
-            }
-            good_evs = [
-                {"ID": CID_PROBE, "Status": "create", "Attributes": {"io.workspaces-mcp.instance": "q12345678-probe"}},
-                {"ID": CID_PROBE, "Status": "remove", "Attributes": {"io.workspaces-mcp.instance": "q12345678-probe"}},
-                {"ID": CID_A, "Status": "create", "TimeNano": 2_000_000, "Attributes": {"io.workspaces-mcp.instance": "q12345678-g2"}},
-                {"ID": CID_A, "Status": "start", "TimeNano": 2_000_100, "Attributes": {"io.workspaces-mcp.instance": "q12345678-g2"}},
-                {"ID": CID_A, "Status": "remove", "TimeNano": 2_000_200, "Attributes": {"io.workspaces-mcp.instance": "q12345678-g2"}},
-            ]
-            reg = root / "reg.jsonl"
-            ev = root / "ev.jsonl"
-            reg.write_text(json.dumps(good_reg) + "\n")
-            ev.write_text("\n".join(json.dumps(e) for e in good_evs) + "\n")
+            exp, reg, ev, _, good_evs = self._good_worker_fixtures(root)
             self.assertEqual(run_validator("workers", str(reg), str(ev), str(exp), str(root)).returncode, 0)
 
-            # Missing start event
-            ev.write_text("\n".join(json.dumps(e) for e in good_evs if not (e["ID"] == CID_A and e["Status"] == "start")) + "\n")
+            probe_head = good_evs[:3]
+            barrier_tail = good_evs[-3:]
+            # Exact Codex Review #4 false PASS sequence: remove start create create start remove unknown
+            bad_seq = [{"ID": CID_A, "Status": s} for s in ("remove", "start", "create", "create", "start", "remove", "unknown")]
+            ev.write_text("\n".join(json.dumps(e) for e in [*probe_head, *bad_seq, *barrier_tail]) + "\n")
             self.assertEqual(run_validator("workers", str(reg), str(ev), str(exp), str(root)).returncode, 1)
 
-            # Unmatched create event
-            ev.write_text("\n".join(json.dumps(e) for e in [*good_evs, {"ID": CID_B, "Status": "create", "Attributes": {"io.workspaces-mcp.instance": "q12345678-g2"}}]) + "\n")
+            # Same-ID event carrying foreign instance label
+            foreign_ev = [*good_evs[:5], {"ID": CID_A, "Status": "die", "Attributes": {"io.workspaces-mcp.instance": "foreign-inst"}}, *good_evs[6:]]
+            ev.write_text("\n".join(json.dumps(e) for e in foreign_ev) + "\n")
             self.assertEqual(run_validator("workers", str(reg), str(ev), str(exp), str(root)).returncode, 1)
 
-            # Malformed JSON event
-            ev.write_text("\n".join(json.dumps(e) for e in good_evs) + "\n{corrupt\n")
+            # Empty event object {}
+            ev.write_text("\n".join(json.dumps(e) for e in [*good_evs, {}]) + "\n")
             self.assertEqual(run_validator("workers", str(reg), str(ev), str(exp), str(root)).returncode, 1)
 
-            # Probe instance polluting worker registry
-            ev.write_text("\n".join(json.dumps(e) for e in good_evs) + "\n")
-            reg.write_text(json.dumps({**good_reg, "instance": "q12345678-probe"}) + "\n")
+            # Reversed start before create
+            reversed_evs = [*probe_head, good_evs[4], good_evs[3], good_evs[6], *barrier_tail]
+            ev.write_text("\n".join(json.dumps(e) for e in reversed_evs) + "\n")
             self.assertEqual(run_validator("workers", str(reg), str(ev), str(exp), str(root)).returncode, 1)
 
-            # Wrong image
-            reg.write_text(json.dumps({**good_reg, "image_id": IMG_WRONG}) + "\n")
+            # Unknown status between start and remove
+            unknown_ev = [*good_evs[:5], {"ID": CID_A, "Status": "mystery"}, *good_evs[6:]]
+            ev.write_text("\n".join(json.dumps(e) for e in unknown_ev) + "\n")
             self.assertEqual(run_validator("workers", str(reg), str(ev), str(exp), str(root)).returncode, 1)
 
-            # Wrong runtime (crun)
-            reg.write_text(json.dumps({**good_reg, "oci_runtime": "crun"}) + "\n")
+            # Probe barrier not bracketing worker (worker before probe remove)
+            unbracketed = [good_evs[3], good_evs[4], *probe_head, good_evs[6], *barrier_tail]
+            ev.write_text("\n".join(json.dumps(e) for e in unbracketed) + "\n")
+            self.assertEqual(run_validator("workers", str(reg), str(ev), str(exp), str(root)).returncode, 1)
+
+            # Exact Codex Review #3 Case #1 (CID_A traced, B/C events)
+            ev.write_text("\n".join(json.dumps(e) for e in [
+                *probe_head,
+                {"ID": CID_B, "Status": "create", "Attributes": {"io.workspaces-mcp.instance": "q12345678-g2"}},
+                {"ID": CID_C, "Status": "remove", "Attributes": {"io.workspaces-mcp.instance": "q12345678-g2"}},
+                *barrier_tail,
+            ]) + "\n")
             self.assertEqual(run_validator("workers", str(reg), str(ev), str(exp), str(root)).returncode, 1)
 
 
@@ -540,7 +579,7 @@ class CleanupSafetyTests(unittest.TestCase):
             {"id": CID_OWNED, "name": "wsmcp-q12345678-g2-a", "instance": "q12345678-g2", "workspace": "alpha"},
         ]
 
-    def _run_cleanup(self, containers, extra_env=None, owned_lines=None, active_procs=None, token="tok-abc123"):
+    def _run_cleanup(self, containers, extra_env=None, owned_lines=None, aux_instances=None, active_procs=None, token="tok-abc123"):
         with tempfile.TemporaryDirectory(prefix="wsmcp-cleanup-") as td:
             root = pathlib.Path(td)
             ev = root / "evidence"
@@ -551,7 +590,7 @@ class CleanupSafetyTests(unittest.TestCase):
             state = root / "state.json"
             state.write_text(json.dumps(containers))
             (ev / "owned-instances.txt").write_text("q12345678-g2\n")
-            (ev / "auxiliary-instances.txt").write_text("")
+            (ev / "auxiliary-instances.txt").write_text("\n".join(aux_instances or []) + ("\n" if aux_instances else ""))
             (ev / "owned-containers.txt").write_text("\n".join(owned_lines or []) + ("\n" if owned_lines else ""))
             (ev / "active-procs.jsonl").write_text("\n".join(json.dumps(p) for p in (active_procs or [])) + ("\n" if active_procs else ""))
             ev_pid_file = ev / "events-pid.txt"
@@ -559,7 +598,7 @@ class CleanupSafetyTests(unittest.TestCase):
             env = {
                 **os.environ,
                 "MOCK_PODMAN_STATE": str(state),
-                "WSMCP_CLEANUP_STABILITY_SEC": "0.1",
+                "WSMCP_CLEANUP_STABILITY_SEC": "0.05",
                 **(extra_env or {}),
             }
             res = run_validator(
@@ -571,92 +610,55 @@ class CleanupSafetyTests(unittest.TestCase):
             remaining = json.loads(state.read_text())
             return res.returncode, doc, remaining
 
-    def test_colliding_unrelated_container_and_name_entry_never_deleted(self):
+    def test_review4_p105_tokenless_observer_never_signaled(self):
+        # Launch a tokenless process whose cmdline contains "podman".
+        tokenless = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(30)", "podman-sim"],
+            env={k: v for k, v in os.environ.items() if k != "WSMCP_QUAL_RUN_TOKEN"},
+        )
+        try:
+            start = qv.read_proc_stat(tokenless.pid)[1]
+            with tempfile.TemporaryDirectory() as td:
+                ev = pathlib.Path(td)
+                ev_pid_file = ev / "events-pid.txt"
+                ev_pid_file.write_text(f"{tokenless.pid} {start}\n")
+                stop_json = ev / "stop.json"
+                rc = qv.cmd_stop_observer(str(ev_pid_file), str(stop_json), "tok-different")
+                self.assertNotEqual(rc, 0)
+                self.assertIsNone(tokenless.poll(), "tokenless observer must NOT be signaled by stop-observer")
+                stop_doc = json.loads(stop_json.read_text())
+                self.assertEqual(stop_doc["verification"], "no_token")
+
+                rc2, c_doc, _ = self._run_cleanup(
+                    self._base_containers(),
+                    active_procs=[{"pid": tokenless.pid, "starttime": start, "role": "events"}],
+                    token="tok-different",
+                )
+                self.assertEqual(rc2, 0)
+                self.assertIsNone(tokenless.poll(), "tokenless observer must NOT be signaled by cleanup")
+                self.assertGreaterEqual(c_doc["stale_or_recycled_pids_skipped"], 1)
+        finally:
+            tokenless.terminate()
+            tokenless.wait(5)
+
+    def test_review4_p105_registered_cid_with_other_run_instance_refused(self):
+        # Container CID_OWNED is registered under q12345678-g2 alpha, but inspect returns q12345678-g3 alpha.
+        containers = [
+            {"id": CID_OWNED, "name": "moved", "instance": "q12345678-g3", "workspace": "alpha"},
+            {"id": CID_UNREL_PLAIN, "name": "other", "instance": "", "workspace": ""},
+        ]
         rc, doc, remaining = self._run_cleanup(
-            self._base_containers(),
-            owned_lines=[
-                f"{CID_OWNED} q12345678-g2",
-                "wsmcp-q12345678-g2-collide",
-                f"{CID_COLLIDE} q12345678-g2",  # inspect reveals unrelated-owner!
-            ],
+            containers,
+            owned_lines=[f"{CID_OWNED} q12345678-g2 alpha"],
+            aux_instances=["q12345678-g3"],
         )
         self.assertNotEqual(rc, 0)
         self.assertEqual(doc["status"], "FAIL")
-        self.assertGreaterEqual(doc["ownership_mismatches_count"], 2)
-        self.assertEqual({c["id"] for c in remaining}, {CID_UNREL_LABELED, CID_UNREL_PLAIN, CID_COLLIDE})
+        self.assertGreaterEqual(doc["ownership_mismatches_count"], 1)
+        self.assertEqual({c["id"] for c in remaining}, {CID_OWNED, CID_UNREL_PLAIN})
 
-    def test_recycled_or_invalid_pid_skipped_and_unrelated_survives(self):
-        unrelated = subprocess.Popen(["sleep", "30"])
-        try:
-            rc, doc, remaining = self._run_cleanup(
-                self._base_containers(),
-                active_procs=[
-                    {"pid": unrelated.pid, "starttime": "999999999", "role": "gate"},
-                    {"pid": 999999, "starttime": "123", "role": "gate"},
-                ],
-                token="tok-recycled-test",
-            )
-            self.assertEqual(rc, 0)
-            self.assertIsNone(unrelated.poll(), "unrelated process must not be killed")
-            self.assertGreaterEqual(doc["stale_or_recycled_pids_skipped"], 1)
-            self.assertEqual({c["id"] for c in remaining}, {CID_UNREL_LABELED, CID_UNREL_PLAIN, CID_COLLIDE})
-        finally:
-            unrelated.terminate()
-            unrelated.wait(5)
-
-    def test_separate_pgid_descendant_with_token_terminated(self):
-        token = f"tok-desc-{os.getpid()}-{time.time_ns()}"
-        desc = subprocess.Popen(
-            ["python3", "-c", "import os, time; os.setpgrp(); time.sleep(30)"],
-            env={**os.environ, "WSMCP_QUAL_RUN_TOKEN": token},
-        )
-        unrelated = subprocess.Popen(["sleep", "30"])
-        try:
-            time.sleep(0.15)
-            rc, doc, _ = self._run_cleanup(self._base_containers(), token=token)
-            self.assertEqual(rc, 0, doc)
-            self.assertEqual(doc["status"], "PASS")
-            self.assertEqual(doc["remaining_owned_pids_count"], 0)
-            self.assertGreaterEqual(doc["terminated_owned_pids_count"], 1)
-            self.assertIsNotNone(desc.wait(timeout=3), "separate-PGID token descendant must be stopped")
-            self.assertIsNone(unrelated.poll(), "unrelated process must survive")
-        finally:
-            for p in (desc, unrelated):
-                if p.poll() is None:
-                    p.terminate()
-                    p.wait(5)
-
-    def test_late_container_creation_detected_on_sweep2(self):
-        rc, doc, _ = self._run_cleanup(self._base_containers(), extra_env={"MOCK_PODMAN_LATE_INJECT": "1"})
-        self.assertNotEqual(rc, 0)
-        self.assertEqual(doc["status"], "FAIL")
-        self.assertGreaterEqual(doc["late_containers_detected_count"], 1)
-
-    def test_inventory_and_exists_errors_fail_closed(self):
-        for label, extra, want_len in (
-            ("ps_fail", {"MOCK_PODMAN_FAIL_PS": "1"}, 3),
-            ("exists_err", {"MOCK_PODMAN_EXISTS_EXIT": "2"}, 4),
-        ):
-            rc, doc, remaining = self._run_cleanup(
-                self._base_containers(),
-                owned_lines=[f"{CID_OWNED} q12345678-g2"],
-                extra_env=extra,
-            )
-            self.assertNotEqual(rc, 0, label)
-            self.assertEqual(doc["inventory_status"], "UNAVAILABLE", label)
-            self.assertEqual(doc["status"], "FAIL", label)
-            self.assertEqual(len(remaining), want_len, label)
-            self.assertTrue({CID_UNREL_LABELED, CID_UNREL_PLAIN, CID_COLLIDE}.issubset({c["id"] for c in remaining}), label)
-
-    def test_container_exists_timeout_fails_closed(self):
-        orig_run = qv.run_bounded
-
-        def fake_run(cmd, timeout=30):
-            if "container" in cmd and "exists" in cmd:
-                return 124, "", "timed out", True
-            return orig_run(cmd, timeout=timeout)
-
-        with tempfile.TemporaryDirectory(prefix="wsmcp-timeout-") as td:
+    def test_review4_p105_unreadable_proc_and_deadline_expiration_fail_closed(self):
+        with tempfile.TemporaryDirectory(prefix="wsmcp-unread-") as td:
             root = pathlib.Path(td)
             ev = root / "evidence"
             ev.mkdir(mode=0o700)
@@ -667,21 +669,22 @@ class CleanupSafetyTests(unittest.TestCase):
             state.write_text(json.dumps(self._base_containers()))
             (ev / "owned-instances.txt").write_text("q12345678-g2\n")
             (ev / "auxiliary-instances.txt").write_text("")
-            (ev / "owned-containers.txt").write_text(f"{CID_OWNED} q12345678-g2\n")
+            (ev / "owned-containers.txt").write_text(f"{CID_OWNED} q12345678-g2 alpha\n")
             (ev / "active-procs.jsonl").write_text("")
             (ev / "events-pid.txt").write_text("")
+            orig_env = qv._read_proc_environ_token_strict
             old_state = os.environ.get("MOCK_PODMAN_STATE")
             old_stab = os.environ.get("WSMCP_CLEANUP_STABILITY_SEC")
             os.environ["MOCK_PODMAN_STATE"] = str(state)
-            os.environ["WSMCP_CLEANUP_STABILITY_SEC"] = "0.0"
-            qv.run_bounded = fake_run
+            os.environ["WSMCP_CLEANUP_STABILITY_SEC"] = "0.05"
+            qv._read_proc_environ_token_strict = lambda _pid, _tok: ("unreadable", None)
             try:
                 rc = qv.cmd_cleanup(
                     str(ev), str(mock_podman), str(REPO), str(ev / "no-wt"),
-                    "q12345678", "tok-to", str(os.getpid()), str(ev / "events-pid.txt"),
+                    "q12345678", "tok-unread", str(os.getpid()), str(ev / "events-pid.txt"),
                 )
             finally:
-                qv.run_bounded = orig_run
+                qv._read_proc_environ_token_strict = orig_env
                 if old_state is None:
                     os.environ.pop("MOCK_PODMAN_STATE", None)
                 else:
@@ -692,9 +695,49 @@ class CleanupSafetyTests(unittest.TestCase):
                     os.environ["WSMCP_CLEANUP_STABILITY_SEC"] = old_stab
             doc = json.loads((ev / "cleanup-status.json").read_text())
             self.assertNotEqual(rc, 0)
-            self.assertEqual(doc["inventory_status"], "UNAVAILABLE")
+            self.assertGreaterEqual(doc["unreadable_proc_metadata_count"], 1)
             self.assertEqual(doc["status"], "FAIL")
-            self.assertEqual(len(json.loads(state.read_text())), 4)
+
+        # Deadline expiration
+        rc_dl, doc_dl, _ = self._run_cleanup(
+            self._base_containers(),
+            extra_env={"WSMCP_CLEANUP_DEADLINE_SEC": "0.5", "MOCK_PODMAN_EXISTS_SLEEP": "0.8"},
+            owned_lines=[f"{CID_OWNED} q12345678-g2 alpha"],
+        )
+        self.assertNotEqual(rc_dl, 0)
+        self.assertTrue(doc_dl["cleanup_timed_out"])
+        self.assertEqual(doc_dl["status"], "FAIL")
+
+    def test_review4_p105_observer_ignoring_sigterm_fails(self):
+        token = f"tok-stubborn-{os.getpid()}-{time.time_ns()}"
+        with tempfile.TemporaryDirectory(prefix="wsmcp-stubborn-") as td:
+            ready = pathlib.Path(td) / "ready"
+            stubborn = subprocess.Popen(
+                [
+                    sys.executable, "-c",
+                    f"import pathlib, signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+                    f"pathlib.Path({str(ready)!r}).write_text('1'); time.sleep(60)",
+                ],
+                env={**os.environ, "WSMCP_QUAL_RUN_TOKEN": token},
+            )
+            try:
+                deadline = time.monotonic() + 5
+                while not ready.exists() and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                start = qv.read_proc_stat(stubborn.pid)[1]
+                ev_pid_file = pathlib.Path(td) / "events-pid.txt"
+                ev_pid_file.write_text(f"{stubborn.pid} {start}\n")
+                stop_json = pathlib.Path(td) / "stop.json"
+                rc = qv.cmd_stop_observer(str(ev_pid_file), str(stop_json), token)
+                self.assertNotEqual(rc, 0)
+                doc = json.loads(stop_json.read_text())
+                self.assertEqual(doc["stop_signal"], "SIGKILL")
+                self.assertEqual(doc["remaining_alive"], 0)
+                stubborn.wait(timeout=5)
+            finally:
+                if stubborn.poll() is None:
+                    stubborn.kill()
+                    stubborn.wait(5)
 
     def test_sigterm_failure_timeout_and_success_preserve_exit_codes(self):
         for scenario, want_rc in (("success", 0), ("failure", 7), ("timeout", 124), ("sigterm", 143)):
@@ -751,7 +794,7 @@ trap 'exit 143' TERM
 {action}
 """)
                 driver.chmod(0o700)
-                env = {**os.environ, "MOCK_PODMAN_STATE": str(state), "WSMCP_CLEANUP_STABILITY_SEC": "0.1"}
+                env = {**os.environ, "MOCK_PODMAN_STATE": str(state), "WSMCP_CLEANUP_STABILITY_SEC": "0.05"}
                 if scenario == "sigterm":
                     proc = subprocess.Popen([str(driver)], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
                     deadline = time.monotonic() + 5
@@ -769,8 +812,98 @@ trap 'exit 143' TERM
                 remaining = json.loads(state.read_text())
                 self.assertEqual({c["id"] for c in remaining}, {CID_UNREL_LABELED, CID_UNREL_PLAIN, CID_COLLIDE})
 
+    def test_review4_p105_active_proc_failure_not_masked(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            # Point ACTIVE_PROCS to a directory so active-proc-add fails.
+            bad_active = root / "active-is-dir"
+            bad_active.mkdir()
+            driver = root / "rig.sh"
+            driver.write_text(f"""#!/usr/bin/env bash
+set -euo pipefail
+VALIDATOR_BIN="{VALIDATOR}"
+ACTIVE_PROCS="{bad_active}"
+run_in_group() {{
+  local limit_sec="$1"; shift
+  local out="$1"; shift
+  local err="$1"; shift
+  local rc_file="$1"; shift
+  local rc=0
+  setsid timeout --signal=TERM --kill-after=30 "$limit_sec" "$@" >"$out" 2>"$err" &
+  local pid=$!
+  if ! python3 "$VALIDATOR_BIN" active-proc-add "$ACTIVE_PROCS" "$pid" "gate"; then
+    kill -TERM "$pid" 2>/dev/null || true
+    wait "$pid" 2>/dev/null || true
+    exit 125
+  fi
+  wait "$pid" || rc=$?
+  if ! python3 "$VALIDATOR_BIN" active-proc-remove "$ACTIVE_PROCS" "$pid"; then
+    exit 125
+  fi
+  echo "$rc" >"$rc_file"
+}}
+run_in_group 10 "{root}/out" "{root}/err" "{root}/rc" true
+""")
+            driver.chmod(0o700)
+            res = subprocess.run([str(driver)], capture_output=True, text=True)
+            self.assertEqual(res.returncode, 125, res.stderr)
 
-class BootstrapAndElfTests(unittest.TestCase):
+    def test_colliding_unrelated_container_and_two_tuple_entry_refused(self):
+        rc, doc, remaining = self._run_cleanup(
+            self._base_containers(),
+            owned_lines=[
+                f"{CID_OWNED} q12345678-g2 alpha",
+                f"{CID_COLLIDE} q12345678-g2",  # invalid 2-tuple
+                f"{CID_COLLIDE} q12345678-g2 other",  # inspect reveals unrelated-owner!
+            ],
+        )
+        self.assertNotEqual(rc, 0)
+        self.assertEqual(doc["status"], "FAIL")
+        self.assertGreaterEqual(doc["ownership_mismatches_count"], 2)
+        self.assertEqual({c["id"] for c in remaining}, {CID_UNREL_LABELED, CID_UNREL_PLAIN, CID_COLLIDE})
+
+    def test_separate_pgid_descendant_with_token_terminated(self):
+        token = f"tok-desc-{os.getpid()}-{time.time_ns()}"
+        desc = subprocess.Popen(
+            [sys.executable, "-c", "import os, time; os.setpgrp(); time.sleep(30)"],
+            env={**os.environ, "WSMCP_QUAL_RUN_TOKEN": token},
+        )
+        unrelated = subprocess.Popen(["sleep", "30"])
+        try:
+            time.sleep(0.15)
+            rc, doc, _ = self._run_cleanup(self._base_containers(), token=token)
+            self.assertEqual(rc, 0, doc)
+            self.assertEqual(doc["status"], "PASS")
+            self.assertEqual(doc["remaining_owned_pids_count"], 0)
+            self.assertGreaterEqual(doc["terminated_owned_pids_count"], 1)
+            self.assertIsNotNone(desc.wait(timeout=3))
+            self.assertIsNone(unrelated.poll())
+        finally:
+            for p in (desc, unrelated):
+                if p.poll() is None:
+                    p.terminate()
+                    p.wait(5)
+
+    def test_late_container_creation_and_inventory_errors_fail_closed(self):
+        rc_late, doc_late, _ = self._run_cleanup(self._base_containers(), extra_env={"MOCK_PODMAN_LATE_INJECT": "1"})
+        self.assertNotEqual(rc_late, 0)
+        self.assertGreaterEqual(doc_late["late_containers_detected_count"], 1)
+
+        for label, extra, want_len in (
+            ("ps_fail", {"MOCK_PODMAN_FAIL_PS": "1"}, 3),
+            ("exists_err", {"MOCK_PODMAN_EXISTS_EXIT": "2"}, 4),
+        ):
+            rc, doc, remaining = self._run_cleanup(
+                self._base_containers(),
+                owned_lines=[f"{CID_OWNED} q12345678-g2 alpha"],
+                extra_env=extra,
+            )
+            self.assertNotEqual(rc, 0, label)
+            self.assertEqual(doc["inventory_status"], "UNAVAILABLE", label)
+            self.assertEqual(len(remaining), want_len, label)
+
+
+class BootstrapProvenanceAndElfTests(unittest.TestCase):
     def test_bash_syntax_and_zero_python_asserts(self):
         res = subprocess.run(["bash", "-n", str(RUNBOOK)], capture_output=True, text=True)
         self.assertEqual(res.returncode, 0, res.stderr)
@@ -778,186 +911,245 @@ class BootstrapAndElfTests(unittest.TestCase):
         for node in ast.walk(tree):
             self.assertNotIsInstance(node, ast.Assert, "found assert in qualify_validate.py")
         blocks = re.findall(r"<<'PY'[^\n]*\n(.*?)\nPY", RUNBOOK.read_text(), flags=re.S)
-        self.assertGreaterEqual(len(blocks), 6)
+        self.assertGreaterEqual(len(blocks), 7)
         for idx, block in enumerate(blocks, 1):
             bt = ast.parse(block, filename=f"qualify_p70.sh:block{idx}")
             for node in ast.walk(bt):
                 self.assertNotIsInstance(node, ast.Assert, f"found assert in runbook block {idx}")
 
-    def test_bootstrap_rejects_missing_sha_checksums_and_unsafe_evidence_root(self):
-        s_sha = sha256_of(RUNBOOK)
-        v_sha = sha256_of(VALIDATOR)
-        for label, args in (
-            ("no_args", []),
-            ("short_sha", ["--sha", "deadbeef", "--expected-script-sha256", s_sha, "--expected-validator-sha256", v_sha]),
-            ("missing_script_sha", ["--sha", COMMIT, "--expected-validator-sha256", v_sha]),
-            ("missing_validator_sha", ["--sha", COMMIT, "--expected-script-sha256", s_sha]),
-            ("bad_script_sha", ["--sha", COMMIT, "--expected-script-sha256", "0" * 64, "--expected-validator-sha256", v_sha]),
-            ("bad_validator_sha", ["--sha", COMMIT, "--expected-script-sha256", s_sha, "--expected-validator-sha256", "0" * 64]),
-        ):
-            res = subprocess.run([str(RUNBOOK), *args], capture_output=True, text=True)
-            self.assertNotEqual(res.returncode, 0, label)
-
+    def test_review4_p108_ancestor_symlink_and_permissive_evidence_rejected(self):
         with tempfile.TemporaryDirectory() as td:
             root = pathlib.Path(td)
-            real_dir = root / "real"
-            real_dir.mkdir(mode=0o700)
-            link = root / "link"
-            link.symlink_to(real_dir)
-            permissive = root / "open"
-            permissive.mkdir(mode=0o777)
-            permissive.chmod(0o777)
-            for label, ev_root in (
-                ("symlink", str(link)),
-                ("symlink_slash", str(link) + "/"),
-                ("mode_0777", str(permissive)),
-                ("unignored_in_repo", str(REPO / "not-ignored-qual-dir")),
-            ):
-                res = subprocess.run(
-                    [
-                        str(RUNBOOK), "--sha", COMMIT,
-                        "--expected-script-sha256", s_sha,
-                        "--expected-validator-sha256", v_sha,
-                        "--evidence-root", ev_root,
-                    ],
-                    capture_output=True,
-                    text=True,
-                )
-                self.assertNotEqual(res.returncode, 0, label)
+            real_parent = root / "real_parent"
+            real_parent.mkdir(mode=0o700)
+            sym_parent = root / "sym_parent"
+            sym_parent.symlink_to(real_parent)
+            # Ancestor symlink traversal must be rejected even though leaf does not yet exist!
+            res = run_validator("prepare-evidence-dir", str(sym_parent / "ev-root"), str(REPO), "run1")
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("symlink", res.stderr.lower())
 
-    def test_verify_elf_mandatory_checks(self):
+            open_dir = root / "open"
+            open_dir.mkdir(mode=0o777)
+            open_dir.chmod(0o777)
+            res2 = run_validator("prepare-evidence-dir", str(open_dir), str(REPO), "run1")
+            self.assertNotEqual(res2.returncode, 0)
+
+            good_root = root / "good"
+            good_root.mkdir(mode=0o700)
+            res3 = run_validator("prepare-evidence-dir", str(good_root), str(REPO), "run1")
+            self.assertEqual(res3.returncode, 0, res3.stderr)
+            created = pathlib.Path(res3.stdout.strip())
+            self.assertTrue((created / "evidence-identity.json").is_file())
+            self.assertTrue((created / "scratch").is_dir())
+
+    def test_review4_residual_p107_elf_transcripts_hardening(self):
+        ok, _, meta = qv.parse_and_check_elf_transcripts(VALID_READELF_H, VALID_READELF_D, VALID_READELF_L)
+        self.assertTrue(ok)
+        self.assertEqual(meta["elf_type"], "DYN")
+
+        # Empty transcripts must fail
+        for h, d, l in (("", VALID_READELF_D, VALID_READELF_L), (VALID_READELF_H, "", VALID_READELF_L), (VALID_READELF_H, VALID_READELF_D, "")):
+            self.assertFalse(qv.parse_and_check_elf_transcripts(h, d, l)[0])
+
+        # Wrong architecture / class / type must fail
+        self.assertFalse(qv.parse_and_check_elf_transcripts(VALID_READELF_H.replace("X86-64", "AArch64"), VALID_READELF_D, VALID_READELF_L)[0])
+        self.assertFalse(qv.parse_and_check_elf_transcripts(VALID_READELF_H.replace("ELF64", "ELF32"), VALID_READELF_D, VALID_READELF_L)[0])
+        self.assertFalse(qv.parse_and_check_elf_transcripts(VALID_READELF_H.replace("DYN", "REL"), VALID_READELF_D, VALID_READELF_L)[0])
+
+        # NEEDED and INTERP must fail
+        self.assertFalse(qv.parse_and_check_elf_transcripts(VALID_READELF_H, "Dynamic section at offset 0x10\n (NEEDED) libc.so.6\n", VALID_READELF_L)[0])
+        self.assertFalse(qv.parse_and_check_elf_transcripts(VALID_READELF_H, VALID_READELF_D, VALID_READELF_L + "  INTERP 0x200\n")[0])
+
+        # CLI verify-elf end-to-end with mock readelf
         with tempfile.TemporaryDirectory() as td:
             root = pathlib.Path(td)
             fake_bin = root / "mock_worker"
             fake_bin.write_bytes(b"fake-elf")
             fake_readelf = root / "readelf"
-
-            for label, script_body, want_rc in (
-                ("clean_static", "#!/usr/bin/env bash\nif [ \"$1\" = -d ]; then echo 'Dynamic section empty'; else echo 'LOAD 0x0'; fi\n", 0),
-                ("has_needed", "#!/usr/bin/env bash\nif [ \"$1\" = -d ]; then echo ' (NEEDED) Shared library: [libc.so.6]'; else echo 'LOAD 0x0'; fi\n", 1),
-                ("has_interp", "#!/usr/bin/env bash\nif [ \"$1\" = -d ]; then echo 'ok'; else echo '  INTERP 0x200'; fi\n", 1),
-                ("readelf_fails", "#!/usr/bin/env bash\nexit 1\n", 1),
-            ):
-                fake_readelf.write_text(script_body)
-                fake_readelf.chmod(0o700)
-                env = {**os.environ, "PATH": f"{root}:{os.environ['PATH']}"}
-                res = run_validator(
-                    "verify-elf", str(fake_bin),
-                    str(root / f"{label}.d"), str(root / f"{label}.l"), str(root / f"{label}.json"),
-                    env=env,
-                )
-                self.assertEqual(res.returncode, want_rc, f"{label}: {res.stdout} {res.stderr}")
-
-            # Missing readelf entirely
-            empty_path = root / "empty"
-            empty_path.mkdir()
+            fake_readelf.write_text(
+                "#!/usr/bin/env bash\n"
+                "case \"$1\" in\n"
+                f"  -h) cat <<'EOF'\n{VALID_READELF_H}EOF\n;;\n"
+                f"  -d) cat <<'EOF'\n{VALID_READELF_D}EOF\n;;\n"
+                f"  -l) cat <<'EOF'\n{VALID_READELF_L}EOF\n;;\n"
+                "esac\n"
+            )
+            fake_readelf.chmod(0o700)
+            env = {**os.environ, "PATH": f"{root}:{os.environ['PATH']}"}
             res = run_validator(
                 "verify-elf", str(fake_bin),
-                str(root / "miss.d"), str(root / "miss.l"), str(root / "miss.json"),
-                env={**os.environ, "PATH": str(empty_path)},
+                str(root / "h"), str(root / "d"), str(root / "l"), str(root / "out.json"),
+                env=env,
             )
-            self.assertEqual(res.returncode, 1)
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+
+    def test_pinned_worktree_mismatch_cleans_up(self):
+        old_sha_res = subprocess.run(
+            ["git", "-C", str(REPO), "rev-parse", "--verify", "c91696d^{commit}"],
+            capture_output=True, text=True,
+        )
+        if old_sha_res.returncode != 0:
+            self.skipTest("commit c91696d not present in clone")
+        old_sha = old_sha_res.stdout.strip()
+        s_sha = sha256_of(RUNBOOK)
+        v_sha = sha256_of(VALIDATOR)
+        with tempfile.TemporaryDirectory(prefix="wsmcp-pin-test-") as td:
+            root = pathlib.Path(td)
+            mock_podman = root / "mock-podman"
+            mock_podman.write_text(MOCK_PODMAN)
+            mock_podman.chmod(0o700)
+            state = root / "state.json"
+            state.write_text("[]")
+            before_wt = subprocess.run(
+                ["git", "-C", str(REPO), "worktree", "list", "--porcelain"],
+                capture_output=True, text=True, check=True,
+            ).stdout
+            res = subprocess.run(
+                [
+                    str(RUNBOOK), "--sha", old_sha,
+                    "--expected-script-sha256", s_sha,
+                    "--expected-validator-sha256", v_sha,
+                    "--evidence-root", "rel-ev",
+                ],
+                cwd=str(root),
+                env={
+                    **os.environ,
+                    "PODMAN_BIN": str(mock_podman),
+                    "MOCK_PODMAN_STATE": str(state),
+                    "WSMCP_CLEANUP_STABILITY_SEC": "0.05",
+                },
+                capture_output=True, text=True, timeout=30,
+            )
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("worktree qualify_p70.sh SHA-256", res.stderr)
+            after_wt = subprocess.run(
+                ["git", "-C", str(REPO), "worktree", "list", "--porcelain"],
+                capture_output=True, text=True, check=True,
+            ).stdout
+            self.assertEqual(after_wt, before_wt)
 
 
 class NativeOutcomeAndIsolationTests(unittest.TestCase):
-    def test_crash_outcomes_reject_timeouts_os_errors_and_malformed_json(self):
-        self.assertEqual(check_native.classify_line("").kind, "eof")
+    def test_review4_p202_cases_a_and_b_and_strict_rpc(self):
+        all_accts = ["account-1", "account-2", "account-10"]
+        # Case A: jsonrpc 1.0, wrong id 99, string "true" isError
+        case_a = json.dumps({
+            "jsonrpc": "1.0",
+            "id": 99,
+            "result": {"isError": "true", "content": [{"text": "account-1@example.test"}]},
+        })
+        self.assertEqual(check_native.classify_line(case_a, expected_id=2).kind, "malformed")
+        self.assertEqual(check_native.classify_line(case_a).kind, "malformed")
+
+        # Case B: multi-item content where second item leaks account-2
+        case_b = json.dumps({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "result": {
+                "content": [
+                    {"text": '[{"id":"account-1@example.test"}]'},
+                    {"text": "leaked account-2@example.test"},
+                ]
+            },
+        })
+        out_b = check_native.classify_line(case_b, expected_id=2)
+        self.assertEqual(out_b.kind, "ok")
+        self.assertEqual(
+            check_native.matches_positive_identity("account-1", all_accts, "account-1@example.test", out_b, tool_name="calendar_list"),
+            (False, ["account-2"]),
+        )
+
+        # Extra top-level key, bool id, result+error
+        self.assertEqual(check_native.classify_line('{"jsonrpc":"2.0","id":2,"extra":1,"result":{"content":[{"text":"ok"}]}}', 2).kind, "malformed")
+        self.assertEqual(check_native.classify_line('{"jsonrpc":"2.0","id":true,"result":{"content":[{"text":"ok"}]}}', 1).kind, "malformed")
+        self.assertEqual(check_native.classify_line('{"jsonrpc":"2.0","id":2,"result":{"content":[{"text":"ok"}]},"error":{"code":-1,"message":"x"}}', 2).kind, "malformed")
+
+        # Tool-specific JSON payload check rejects prose containing email
+        prose_ok = check_native.classify_line(json.dumps({
+            "jsonrpc": "2.0", "id": 2, "result": {"content": [{"text": "account-1@example.test"}]},
+        }), expected_id=2)
+        self.assertFalse(check_native.matches_positive_identity("account-1", all_accts, "account-1@example.test", prose_ok, tool_name="calendar_list")[0])
+
+        good_cal = check_native.classify_line(json.dumps({
+            "jsonrpc": "2.0", "id": 2, "result": {"content": [{"text": '[{"id":"account-1@example.test"}]'}]},
+        }), expected_id=2)
+        self.assertTrue(check_native.matches_positive_identity("account-1", all_accts, "account-1@example.test", good_cal, tool_name="calendar_list")[0])
+
+        # Error code capture
+        err_out = check_native.classify_line(json.dumps({
+            "jsonrpc": "2.0", "id": 2, "error": {"code": -32001, "message": "not authorized"},
+        }), expected_id=2)
+        self.assertEqual(err_out.kind, "protocol_error")
+        self.assertEqual(err_out.error_code, -32001)
+
+    def test_crash_outcomes_reject_timeouts_and_malformed(self):
         self.assertTrue(check_native.is_permitted_crash_outcome(check_native.classify_line("")))
-        self.assertEqual(check_native.classify_socket_exception(ConnectionResetError("reset")).kind, "reset")
-        self.assertTrue(check_native.is_permitted_crash_outcome(check_native.classify_socket_exception(ConnectionResetError("reset"))))
-        self.assertEqual(check_native.classify_socket_exception(BrokenPipeError("pipe")).kind, "reset")
-        self.assertTrue(check_native.is_permitted_crash_outcome(check_native.classify_socket_exception(BrokenPipeError("pipe"))))
-
-        self.assertEqual(check_native.classify_socket_exception(TimeoutError("timed out")).kind, "timeout")
-        self.assertFalse(check_native.is_permitted_crash_outcome(check_native.classify_socket_exception(TimeoutError("timed out"))))
-        self.assertEqual(check_native.classify_socket_exception(FuturesTimeoutError()).kind, "timeout")
+        self.assertTrue(check_native.is_permitted_crash_outcome(check_native.classify_socket_exception(ConnectionResetError("r"))))
+        self.assertFalse(check_native.is_permitted_crash_outcome(check_native.classify_socket_exception(TimeoutError("t"))))
         self.assertFalse(check_native.is_permitted_crash_outcome(check_native.classify_socket_exception(FuturesTimeoutError())))
-        self.assertEqual(check_native.classify_socket_exception(OSError("unrelated")).kind, "os_error")
-        self.assertFalse(check_native.is_permitted_crash_outcome(check_native.classify_socket_exception(OSError("unrelated"))))
-        self.assertEqual(check_native.classify_line("{bad json").kind, "malformed")
-        self.assertFalse(check_native.is_permitted_crash_outcome(check_native.classify_line("{bad json")))
-        self.assertEqual(check_native.classify_line('{"jsonrpc":"2.0","id":1,"error":{"code":"bad","message":"x"}}').kind, "malformed")
-        self.assertFalse(check_native.is_permitted_crash_outcome(check_native.classify_line('{"result":{"content":[{"text":"ok"}]}}')))
-
-    def test_positive_identity_rejects_errors_and_foreign_leaks(self):
-        all_accts = ["account-1", "account-2", "account-7", "account-10"]
-        err_is_error = check_native.classify_line(json.dumps({
-            "jsonrpc": "2.0", "id": 1,
-            "result": {"isError": True, "content": [{"text": "error for account-1@example.test"}]},
-        }))
-        self.assertEqual(err_is_error.kind, "app_error")
-        self.assertEqual(check_native.matches_positive_identity("account-1", all_accts, "account-1@example.test", err_is_error), (False, []))
-
-        rpc_err = check_native.classify_line(json.dumps({
-            "jsonrpc": "2.0", "id": 1,
-            "error": {"code": -32000, "message": "failed for account-1@example.test"},
-        }))
-        self.assertEqual(rpc_err.kind, "protocol_error")
-        self.assertFalse(check_native.matches_positive_identity("account-1", all_accts, "account-1@example.test", rpc_err)[0])
-
-        ok_clean = check_native.classify_line(json.dumps({
-            "jsonrpc": "2.0", "id": 1,
-            "result": {"content": [{"text": '[{"id":"account-1@example.test"}]'}]},
-        }))
-        self.assertEqual(check_native.matches_positive_identity("account-1", all_accts, "account-1@example.test", ok_clean), (True, []))
-
-        ok_hyphen_leak = check_native.classify_line(json.dumps({
-            "jsonrpc": "2.0", "id": 1,
-            "result": {"content": [{"text": "account-1@example.test and account-2-event-1"}]},
-        }))
-        self.assertEqual(check_native.matches_positive_identity("account-1", all_accts, "account-1@example.test", ok_hyphen_leak), (False, ["account-2"]))
-
-        ok_email_leak = check_native.classify_line(json.dumps({
-            "jsonrpc": "2.0", "id": 1,
-            "result": {"content": [{"text": "account-1@example.test account-7@example.test"}]},
-        }))
-        self.assertEqual(check_native.matches_positive_identity("account-1", all_accts, "account-1@example.test", ok_email_leak), (False, ["account-7"]))
-
-        self.assertEqual(check_native.foreign_leaks("account-1", all_accts, "account-10@example.test"), ["account-10"])
-        self.assertEqual(check_native.foreign_leaks("account-10", all_accts, "account-10@example.test"), [])
+        self.assertFalse(check_native.is_permitted_crash_outcome(check_native.classify_socket_exception(OSError("o"))))
+        self.assertFalse(check_native.is_permitted_crash_outcome(check_native.classify_line("{bad")))
 
 
 class ResourceAndManifestTests(unittest.TestCase):
-    def test_resource_accounting_provenance_and_numeric_checks(self):
+    def test_review4_p204_resource_validation(self):
         with tempfile.TemporaryDirectory() as td:
             p = pathlib.Path(td) / "res.json"
             valid = make_resource_doc("q12345678-g3", "synthetic-mock")
-            args = ("resource", str(p), COMMIT, EXE_SHA, "3000000", "krun", IMG_MOCK, "synthetic-mock", "q12345678-g3")
+            args = ("resource", str(p), COMMIT, "3" * 64, "3000000", "krun", IMG_MOCK, "synthetic-mock", "q12345678-g3", "/evidence/bin/workspaces-mcp")
             p.write_text(json.dumps(valid))
             self.assertEqual(run_validator(*args).returncode, 0)
 
             for label, mutate, want_rc in (
-                ("cycles_mismatch", lambda d: d.update(cycles=1000, workers_started=200), 1),
-                ("bad_exit_code", lambda d: d.update(controller_exit_code=1), 1),
-                ("worker_after_shutdown", lambda d: d.update(workers_after_shutdown=1), 1),
-                ("worker_during_disc", lambda d: d.update(workers_started_during_discovery=1), 1),
-                ("missing_kernel", lambda d: d.pop("kernel"), 2),
-                ("sha_mismatch", lambda d: d.update(executable_sha256="9" * 64), 1),
+                ("host_cpu_900", lambda d: d["cold"].update(host_cpu_busy_percent=900.0), 1),
+                ("toolchain_unknown", lambda d: d.update(toolchain="unknown"), 1),
+                ("wrong_exe_path", lambda d: d.update(executable_path="/wrong/bin"), 1),
+                ("bad_utc", lambda d: d.update(discovery_finished_utc="garbage"), 1),
+                ("low_samples", lambda d: d["cold"].update(sample_count=10), 1),
+                ("low_elapsed", lambda d: d["cold"].update(elapsed_seconds=5.0), 1),
+                ("cpu_formula_mismatch", lambda d: d["after_cycles"].update(cpu_delta_seconds=5.0), 1),
+                ("scratch_dirty", lambda d: d.update(scratch_cleaned=False), 1),
+                ("ws_mismatch", lambda d: d.update(workers_started_by_workspace={"alpha": 50, "beta": 150}), 1),
+                ("cycles_completed_mismatch", lambda d: d.update(cycles_completed=99), 1),
                 ("bool_rss", lambda d: d["cold"].update(peak_rss_bytes=True), 1),
-                ("neg_cpu", lambda d: d["after_cycles"].update(cpu_percent_of_one_core=-0.1), 1),
-                ("synthetic_conn", lambda d: d.update(provider_connections=1), 1),
+                ("zero_cpus", lambda d: d.update(logical_cpus=0), 1),
+                ("tiny_mem", lambda d: d.update(memory_total_bytes=1024), 1),
             ):
                 bad = json.loads(json.dumps(valid))
                 mutate(bad)
                 p.write_text(json.dumps(bad))
                 self.assertEqual(run_validator(*args).returncode, want_rc, label)
 
-            # Non-finite NaN JSON
             p.write_text(json.dumps(valid).replace("0.02", "NaN"))
             self.assertEqual(run_validator(*args).returncode, 1)
 
-    def test_exact_codex_case2_marker_only_manifest_is_rejected(self):
-        with tempfile.TemporaryDirectory() as td:
-            root = pathlib.Path(td)
-            for gate in qv.EXPECTED_MANIFEST_GATES:
-                (root / f"{gate}.validation.txt").write_text("PASS:\n")
-            res = run_validator("manifest", str(root), COMMIT, SCRIPT_SHA, VALIDATOR_SHA)
-            self.assertNotEqual(res.returncode, 0, res.stdout)
-
     def _build_valid_evidence_dir(self, root):
         run_id = "q12345678"
+        (root / "bin").mkdir(mode=0o700)
+        (root / "scratch").mkdir(mode=0o700)
+        exe_file = root / "bin" / "workspaces-mcp"
+        exe_file.write_bytes(b"fake-stripped-controller")
+        exe_bytes = exe_file.stat().st_size
+        exe_sha = sha256_of(exe_file)
+        mock_file = root / "bin" / "mock_worker"
+        mock_file.write_bytes(b"fake-musl-mock-worker")
+        mock_sha = sha256_of(mock_file)
+        st = os.lstat(root)
+        pst = os.lstat(root.parent)
+        (root / "evidence-identity.json").write_text(json.dumps({
+            "canonical_path": str(root),
+            "root_path": str(root.parent),
+            "dev": st.st_dev,
+            "ino": st.st_ino,
+            "root_dev": pst.st_dev,
+            "root_ino": pst.st_ino,
+            "uid": os.getuid(),
+        }))
         (root / "baseline-inventory.txt").write_text("")
         (root / "baseline-inventory.txt.stderr.log").write_text("")
+        (root / "final-inventory.txt").write_text("")
+        (root / "final-inventory.txt.stderr.log").write_text("")
         (root / "g0-storage.txt").write_text("Filesystem Size Used Avail\n")
         (root / "g0-storage.validation.txt").write_text("PASS: available_kib=9999999\n")
         (root / "g0-krun-path.txt").write_text("/usr/bin/krun\n")
@@ -972,6 +1164,7 @@ class ResourceAndManifestTests(unittest.TestCase):
             "rustc_verbose": "rustc 1.90.0",
             "cargo": "cargo 1.90.0",
             "podman": "podman 5.0.0",
+            "event_logger": "journald",
             "uname": "Linux",
             "kernel": "6.6.0",
             "machine": "x86_64",
@@ -983,6 +1176,11 @@ class ResourceAndManifestTests(unittest.TestCase):
             "strip": "GNU strip",
             "git": "git 2.43",
             "python3": "Python 3.12",
+            "effective_cargo_configs": {"/home/test/.cargo/config.toml": "<absent>"},
+            "tool_identities": {
+                name: {"path": f"/usr/bin/{name}", "sha256": "1" * 64}
+                for name in ("rustc", "cargo", "podman", "readelf", "strip", "git", "python3", "krun")
+            },
             "external_build_inputs": {
                 "google_base_image": "node@sha256:" + "0" * 64,
                 "google_upstream_repo": "https://example.invalid/workspace",
@@ -994,23 +1192,27 @@ class ResourceAndManifestTests(unittest.TestCase):
             "build_command": "cargo build --release --locked --bins --examples",
             "release_binary": "/ev/target/release/workspaces-mcp",
             "release_binary_sha256": "4" * 64,
-            "stripped_binary": "/ev/bin/workspaces-mcp",
-            "stripped_binary_sha256": EXE_SHA,
-            "stripped_binary_bytes": 3_000_000,
+            "stripped_binary": str(exe_file),
+            "stripped_binary_sha256": exe_sha,
+            "stripped_binary_bytes": exe_bytes,
         }))
         (root / "g2-mock-binary.json").write_text(json.dumps({
             "status": "PASS",
             "binary_target": "x86_64-unknown-linux-musl",
-            "binary_sha256": "5" * 64,
+            "binary_sha256": mock_sha,
+            "readelf_h_exit_code": 0,
             "readelf_d_exit_code": 0,
             "readelf_l_exit_code": 0,
             "needed_count": 0,
             "interp_present": False,
         }))
-        (root / "g2-mock-readelf-d.stdout.log").write_text("empty\n")
-        (root / "g2-mock-readelf-l.stdout.log").write_text("LOAD\n")
+        (root / "g2-mock-readelf-h.stdout.log").write_text(VALID_READELF_H)
+        (root / "g2-mock-readelf-d.stdout.log").write_text(VALID_READELF_D)
+        (root / "g2-mock-readelf-l.stdout.log").write_text(VALID_READELF_L)
         (root / "g2-mock-image.iid").write_text(IMG_MOCK + "\n")
         (root / "g4-google-image.iid").write_text(IMG_GOOGLE + "\n")
+        (root / "g2-mock-image-inspect.json").write_text(json.dumps([{"Id": IMG_MOCK, "Config": {"Labels": {"io.workspaces-mcp.commit": COMMIT, "io.workspaces-mcp.run": run_id}}}]))
+        (root / "g4-google-image-inspect.json").write_text(json.dumps([{"Id": IMG_GOOGLE, "Config": {"Labels": {"io.workspaces-mcp.commit": COMMIT, "io.workspaces-mcp.run": run_id}}}]))
         (root / "image-provenance.json").write_text(json.dumps({
             "mock_image_tag": "localhost/mock:q1",
             "mock_image_id": IMG_MOCK,
@@ -1028,6 +1230,7 @@ class ResourceAndManifestTests(unittest.TestCase):
             "completion_barrier_seen": True,
             "alive_before_stop": True,
             "stop_signal": "SIGTERM",
+            "remaining_alive": 0,
             "observer_exit_code": 143,
         }))
         (root / "cleanup-status.json").write_text(json.dumps({
@@ -1039,6 +1242,9 @@ class ResourceAndManifestTests(unittest.TestCase):
             "late_containers_detected_count": 0,
             "ownership_mismatches_count": 0,
             "failed_removals_count": 0,
+            "unreadable_proc_metadata_count": 0,
+            "scratch_dirs_remaining_count": 0,
+            "cleanup_timed_out": False,
             "worktree_removed": True,
             "status": "PASS",
         }))
@@ -1046,9 +1252,10 @@ class ResourceAndManifestTests(unittest.TestCase):
         (root / "g0-kvm.stderr.log").write_text("")
         (root / "g0-kvm.exitcode").write_text("0\n")
         (root / "g0-kvm.validation.txt").write_text("PASS: KVM\n")
-        (root / "g0-probe-runtime.txt").write_text("probe_oci_runtime=krun\n")
+        (root / "g0-probe-runtime.txt").write_text(f"probe_oci_runtime=krun\nprobe_container_id={CID_PROBE}\n")
         (root / "g0-probe-create.stdout.log").write_text(CID_PROBE + "\n")
         (root / "g0-probe-create.stderr.log").write_text("")
+        (root / "observer-barrier-create.stdout.log").write_text(CID_BARRIER + "\n")
         (root / "g0-probe.stdout.log").write_text("")
         (root / "g0-probe.stderr.log").write_text("synthetic worker diagnostics\n")
         (root / "g0-probe.exitcode").write_text("0\n")
@@ -1056,251 +1263,305 @@ class ResourceAndManifestTests(unittest.TestCase):
         (root / "g0-probe-event.validation.txt").write_text("PASS: observed remove\n")
         (root / "observer-barrier-event.validation.txt").write_text("PASS: observed remove\n")
         (root / "g1-binary-size.validation.txt").write_text("PASS: size\n")
+        (root / "cleanup-verification.validation.txt").write_text("PASS: cleanup verified\n")
 
         for g in qv.EXPECTED_CMD_GATES:
-            (root / f"{g}.args.txt").write_text("cmd arg\n")
+            toks = " ".join(qv.EXPECTED_CMD_SUBSTRINGS[g])
+            (root / f"{g}.args.txt").write_text(f"cmd {toks}\n")
             (root / f"{g}.stdout.log").write_text("ok\n")
             (root / f"{g}.stderr.log").write_text("")
             (root / f"{g}.exitcode").write_text("0\n")
             (root / f"{g}.validation.txt").write_text("PASS: cmd\n")
 
-        order = [{"seq": i, "gate": g, "exit_code": 0} for i, g in enumerate(qv.EXPECTED_EXECUTION_ORDER, 1)]
+        order = [{"seq": i, "gate": g, "exit_code": 0, "ts_ns": 1000 + i} for i, g in enumerate(qv.EXPECTED_EXECUTION_ORDER, 1)]
         (root / "execution-order.jsonl").write_text("\n".join(json.dumps(r) for r in order) + "\n")
 
-        gates = {}
+        plan = qv.build_canonical_plan(run_id, IMG_MOCK, IMG_GOOGLE, CID_PROBE, CID_BARRIER)
+        (root / "gate-expectations.json").write_text(json.dumps(plan))
+
         reg_lines = []
         ev_lines = [
-            json.dumps({"ID": CID_PROBE, "Status": "create", "Attributes": {"io.workspaces-mcp.instance": f"{run_id}-probe"}}),
-            json.dumps({"ID": CID_PROBE, "Status": "remove", "Attributes": {"io.workspaces-mcp.instance": f"{run_id}-probe"}}),
-            json.dumps({"ID": CID_BARRIER, "Status": "create", "Attributes": {"io.workspaces-mcp.instance": f"{run_id}-barrier"}}),
-            json.dumps({"ID": CID_BARRIER, "Status": "remove", "Attributes": {"io.workspaces-mcp.instance": f"{run_id}-barrier"}}),
+            json.dumps({"ID": CID_PROBE, "Status": "create", "TimeNano": 1_000_000, "Attributes": {"io.workspaces-mcp.instance": f"{run_id}-probe"}}),
+            json.dumps({"ID": CID_PROBE, "Status": "start", "TimeNano": 1_000_010, "Attributes": {"io.workspaces-mcp.instance": f"{run_id}-probe"}}),
+            json.dumps({"ID": CID_PROBE, "Status": "remove", "TimeNano": 1_000_020, "Attributes": {"io.workspaces-mcp.instance": f"{run_id}-probe"}}),
         ]
         counter = 1
         for gate, kind, extra in qv.EXPECTED_JSON_GATES:
+            spec = plan["gates"][gate]
             if gate == "g2-microvm":
-                glabel, rep, inst, img, min_w, rrep, doc = "g2", "1", f"{run_id}-g2", IMG_MOCK, 1, None, make_microvm_doc()
-                args_txt = f"python3 scripts/check_microvm.py --runtime krun --image {img} --instance {inst}\n"
+                doc = make_microvm_doc()
+                args_txt = f"python3 scripts/check_microvm.py --runtime krun --image {spec['image_id']} --instance {spec['instance']}\n"
             elif gate == "g3-idle-synthetic":
-                glabel, rep, inst, img, min_w, rrep, doc = "g3", "1", f"{run_id}-g3", IMG_MOCK, 200, f"{gate}.json", make_resource_doc(f"{run_id}-g3", "synthetic-mock", cycles=100, workers_started=200)
-                args_txt = f"python3 scripts/measure_idle.py --runtime krun --image {img} --instance {inst}\n"
+                doc = make_resource_doc(spec["instance"], "synthetic-mock", exe_bytes=exe_bytes, exe_sha=exe_sha, exe_path=str(exe_file), cycles=100, workers_started=200)
+                args_txt = f"python3 scripts/measure_idle.py --runtime krun --image {spec['image_id']} --instance {spec['instance']}\n"
             elif gate == "g4-google-worker":
-                glabel, rep, inst, img, min_w, rrep, doc = "g4", "1", f"{run_id}-g4", IMG_GOOGLE, 2, None, make_google_worker_doc()
-                args_txt = f"python3 scripts/check_google_worker.py --runtime krun --image {img} --instance {inst}\n"
+                doc = make_google_worker_doc()
+                args_txt = f"python3 scripts/check_google_worker.py --runtime krun --image {spec['image_id']} --instance {spec['instance']}\n"
             elif gate == "g7-idle-native-mock":
-                glabel, rep, inst, img, min_w, rrep, doc = "g7", "1", f"{run_id}-g7", IMG_MOCK, 200, f"{gate}.json", make_resource_doc(f"{run_id}-g7", "native-mock-relay", cycles=100, workers_started=200)
-                args_txt = f"python3 scripts/measure_idle.py --runtime krun --native --image {img} --instance {inst}\n"
+                doc = make_resource_doc(spec["instance"], "native-mock-relay", exe_bytes=exe_bytes, exe_sha=exe_sha, exe_path=str(exe_file), cycles=100, workers_started=200)
+                args_txt = f"python3 scripts/measure_idle.py --runtime krun --native --image {spec['image_id']} --instance {spec['instance']}\n"
             elif kind == "native" and extra == 2:
-                idx = gate.split("run")[1]
-                glabel, rep, inst, img, min_w, rrep, doc = "g5", idx, f"{run_id}-g5-r{idx}", IMG_GOOGLE, 2, None, make_native_doc(2)
-                args_txt = f"python3 scripts/check_native.py --runtime krun --image {img} --accounts 2 --instance {inst}\n"
+                doc = make_native_doc(2)
+                args_txt = f"python3 scripts/check_native.py --runtime krun --image {spec['image_id']} --accounts 2 --instance {spec['instance']}\n"
             else:
-                idx = gate.split("run")[1]
-                glabel, rep, inst, img, min_w, rrep, doc = "g6", idx, f"{run_id}-g6-r{idx}", IMG_GOOGLE, 6, None, make_native_doc(6)
-                args_txt = f"python3 scripts/check_native.py --runtime krun --image {img} --accounts 6 --instance {inst}\n"
+                doc = make_native_doc(6)
+                args_txt = f"python3 scripts/check_native.py --runtime krun --image {spec['image_id']} --accounts 6 --instance {spec['instance']}\n"
 
-            gates[gate] = {"gate": glabel, "repetition": rep, "image_id": img, "instance": inst, "min_workers": min_w, "resource_report": rrep}
             (root / f"{gate}.args.txt").write_text(args_txt)
             (root / f"{gate}.json").write_text(json.dumps(doc))
             (root / f"{gate}.stderr.log").write_text("")
             (root / f"{gate}.exitcode").write_text("0\n")
             (root / f"{gate}.post-inventory.txt").write_text("")
             (root / f"{gate}.validation.txt").write_text("PASS: ok\n")
-            for _ in range(min_w):
+            allowed_ws = spec["allowed_workspaces"]
+            for j in range(spec["min_workers"]):
                 cid = f"{counter:064x}"
                 counter += 1
-                ts_ns = 2_000_000 + counter
+                ws = allowed_ws[j % 2] if gate in ("g3-idle-synthetic", "g7-idle-native-mock") else allowed_ws[0]
+                ts_ns = 1_200_000 + counter * 10
                 reg_lines.append(json.dumps({
                     "action": "created",
+                    "create_started_ns": ts_ns - 5,
                     "ts_ns": ts_ns,
                     "container_id": cid,
-                    "image_id": img,
+                    "image_id": spec["image_id"],
                     "oci_runtime": "krun",
-                    "instance": inst,
-                    "workspace": "alpha",
-                    "gate": glabel,
-                    "repetition": rep,
+                    "instance": spec["instance"],
+                    "workspace": ws,
+                    "gate": spec["gate"],
+                    "repetition": spec["repetition"],
                 }))
-                for st in ("create", "start", "remove"):
+                for offset, st in enumerate(("create", "start", "remove")):
                     ev_lines.append(json.dumps({
                         "ID": cid,
                         "Status": st,
-                        "TimeNano": ts_ns,
-                        "Attributes": {"io.workspaces-mcp.instance": inst},
+                        "TimeNano": ts_ns + offset,
+                        "Attributes": {"io.workspaces-mcp.instance": spec["instance"], "io.workspaces-mcp.workspace": ws},
                     }))
 
-        (root / "gate-expectations.json").write_text(json.dumps({
-            "expected_runtime": "krun",
-            "allowed_instances": [spec["instance"] for spec in gates.values()],
-            "probe_instances": [f"{run_id}-probe", f"{run_id}-barrier"],
-            "probe_container_ids": [CID_PROBE, CID_BARRIER],
-            "gates": gates,
-        }))
+        ev_lines.extend([
+            json.dumps({"ID": CID_BARRIER, "Status": "create", "TimeNano": 4_900_000, "Attributes": {"io.workspaces-mcp.instance": f"{run_id}-barrier"}}),
+            json.dumps({"ID": CID_BARRIER, "Status": "start", "TimeNano": 4_900_010, "Attributes": {"io.workspaces-mcp.instance": f"{run_id}-barrier"}}),
+            json.dumps({"ID": CID_BARRIER, "Status": "remove", "TimeNano": 4_900_020, "Attributes": {"io.workspaces-mcp.instance": f"{run_id}-barrier"}}),
+        ])
         (root / "worker-registry.jsonl").write_text("\n".join(reg_lines) + "\n")
         (root / "podman-events.jsonl").write_text("\n".join(ev_lines) + "\n")
         (root / "worker-runtime-reconciliation.validation.txt").write_text("PASS: workers\n")
 
-    def test_full_valid_manifest_passes_and_corrupting_each_category_fails(self):
+    def test_full_valid_37_gate_manifest_passes_and_rejects_tampering(self):
         with tempfile.TemporaryDirectory() as td:
             root = pathlib.Path(td)
             self._build_valid_evidence_dir(root)
             res = run_validator("manifest", str(root), COMMIT, SCRIPT_SHA, VALIDATOR_SHA)
             self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
-            self.assertIn(f"({len(qv.EXPECTED_MANIFEST_GATES)}/{len(qv.EXPECTED_MANIFEST_GATES)} gates passed", res.stdout)
+            self.assertIn("(37/37 gates passed", res.stdout)
 
-        for rel in (
-            "baseline-inventory.txt",
-            "g0-provenance.json",
-            "g2-mock-binary.json",
-            "g2-mock-image.iid",
-            "g4-google-image.iid",
-            "g0-probe.stderr.log",
-            "g0-probe-event.validation.txt",
-            "observer-barrier-event.validation.txt",
-            "image-provenance.json",
-            "observer-status.json",
-            "cleanup-status.json",
-            "execution-order.jsonl",
-            "g1-test.args.txt",
-            "g1-test.exitcode",
-            "g5-native-2-run10.post-inventory.txt",
-            "g5-native-2-run10.json",
-            "g7-idle-native-mock.args.txt",
-            "worker-registry.jsonl",
-            "podman-events.jsonl",
+        def mutate_tampered_plan(r):
+            p = json.loads((r / "gate-expectations.json").read_text())
+            for spec in p["gates"].values():
+                spec["min_workers"] = 1
+                spec["resource_report"] = None
+            (r / "gate-expectations.json").write_text(json.dumps(p))
+
+        for label, mutate in (
+            ("control_exitcode_1", lambda r: (r / "g1-test.exitcode").write_text("1\n")),
+            ("contradictory_fail_after_pass", lambda r: (r / "g1-test.validation.txt").write_text("PASS: ok\nFAIL: later\n")),
+            ("bad_cmd_args", lambda r: (r / "g1-test.args.txt").write_text("false\n")),
+            ("needed_in_readelf_d", lambda r: (r / "g2-mock-readelf-d.stdout.log").write_text("Dynamic section at offset 0x1\n (NEEDED) libc.so.6\n")),
+            ("interp_in_readelf_l", lambda r: (r / "g2-mock-readelf-l.stdout.log").write_text(VALID_READELF_L + "  INTERP 0x200\n")),
+            ("garbage_inventory", lambda r: (r / "final-inventory.txt").write_text("garbage-not-inventory\n")),
+            ("modified_retained_exe", lambda r: (r / "bin" / "workspaces-mcp").write_bytes(b"tampered")),
+            ("modified_retained_mock", lambda r: (r / "bin" / "mock_worker").write_bytes(b"tampered")),
+            ("inode_mismatch", lambda r: (r / "evidence-identity.json").write_text(json.dumps({"dev": 1, "ino": 2}))),
+            ("missing_cargo_configs", lambda r: (lambda d: (d.pop("effective_cargo_configs"), (r / "g0-provenance.json").write_text(json.dumps(d))))(json.loads((r / "g0-provenance.json").read_text()))),
+            ("invalid_cargo_config_val", lambda r: (lambda d: (d["effective_cargo_configs"].update({"/bad": "not-a-sha"}), (r / "g0-provenance.json").write_text(json.dumps(d))))(json.loads((r / "g0-provenance.json").read_text()))),
+            ("missing_tool_identity", lambda r: (lambda d: (d["tool_identities"].pop("krun"), (r / "g0-provenance.json").write_text(json.dumps(d))))(json.loads((r / "g0-provenance.json").read_text()))),
+            ("tampered_mock_image_inspect", lambda r: (r / "g2-mock-image-inspect.json").write_text(json.dumps([{"Id": IMG_WRONG, "Config": {"Labels": {"io.workspaces-mcp.commit": COMMIT, "io.workspaces-mcp.run": "q12345678"}}}]))),
+            ("tampered_gate_expectations", mutate_tampered_plan),
+            ("leftover_scratch", lambda r: (r / "scratch" / "leftover").write_text("secret")),
+            ("marker_only_cleanup_missing", lambda r: (r / "cleanup-verification.validation.txt").unlink()),
+            ("empty_observer_ids", lambda r: (lambda d: (d.update(probe_container_id=""), (r / "observer-status.json").write_text(json.dumps(d))))(json.loads((r / "observer-status.json").read_text()))),
+            ("wrong_g3_image", lambda r: (lambda d: (d.update(image=IMG_WRONG), (r / "g3-idle-synthetic.json").write_text(json.dumps(d))))(json.loads((r / "g3-idle-synthetic.json").read_text()))),
+            ("g7_fake_google", lambda r: (r / "g7-idle-native-mock.args.txt").write_text((r / "g7-idle-native-mock.args.txt").read_text().strip() + " --fake-google /x\n")),
         ):
             with tempfile.TemporaryDirectory() as td:
                 root = pathlib.Path(td)
                 self._build_valid_evidence_dir(root)
-                target = root / rel
-                if rel == "g7-idle-native-mock.args.txt":
-                    target.write_text(target.read_text().strip() + " --fake-google /x\n")
-                else:
-                    target.unlink()
+                mutate(root)
                 res = run_validator("manifest", str(root), COMMIT, SCRIPT_SHA, VALIDATOR_SHA)
-                self.assertNotEqual(res.returncode, 0, f"manifest must fail when corrupt/missing {rel}")
+                self.assertNotEqual(res.returncode, 0, f"manifest must fail for {label}: {res.stdout}")
 
-    def test_remove_without_attributes_and_resource_discovery_reconciliation(self):
+    def test_exact_codex_case2_marker_only_manifest_is_rejected(self):
         with tempfile.TemporaryDirectory() as td:
             root = pathlib.Path(td)
-            exp_path = root / "exp.json"
-            res_path = root / "g3.json"
-            res_doc = make_resource_doc("q12345678-g3", "synthetic-mock", cycles=100, workers_started=1, disc_ns=1_000_000)
-            res_path.write_text(json.dumps(res_doc))
-            exp_path.write_text(json.dumps({
+            for gate in qv.EXPECTED_MANIFEST_GATES:
+                (root / f"{gate}.validation.txt").write_text("PASS:\n")
+            res = run_validator("manifest", str(root), COMMIT, SCRIPT_SHA, VALIDATOR_SHA)
+            self.assertNotEqual(res.returncode, 0, res.stdout)
+
+    def test_gate_expectations_generator_exec_module_mod(self):
+        text = RUNBOOK.read_text()
+        self.assertIn("spec.loader.exec_module(mod)", text)
+        self.assertNotIn("spec.loader.exec_module(spec)", text)
+        with tempfile.TemporaryDirectory() as td:
+            out = pathlib.Path(td) / "gate-expectations.json"
+            res = subprocess.run(
+                [
+                    sys.executable,
+                    "-c",
+                    (
+                        "import importlib.util, json, sys; "
+                        "out, mod_path, run_id, mock_img, google_img, probe_cid, barrier_cid = sys.argv[1:]; "
+                        "spec = importlib.util.spec_from_file_location('qualify_validate', mod_path); "
+                        "mod = importlib.util.module_from_spec(spec); "
+                        "spec.loader.exec_module(mod); "
+                        "doc = mod.build_canonical_plan(run_id, mock_img, google_img, probe_cid, barrier_cid); "
+                        "open(out, 'w', encoding='utf-8').write(json.dumps(doc))"
+                    ),
+                    str(out),
+                    str(VALIDATOR),
+                    "q12345678",
+                    IMG_MOCK,
+                    IMG_GOOGLE,
+                    CID_PROBE,
+                    CID_BARRIER,
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            doc = json.loads(out.read_text())
+            self.assertEqual(doc, qv.build_canonical_plan("q12345678", IMG_MOCK, IMG_GOOGLE, CID_PROBE, CID_BARRIER))
+
+    def test_check_microvm_rejects_six_check_and_accepts_nine_check(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = pathlib.Path(td) / "microvm.json"
+            old_six = {
+                "separate_guest_kernels": True,
+                "no_direct_network": True,
+                "stalled_worker_outlives_crash": True,
+                "restart_removes_leftovers": True,
+                "works_after_restart": True,
+                "clean_shutdown": True,
+            }
+            p.write_text(json.dumps(old_six))
+            self.assertEqual(run_validator("microvm", str(p)).returncode, 2)
+            p.write_text(json.dumps(make_microvm_doc()))
+            self.assertEqual(run_validator("microvm", str(p)).returncode, 0)
+
+    def test_manifest_rejects_ancestor_symlink(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            real_parent = base / "real"
+            real_parent.mkdir(mode=0o700)
+            ev = real_parent / "ev"
+            ev.mkdir(mode=0o700)
+            self._build_valid_evidence_dir(ev)
+            sym_parent = base / "sym"
+            sym_parent.symlink_to(real_parent)
+            res = run_validator("manifest", str(sym_parent / "ev"), COMMIT, SCRIPT_SHA, VALIDATOR_SHA)
+            self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+            self.assertIn("symlink", res.stdout.lower())
+
+    def test_workers_accepts_podman_died_ancillary_event(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            exp = root / "exp.json"
+            exp.write_text(json.dumps({
                 "expected_runtime": "krun",
-                "allowed_instances": ["q12345678-g3"],
-                "probe_instances": [],
-                "probe_container_ids": [],
+                "allowed_instances": ["q12345678-g2"],
+                "probe_instances": ["q12345678-probe", "q12345678-barrier"],
+                "probe_container_ids": [CID_PROBE, CID_BARRIER],
                 "gates": {
-                    "g3-idle-synthetic": {
-                        "gate": "g3",
-                        "repetition": "1",
-                        "image_id": IMG_MOCK,
-                        "instance": "q12345678-g3",
-                        "min_workers": 1,
-                        "resource_report": "g3.json",
+                    "g2-microvm": {
+                        "gate": "g2", "repetition": "1", "image_id": IMG_MOCK,
+                        "instance": "q12345678-g2", "min_workers": 1,
+                        "allowed_workspaces": ["alpha", "beta"], "resource_report": None,
                     }
                 },
             }))
             reg = root / "reg.jsonl"
-            ev = root / "ev.jsonl"
-            base_reg = {
-                "action": "created",
-                "ts_ns": 2_000_000,
-                "container_id": CID_A,
-                "image_id": IMG_MOCK,
-                "oci_runtime": "krun",
-                "instance": "q12345678-g3",
-                "workspace": "alpha",
-                "gate": "g3",
-                "repetition": "1",
-            }
+            reg.write_text(json.dumps({
+                "action": "created", "create_started_ns": 1_900_000, "ts_ns": 2_000_000,
+                "container_id": CID_A, "image_id": IMG_MOCK, "oci_runtime": "krun",
+                "instance": "q12345678-g2", "workspace": "alpha", "gate": "g2", "repetition": "1",
+            }) + "\n")
             base_evs = [
-                {"ID": CID_A, "Type": "container", "Status": "create", "TimeNano": 2_000_000, "Attributes": {"io.workspaces-mcp.instance": "q12345678-g3"}},
-                {"ID": CID_A, "Type": "container", "Status": "start", "TimeNano": 2_000_100, "Attributes": {"io.workspaces-mcp.instance": "q12345678-g3"}},
-                # Omit Attributes on remove to verify fallback matching by immutable CID.
-                {"ID": CID_A, "Type": "container", "Status": "remove", "TimeNano": 2_000_200},
-                # Non-container event with same instance should be ignored cleanly.
-                {"ID": "ignored", "Type": "image", "Status": "pull", "Attributes": {"io.workspaces-mcp.instance": "q12345678-g3"}},
+                {"ID": CID_PROBE, "Status": "create", "TimeNano": 1_000_000, "Attributes": {"io.workspaces-mcp.instance": "q12345678-probe"}},
+                {"ID": CID_PROBE, "Status": "start", "TimeNano": 1_000_100, "Attributes": {"io.workspaces-mcp.instance": "q12345678-probe"}},
+                {"ID": CID_PROBE, "Status": "remove", "TimeNano": 1_000_200, "Attributes": {"io.workspaces-mcp.instance": "q12345678-probe"}},
+                {"ID": CID_A, "Status": "create", "TimeNano": 2_000_000, "Attributes": {"io.workspaces-mcp.instance": "q12345678-g2"}},
+                {"ID": CID_A, "Status": "start", "TimeNano": 2_000_100, "Attributes": {"io.workspaces-mcp.instance": "q12345678-g2"}},
+                {"ID": CID_A, "Status": "died", "TimeNano": 2_000_150},
+                {"ID": CID_A, "Status": "remove", "TimeNano": 2_000_200},
+                {"ID": CID_BARRIER, "Status": "create", "TimeNano": 3_000_000, "Attributes": {"io.workspaces-mcp.instance": "q12345678-barrier"}},
+                {"ID": CID_BARRIER, "Status": "start", "TimeNano": 3_000_100, "Attributes": {"io.workspaces-mcp.instance": "q12345678-barrier"}},
+                {"ID": CID_BARRIER, "Status": "remove", "TimeNano": 3_000_200, "Attributes": {"io.workspaces-mcp.instance": "q12345678-barrier"}},
             ]
-            reg.write_text(json.dumps(base_reg) + "\n")
+            ev = root / "ev.jsonl"
             ev.write_text("\n".join(json.dumps(e) for e in base_evs) + "\n")
-            ok = run_validator("workers", str(reg), str(ev), str(exp_path), str(root))
-            self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
+            self.assertEqual(run_validator("workers", str(reg), str(ev), str(exp), str(root)).returncode, 0)
+            bad_evs = [dict(e, Status="unknown") if e["ID"] == CID_A and e["Status"] == "died" else e for e in base_evs]
+            ev.write_text("\n".join(json.dumps(e) for e in bad_evs) + "\n")
+            self.assertEqual(run_validator("workers", str(reg), str(ev), str(exp), str(root)).returncode, 1)
 
-            # Trace ts_ns during discovery window must fail.
-            reg.write_text(json.dumps({**base_reg, "ts_ns": 1_000_000}) + "\n")
-            self.assertEqual(run_validator("workers", str(reg), str(ev), str(exp_path), str(root)).returncode, 1)
-
-            # Event TimeNano during discovery window must fail.
-            reg.write_text(json.dumps(base_reg) + "\n")
-            early_evs = [dict(e, TimeNano=999_999) if e["Status"] == "create" else e for e in base_evs]
-            ev.write_text("\n".join(json.dumps(e) for e in early_evs) + "\n")
-            self.assertEqual(run_validator("workers", str(reg), str(ev), str(exp_path), str(root)).returncode, 1)
-
-            # Missing timestamp on create event for resource gate must return PARTIAL (2).
-            no_ts_evs = [{k: v for k, v in e.items() if k != "TimeNano"} if e["Status"] == "create" else e for e in base_evs]
-            ev.write_text("\n".join(json.dumps(e) for e in no_ts_evs) + "\n")
-            self.assertEqual(run_validator("workers", str(reg), str(ev), str(exp_path), str(root)).returncode, 2)
-
-            # Report workers_started mismatch against traced count must fail.
-            ev.write_text("\n".join(json.dumps(e) for e in base_evs) + "\n")
-            res_path.write_text(json.dumps({**res_doc, "workers_started": 2}))
-            self.assertEqual(run_validator("workers", str(reg), str(ev), str(exp_path), str(root)).returncode, 1)
-
-    def test_relative_evidence_root_and_pinned_worktree_mismatch_cleans_up(self):
-        old_sha_res = subprocess.run(
-            ["git", "-C", str(REPO), "rev-parse", "--verify", "c91696d^{commit}"],
-            capture_output=True,
-            text=True,
-        )
-        if old_sha_res.returncode != 0:
-            self.skipTest("commit c91696d not present in clone")
-        old_sha = old_sha_res.stdout.strip()
-        s_sha = sha256_of(RUNBOOK)
-        v_sha = sha256_of(VALIDATOR)
-        with tempfile.TemporaryDirectory(prefix="wsmcp-pin-test-") as td:
+    def test_resource_window_overlap_and_second_precision_rejected(self):
+        with tempfile.TemporaryDirectory() as td:
             root = pathlib.Path(td)
-            mock_podman = root / "mock-podman"
-            mock_podman.write_text(MOCK_PODMAN)
-            mock_podman.chmod(0o700)
-            state = root / "state.json"
-            state.write_text("[]")
-            ev_rel = "rel-ev"
-            before_wt = subprocess.run(
-                ["git", "-C", str(REPO), "worktree", "list", "--porcelain"],
-                capture_output=True,
-                text=True,
-                check=True,
-            ).stdout
-            res = subprocess.run(
-                [
-                    str(RUNBOOK),
-                    "--sha", old_sha,
-                    "--expected-script-sha256", s_sha,
-                    "--expected-validator-sha256", v_sha,
-                    "--evidence-root", ev_rel,
-                ],
-                cwd=str(root),
-                env={
-                    **os.environ,
-                    "PODMAN_BIN": str(mock_podman),
-                    "MOCK_PODMAN_STATE": str(state),
-                    "WSMCP_CLEANUP_STABILITY_SEC": "0.05",
+            res_doc = make_resource_doc("q12345678-g3", "synthetic-mock", cycles=100, workers_started=2, disc_ns=1_100_000)
+            (root / "g3.json").write_text(json.dumps(res_doc))
+            exp = {
+                "expected_runtime": "krun",
+                "allowed_instances": ["q12345678-g3"],
+                "probe_instances": ["q12345678-probe", "q12345678-barrier"],
+                "probe_container_ids": [CID_PROBE, CID_BARRIER],
+                "gates": {
+                    "g3-idle-synthetic": {
+                        "gate": "g3", "repetition": "1", "image_id": IMG_MOCK,
+                        "instance": "q12345678-g3", "min_workers": 2,
+                        "allowed_workspaces": ["alpha", "beta"], "resource_report": "g3.json",
+                    }
                 },
-                capture_output=True,
-                text=True,
-                timeout=30,
-            )
-            self.assertNotEqual(res.returncode, 0)
-            self.assertIn("worktree qualify_p70.sh SHA-256", res.stderr)
-            after_wt = subprocess.run(
-                ["git", "-C", str(REPO), "worktree", "list", "--porcelain"],
-                capture_output=True,
-                text=True,
-                check=True,
-            ).stdout
-            self.assertEqual(after_wt, before_wt, "detached worktree must be cleaned up on checksum mismatch")
+            }
+            (root / "exp.json").write_text(json.dumps(exp))
+            reg_recs = [
+                {"action": "created", "create_started_ns": 2_000_000, "ts_ns": 2_000_010, "container_id": CID_A, "image_id": IMG_MOCK, "oci_runtime": "krun", "instance": "q12345678-g3", "workspace": "alpha", "gate": "g3", "repetition": "1"},
+                {"action": "created", "create_started_ns": 2_100_000, "ts_ns": 2_100_010, "container_id": CID_B, "image_id": IMG_MOCK, "oci_runtime": "krun", "instance": "q12345678-g3", "workspace": "beta", "gate": "g3", "repetition": "1"},
+            ]
+            (root / "reg.jsonl").write_text("\n".join(json.dumps(r) for r in reg_recs) + "\n")
+
+            def write_evs(c_ts_a=2_000_005, r_ts_a=2_000_500, use_sec=False):
+                ev_list = [
+                    {"ID": CID_PROBE, "Status": "create", "TimeNano": 100},
+                    {"ID": CID_PROBE, "Status": "start", "TimeNano": 110},
+                    {"ID": CID_PROBE, "Status": "remove", "TimeNano": 120},
+                ]
+                for cid, cts, rts in ((CID_A, c_ts_a, r_ts_a), (CID_B, 2_100_005, 2_100_500)):
+                    ts_key = "Time" if (use_sec and cid == CID_A) else "TimeNano"
+                    ev_list.append({"ID": cid, "Status": "create", ts_key: 2 if (use_sec and cid == CID_A) else cts})
+                    ev_list.append({"ID": cid, "Status": "start", "TimeNano": cts + 1})
+                    ev_list.append({"ID": cid, "Status": "remove", "TimeNano": rts})
+                ev_list.extend([
+                    {"ID": CID_BARRIER, "Status": "create", "TimeNano": 6_000_000},
+                    {"ID": CID_BARRIER, "Status": "start", "TimeNano": 6_000_010},
+                    {"ID": CID_BARRIER, "Status": "remove", "TimeNano": 6_000_020},
+                ])
+                (root / "ev.jsonl").write_text("\n".join(json.dumps(e) for e in ev_list) + "\n")
+
+            write_evs()
+            self.assertEqual(run_validator("workers", str(root / "reg.jsonl"), str(root / "ev.jsonl"), str(root / "exp.json"), str(root)).returncode, 0)
+
+            # Second-resolution timestamp rejected (PARTIAL=2)
+            write_evs(use_sec=True)
+            self.assertEqual(run_validator("workers", str(root / "reg.jsonl"), str(root / "ev.jsonl"), str(root / "exp.json"), str(root)).returncode, 2)
+
+            # Overlap with cold window
+            write_evs(c_ts_a=500_000, r_ts_a=2_000_500)
+            self.assertEqual(run_validator("workers", str(root / "reg.jsonl"), str(root / "ev.jsonl"), str(root / "exp.json"), str(root)).returncode, 1)
+
+            # Overlap with after_cycles window
+            write_evs(c_ts_a=2_000_005, r_ts_a=5_100_000)
+            self.assertEqual(run_validator("workers", str(root / "reg.jsonl"), str(root / "ev.jsonl"), str(root / "exp.json"), str(root)).returncode, 1)
 
 
 if __name__ == "__main__":

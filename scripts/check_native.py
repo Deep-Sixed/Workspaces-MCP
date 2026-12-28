@@ -13,18 +13,18 @@ import json
 import os
 import pathlib
 import re
+import select
 import signal
 import socket
 import subprocess
 import sys
-import tempfile
 import time
 import urllib.parse
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
 from typing import NamedTuple
 
 from check_google_worker import VERSION
-from measure_idle import Client, FakeGoogle, output, output_or, rss
+from measure_idle import Client, FakeGoogle, _make_scratch, _remove_scratch, output, output_or, rss
 
 # Renewed tokens are due again after three seconds by the guest's clock, which
 # runs up to two seconds behind on krun.
@@ -32,15 +32,22 @@ DUE = 6
 SCOPES = {"calendar": "https://www.googleapis.com/auth/calendar.readonly",
           "gmail": "https://www.googleapis.com/auth/gmail.readonly"}
 DAY = {"timeMin": "2030-01-01T09:00:00Z", "timeMax": "2030-01-01T18:00:00Z"}
+ALLOWED_RPC_KEYS = {"jsonrpc", "id", "result", "error"}
 
 
 class CallOutcome(NamedTuple):
     kind: str  # "ok", "app_error", "protocol_error", "malformed", "eof", "reset", "timeout", "os_error", "exception"
     text: str
+    texts: tuple = ()
+    error_code: object = None
 
 
-def classify_line(line):
-    """Classify one JSON-RPC response line without conflating errors, malformed data, or tool output."""
+def _valid_rpc_id(value):
+    return value is None or isinstance(value, str) or (isinstance(value, int) and not isinstance(value, bool))
+
+
+def classify_line(line, expected_id=None):
+    """Classify one JSON-RPC response line strictly without conflating errors, malformed data, or tool output."""
     if line == "":
         return CallOutcome("eof", "")
     try:
@@ -49,29 +56,44 @@ def classify_line(line):
         return CallOutcome("malformed", line)
     if not isinstance(reply, dict):
         return CallOutcome("malformed", line)
-    if "result" in reply and "error" not in reply:
+    if not (set(reply.keys()) <= ALLOWED_RPC_KEYS):
+        return CallOutcome("malformed", line)
+    if reply.get("jsonrpc") != "2.0" or "id" not in reply:
+        return CallOutcome("malformed", line)
+    rid = reply["id"]
+    if expected_id is not None:
+        if type(rid) is not type(expected_id) or rid != expected_id:
+            return CallOutcome("malformed", line)
+    elif not _valid_rpc_id(rid):
+        return CallOutcome("malformed", line)
+    has_result = "result" in reply
+    has_error = "error" in reply
+    if has_result == has_error:
+        return CallOutcome("malformed", line)
+    if has_result:
         result = reply["result"]
         if not isinstance(result, dict):
             return CallOutcome("malformed", line)
+        is_error = result.get("isError", False)
+        if not isinstance(is_error, bool):
+            return CallOutcome("malformed", line)
         content = result.get("content")
-        if not isinstance(content, list) or not content or not isinstance(content[0], dict):
+        if not isinstance(content, list) or not content:
             return CallOutcome("malformed", line)
-        text = content[0].get("text")
-        if not isinstance(text, str):
-            return CallOutcome("malformed", line)
-        if result.get("isError") is True:
-            return CallOutcome("app_error", text)
-        return CallOutcome("ok", text)
-    if "error" in reply and "result" not in reply:
-        error = reply["error"]
-        if (
-            isinstance(error, dict)
-            and isinstance(error.get("code"), int)
-            and not isinstance(error.get("code"), bool)
-            and isinstance(error.get("message"), str)
-        ):
-            return CallOutcome("protocol_error", error["message"])
-        return CallOutcome("malformed", line)
+        texts = []
+        for item in content:
+            if not isinstance(item, dict) or not isinstance(item.get("text"), str):
+                return CallOutcome("malformed", line)
+            texts.append(item["text"])
+        return CallOutcome("app_error" if is_error else "ok", texts[0], texts=tuple(texts))
+    error = reply["error"]
+    if (
+        isinstance(error, dict)
+        and isinstance(error.get("code"), int)
+        and not isinstance(error.get("code"), bool)
+        and isinstance(error.get("message"), str)
+    ):
+        return CallOutcome("protocol_error", error["message"], error_code=error["code"])
     return CallOutcome("malformed", line)
 
 
@@ -97,13 +119,45 @@ def foreign_leaks(ws, all_accounts, text):
     ]
 
 
-def matches_positive_identity(ws, all_accounts, expected, outcome):
-    """Accept an expected identity match ONLY on a successful tool response with no foreign leaks."""
+def _check_tool_payload(tool_name, text, expected):
+    try:
+        data = json.loads(text)
+    except ValueError:
+        return False
+    if tool_name in ("calendar_list", "calendar_listEvents"):
+        return isinstance(data, list) and bool(data) and all(isinstance(x, dict) and x.get("id") == expected for x in data)
+    if tool_name == "calendar_getEvent":
+        return isinstance(data, dict) and data.get("id") == expected
+    if tool_name == "calendar_findFreeTime":
+        return isinstance(data, dict) and isinstance(data.get("start"), str) and data["start"].startswith(expected)
+    if tool_name == "gmail_search":
+        msgs = data.get("messages") if isinstance(data, dict) else None
+        return isinstance(msgs, list) and bool(msgs) and all(isinstance(x, dict) and x.get("id") == expected for x in msgs)
+    if tool_name == "gmail_listLabels":
+        if isinstance(data, list):
+            return bool(data) and all(isinstance(x, dict) and x.get("id") == expected for x in data)
+        if isinstance(data, dict) and isinstance(data.get("labels"), list):
+            return bool(data["labels"]) and all(isinstance(x, dict) and x.get("id") == expected for x in data["labels"])
+        return False
+    return False
+
+
+def matches_positive_identity(ws, all_accounts, expected, outcome, tool_name=None):
+    """Accept an expected identity match ONLY on a successful tool response with zero foreign leaks in any item."""
     if outcome.kind != "ok":
         return False, []
-    leaked = foreign_leaks(ws, all_accounts, outcome.text)
+    all_texts = outcome.texts if outcome.texts else (outcome.text,)
+    leaked = []
+    for item_text in all_texts:
+        for other in foreign_leaks(ws, all_accounts, item_text):
+            if other not in leaked:
+                leaked.append(other)
+    if leaked:
+        return False, leaked
+    if tool_name is not None:
+        return _check_tool_payload(tool_name, outcome.text, expected), []
     exact_present = bool(re.search(rf"(?<![A-Za-z0-9_.-]){re.escape(expected)}(?![A-Za-z0-9_.-])", outcome.text))
-    return exact_present and not leaked, leaked
+    return exact_present, []
 
 
 def is_permitted_crash_outcome(outcome):
@@ -111,31 +165,88 @@ def is_permitted_crash_outcome(outcome):
     return outcome.kind in ("eof", "reset")
 
 
-def sign_in(binary, config, ws, scopes):
-    """Run the login command and play the browser and the extension's service."""
+def _kill_and_reap(proc):
+    if proc.poll() is None:
+        proc.kill()
+    try:
+        proc.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        pass
+
+
+def sign_in(binary, config, ws, scopes, timeout=60):
+    """Run the login command with bounded pipe reads and play the browser and extension service."""
     began = time.monotonic()
+    deadline = began + timeout
     login = subprocess.Popen(
         [binary, "login", ws, "--config", str(config)],
-        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, bufsize=0,
     )
-    url = next((line for line in login.stdout if line.startswith("https://")), "")
-    offered = time.monotonic() - began
-    asked = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(url.strip()).query))
-    if not asked:
-        login.kill()
-        return False, "no address", 0
-    state = json.loads(base64.b64decode(asked["state"]))
-    back = urllib.parse.urlsplit(state["uri"])
-    query = urllib.parse.urlencode({
-        "access_token": f"access-{ws}-0", "refresh_token": f"native-{ws}", "scope": asked["scope"],
-        "token_type": "Bearer", "expiry_date": int(time.time() * 1000) + 3600_000, "state": state["csrf"],
-    })
-    with socket.create_connection((back.hostname, back.port), 10) as browser:
-        browser.sendall(f"GET {back.path}?{query} HTTP/1.1\r\nhost: x\r\n\r\n".encode())
-        browser.recv(1000)
-    text = login.stdout.read()
+    fd = login.stdout.fileno()
+    buf = b""
+    url = ""
+    chunks = []
+    try:
+        while not url:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                _kill_and_reap(login)
+                return False, "login timed out waiting for auth URL", 0
+            ready, _, _ = select.select([fd], [], [], min(rem, 1.0))
+            if not ready:
+                if login.poll() is not None:
+                    break
+                continue
+            chunk = os.read(fd, 4096)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            buf += chunk
+            while b"\n" in buf:
+                raw_line, buf = buf.split(b"\n", 1)
+                decoded = raw_line.decode("utf-8", errors="replace")
+                if decoded.startswith("https://"):
+                    url = decoded
+                    break
+        offered = time.monotonic() - began
+        asked = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(url.strip()).query)) if url else {}
+        if not asked:
+            _kill_and_reap(login)
+            return False, "no address", 0
+        state = json.loads(base64.b64decode(asked["state"]))
+        back = urllib.parse.urlsplit(state["uri"])
+        query = urllib.parse.urlencode({
+            "access_token": f"access-{ws}-0", "refresh_token": f"native-{ws}", "scope": asked["scope"],
+            "token_type": "Bearer", "expiry_date": int(time.time() * 1000) + 3600_000, "state": state["csrf"],
+        })
+        with socket.create_connection((back.hostname, back.port), 10) as browser:
+            browser.sendall(f"GET {back.path}?{query} HTTP/1.1\r\nhost: x\r\n\r\n".encode())
+            browser.recv(1000)
+        while True:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                _kill_and_reap(login)
+                return False, "login timed out waiting for exit", round(offered * 1000)
+            ready, _, _ = select.select([fd], [], [], min(rem, 1.0))
+            if not ready:
+                if login.poll() is not None:
+                    continue
+                continue
+            chunk = os.read(fd, 4096)
+            if not chunk:
+                break
+            chunks.append(chunk)
+        rem = max(0.1, deadline - time.monotonic())
+        exit_code = login.wait(timeout=rem)
+    except (subprocess.TimeoutExpired, OSError, ValueError, KeyError) as exc:
+        _kill_and_reap(login)
+        return False, f"login error: {type(exc).__name__}: {exc}", 0
+    finally:
+        if login.stdout is not None:
+            login.stdout.close()
+    text = b"".join(chunks).decode("utf-8", errors="replace")
     good = (
-        login.wait(60) == 0
+        exit_code == 0
         and set(asked["scope"].split()) == set(scopes)
         and f"{ws}@example.test" in text
         and f"native-{ws}" not in text
@@ -153,16 +264,26 @@ def main():
     p.add_argument("--fake-google", default="target/release/examples/fake_google")
     p.add_argument("--accounts", type=int, default=2)
     p.add_argument("--instance", help="explicit controller instance name")
+    p.add_argument("--scratch-dir", help="private parent directory for temporary workspace state")
     a = p.parse_args()
 
-    root = pathlib.Path(tempfile.mkdtemp(prefix="wsmcp-native-"))
-    google = FakeGoogle(a.fake_google, root, ())
+    root = _make_scratch(a.scratch_dir, "wsmcp-native-")
+    google = None
+    controller = None
+    crash_clients = {}
+    log = root / "log"
+    accounts = root / "accounts"
+    config = root / "workspaces.toml"
+
+    def _on_signal(signum, _frame):
+        raise KeyboardInterrupt(f"received signal {signum}")
+
+    signal.signal(signal.SIGTERM, _on_signal)
+    signal.signal(signal.SIGINT, _on_signal)
+
     names = [f"account-{n + 1}" for n in range(a.accounts)]
     first, second = names[:2]
     instance = a.instance or f"native-{os.getpid()}"
-    config = root / "workspaces.toml"
-    log = root / "log"
-    accounts = root / "accounts"
     # One more, which is added while the others run.
     extra = f"account-{a.accounts + 1}"
     services = {ws: ["calendar"] + (["gmail"] if n % 2 == 0 else []) for n, ws in enumerate([*names, extra])}
@@ -199,7 +320,7 @@ def main():
         with open(log, "a") as sink:
             process = subprocess.Popen([a.binary, "serve", "--config", str(config)], stderr=sink)
         if not wait_for(lambda: log.read_text().count("workspaces-mcp: ready") > before, 60):
-            process.kill()
+            _kill_and_reap(process)
             sys.exit("controller did not start:\n" + log.read_text())
         return process
 
@@ -207,16 +328,25 @@ def main():
         """Perform one tool call and return a distinct CallOutcome."""
         client = None
         try:
-            client = Client(root / "run", ws, timeout=timeout)
+            client = Client(root / "run", ws, timeout=timeout, raise_on_error=True)
             message = {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": name, "arguments": arguments}}
             client.socket.sendall((json.dumps(message) + "\n").encode())
             line = client.reader.readline()
-            return classify_line(line)
+            return classify_line(line, expected_id=2)
         except Exception as exc:
             return classify_socket_exception(exc)
         finally:
             if client is not None:
                 client.close()
+
+    def send_crash_call(client):
+        try:
+            message = {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "calendar_list", "arguments": {}}}
+            client.socket.sendall((json.dumps(message) + "\n").encode())
+            line = client.reader.readline()
+            return classify_line(line, expected_id=2)
+        except Exception as exc:
+            return classify_socket_exception(exc)
 
     def refusal(ws):
         """What a client is told that asks for a workspace that does not exist."""
@@ -234,13 +364,14 @@ def main():
 
     def works(ws):
         outcome = call_detailed(ws, "calendar_list")
-        matched, leaked = matches_positive_identity(ws, services, f"{ws}@example.test", outcome)
+        matched, leaked = matches_positive_identity(ws, services, f"{ws}@example.test", outcome, tool_name="calendar_list")
         if matched:
             return True
         failures.append({
             "ws": ws,
             "tool": "calendar_list",
             "kind": outcome.kind,
+            "error_code": outcome.error_code,
             "response": sanitize(outcome.text),
             "leaked": leaked,
         })
@@ -250,16 +381,16 @@ def main():
         """Overlapping calls, which must all see this account and no other."""
         own, event = f"{ws}@example.test", f"{ws}-event-1"
         cases = [
-            ("calendar_list", {}, own, True),
-            ("calendar_listEvents", {"calendarId": own, **DAY}, event, True),
-            ("calendar_getEvent", {"eventId": event}, event, True),
-            ("calendar_findFreeTime", {"attendees": ["me"], "duration": 30, **DAY}, "2030-01-01T10:00:00.000Z", True),
+            ("calendar_list", {}, own, True, None),
+            ("calendar_listEvents", {"calendarId": own, **DAY}, event, True, None),
+            ("calendar_getEvent", {"eventId": event}, event, True, None),
+            ("calendar_findFreeTime", {"attendees": ["me"], "duration": 30, **DAY}, "2030-01-01T10:00:00.000Z", True, None),
         ]
         if len(scopes[ws]) > 1:
-            cases.append(("gmail_search", {"query": "is:unread"}, f"{ws}-message-1", True))
-            cases.append(("gmail_listLabels", {}, f"{ws}-label-1", True))
+            cases.append(("gmail_search", {"query": "is:unread"}, f"{ws}-message-1", True, None))
+            cases.append(("gmail_listLabels", {}, f"{ws}-label-1", True, None))
         else:
-            cases.append(("gmail_search", {"query": "is:unread"}, "unknown or unauthorized tool", False))
+            cases.append(("gmail_search", {"query": "is:unread"}, "unknown or unauthorized tool", False, -32602))
         with ThreadPoolExecutor(4) as calls:
             futures = [(c, calls.submit(call_detailed, ws, c[0], **c[1])) for c in cases]
             outcomes = []
@@ -270,26 +401,28 @@ def main():
                     outcomes.append((c, classify_socket_exception(exc)))
         ok = True
         for c, outcome in outcomes:
-            tool_name, _, expected, expect_ok = c
+            tool_name, _, expected, expect_ok, expect_code = c
             if expect_ok:
-                matched, leaked = matches_positive_identity(ws, services, expected, outcome)
+                matched, leaked = matches_positive_identity(ws, services, expected, outcome, tool_name=tool_name)
                 if not matched:
                     ok = False
                     failures.append({
                         "ws": ws,
                         "tool": tool_name,
                         "kind": outcome.kind,
+                        "error_code": outcome.error_code,
                         "response": sanitize(outcome.text),
                         "leaked": leaked,
                     })
             else:
                 leaked = foreign_leaks(ws, services, outcome.text)
-                if outcome.kind != "protocol_error" or expected not in outcome.text or leaked:
+                if outcome.kind != "protocol_error" or outcome.error_code != expect_code or expected not in outcome.text or leaked:
                     ok = False
                     failures.append({
                         "ws": ws,
                         "tool": tool_name,
                         "kind": outcome.kind,
+                        "error_code": outcome.error_code,
                         "response": sanitize(outcome.text),
                         "leaked": leaked,
                     })
@@ -311,14 +444,20 @@ def main():
         return next(int(s.split()[1]) * 1024 for s in status.splitlines() if s.startswith("VmHWM"))
 
     checks = {}
-    report = {"accounts": a.accounts, "checks": checks, "worker_memory_limit_mib": a.memory}
-    for ws in services:
-        (google.root / f"scope-{ws}").write_text(" ".join(scopes[ws]))
-    configure()
-    for ws in names:
-        command("add", ws, "--services", ",".join(services[ws]))
-    controller = None
+    report = {
+        "accounts": a.accounts,
+        "checks": checks,
+        "worker_memory_limit_mib": a.memory,
+        "peak_worker_memory_scope": "podman_state_pid_vmhwm_not_complete_microvm_cgroup_rss",
+    }
+    log_text = ""
     try:
+        google = FakeGoogle(a.fake_google, root, ())
+        for ws in services:
+            (google.root / f"scope-{ws}").write_text(" ".join(scopes[ws]))
+        configure()
+        for ws in names:
+            command("add", ws, "--services", ",".join(services[ws]))
         with ThreadPoolExecutor(a.accounts) as pool:
             def each(run, among=names):
                 futures = [(ws, pool.submit(run, ws)) for ws in among]
@@ -363,7 +502,9 @@ def main():
 
             refresh_attempt = call_detailed(first, "auth_refreshToken")
             checks["sign_in_tools_are_not_offered"] = (
-                refresh_attempt.kind == "protocol_error" and "unknown or unauthorized tool" in refresh_attempt.text
+                refresh_attempt.kind == "protocol_error"
+                and refresh_attempt.error_code == -32602
+                and "unknown or unauthorized tool" in refresh_attempt.text
             )
             command("set", second, "--enabled", "no")
             second_stopped = wait_for(lambda: len(workers()) == a.accounts - 1)
@@ -371,6 +512,7 @@ def main():
             disabled_ok = (
                 second_stopped
                 and disabled_reply.kind == "protocol_error"
+                and disabled_reply.error_code == -32001
                 and "not authorized" in disabled_reply.text
                 and works(first)
             )
@@ -389,6 +531,7 @@ def main():
             checks["an_account_can_leave_while_others_run"] = (
                 wait_for(lambda: set(workers()) == before)
                 and extra_refusal.kind == "protocol_error"
+                and extra_refusal.error_code == -32001
                 and "not authorized" in extra_refusal.text
                 and not list(accounts.glob(f"{extra}.*"))
                 and each(works)
@@ -406,36 +549,42 @@ def main():
             outage = call_detailed(first, "calendar_list")
             (google.root / "down").unlink()
             checks["an_outage_keeps_the_login"] = (
-                outage.kind == "protocol_error" and "could not be renewed right now" in outage.text and works(first)
+                outage.kind == "protocol_error"
+                and outage.error_code == -32001
+                and "could not be renewed right now" in outage.text
+                and works(first)
             )
 
-            # A crash, with calls in progress. Hold both API requests at
-            # fake_google until both have arrived and remain outstanding, then
-            # kill the controller and verify strictly permitted disconnect outcomes.
+            # A crash, with calls in progress. Initialize both clients before
+            # holding requests, assert controller died by SIGKILL, and require
+            # strictly permitted disconnect outcomes with bounded thread cleanup.
             hold_flag = google.root / "hold"
             arrived_files = [google.root / f"arrived-{ws}" for ws in names[:2]]
             for marker in arrived_files:
                 marker.unlink(missing_ok=True)
+            for ws in names[:2]:
+                crash_clients[ws] = Client(root / "run", ws, timeout=12, raise_on_error=True)
             hold_flag.touch()
-            busy = [(ws, pool.submit(call_detailed, ws, "calendar_list", 12)) for ws in names[:2]]
+            busy = [(ws, pool.submit(send_crash_call, crash_clients[ws])) for ws in names[:2]]
             in_flight = wait_for(lambda: all(m.exists() for m in arrived_files), 15)
             still_outstanding = in_flight and all(not fut.done() for _, fut in busy)
             controller.kill()
-            controller.wait(30)
+            kill_exit = controller.wait(30)
             hold_flag.unlink(missing_ok=True)
-            crash_outcomes_ok = still_outstanding
-            if not still_outstanding:
+            sigkill_ok = kill_exit == -signal.SIGKILL
+            crash_outcomes_ok = still_outstanding and sigkill_ok
+            if not crash_outcomes_ok:
                 failures.append({
                     "ws": ",".join(names[:2]),
                     "tool": "crash_in_flight",
                     "kind": "sync_failure",
-                    "response": f"in_flight={in_flight} still_outstanding={still_outstanding}",
+                    "response": f"in_flight={in_flight} still_outstanding={still_outstanding} kill_exit={kill_exit}",
                 })
             for ws, fut in busy:
                 try:
                     outcome = fut.result(timeout=15)
                 except FuturesTimeoutError as exc:
-                    fut.cancel()
+                    crash_clients[ws].shutdown_socket()
                     outcome = classify_socket_exception(exc)
                 except Exception as exc:
                     outcome = classify_socket_exception(exc)
@@ -445,8 +594,12 @@ def main():
                         "ws": ws,
                         "tool": "crash_in_flight",
                         "kind": outcome.kind,
+                        "error_code": outcome.error_code,
                         "response": sanitize(outcome.text),
                     })
+            for ws, cli in list(crash_clients.items()):
+                cli.close()
+            crash_clients.clear()
             for marker in arrived_files:
                 marker.unlink(missing_ok=True)
             controller = serve()
@@ -460,7 +613,7 @@ def main():
             report["revoked_texts"] = [refused.text, later.text]
             others = names[1:]
             checks["a_revoked_account_stops_alone"] = (
-                all(o.kind == "protocol_error" and "run the login command" in o.text for o in (refused, later))
+                all(o.kind == "protocol_error" and o.error_code == -32001 and "run the login command" in o.text for o in (refused, later))
                 and each(works, others)
                 and wait_for(lambda: len(workers()) == a.accounts - 1)
             )
@@ -492,24 +645,41 @@ def main():
             controller.send_signal(signal.SIGTERM)
             controller.wait(90)
             checks["nothing_is_left_running"] = workers() == []
-        text = log.read_text()
+        log_text = log.read_text()
         kept = [json.loads((accounts / f"{ws}.json").read_text())["files"] for ws in names]
-        checks["logs_have_no_account_data"] = not re.search("access-|native-account|example.test", text) and not any(
-            value in text for files in kept for value in files.values()
+        checks["logs_have_no_account_data"] = not re.search("access-|native-account|example.test", log_text) and not any(
+            value in log_text for files in kept for value in files.values()
         )
         asked = (google.root / "requests").read_text().splitlines()
         hosts = {line.split()[1].split("/")[0] for line in asked if line.startswith(("GET ", "POST "))}
         checks["only_expected_hosts"] = hosts == {"www.googleapis.com", "gmail.googleapis.com"}
         checks["no_anonymous_requests"] = not any(line.endswith(" nobody") for line in asked)
+        google.stop()
+        google = None
+        checks["scratch_cleaned"] = _remove_scratch(root)
     finally:
+        for cli in list(crash_clients.values()):
+            cli.close()
+        crash_clients.clear()
         if controller and controller.poll() is None:
             controller.terminate()
-            controller.wait(90)
-        google.stop()
+            try:
+                controller.wait(90)
+            except subprocess.TimeoutExpired:
+                controller.kill()
+                controller.wait(10)
+        if google is not None:
+            google.stop()
+        if log.exists() and not log_text:
+            try:
+                log_text = log.read_text()
+            except OSError:
+                pass
+        _remove_scratch(root)
     if failures:
         report["failures"] = failures
     print(json.dumps(report, indent=2))
-    sys.exit(0 if all(checks.values()) and not failures else "some checks failed:\n" + log.read_text())
+    sys.exit(0 if all(checks.values()) and not failures else "some checks failed:\n" + log_text)
 
 
 if __name__ == "__main__":

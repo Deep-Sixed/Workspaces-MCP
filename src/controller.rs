@@ -91,13 +91,19 @@ struct Slot {
     failures: u32,
 }
 
+struct DirtyWorker {
+    name: String,
+    workspace: String,
+    container_id: Option<String>,
+}
+
 enum Phase {
     Empty,
     Starting,
     Running(Arc<Worker>),
     Stopping,
     /// Cleanup could not be confirmed. Retried until it is.
-    Dirty(String),
+    Dirty(DirtyWorker),
 }
 
 #[derive(Debug)]
@@ -610,9 +616,9 @@ impl Controller {
                             state.slot(index).phase = Phase::Empty;
                             state.workers -= 1;
                         }
-                        Err(Some(name)) => {
+                        Err(Some(dirty)) => {
                             let slot = state.slot(index);
-                            slot.phase = Phase::Dirty(name);
+                            slot.phase = Phase::Dirty(dirty);
                             slot.retry();
                         }
                     }
@@ -649,12 +655,18 @@ impl Controller {
         index: u64,
     ) -> (MutexGuard<'a, State>, bool) {
         let slot = state.slot(index);
-        let Phase::Dirty(name) = std::mem::replace(&mut slot.phase, Phase::Stopping) else {
+        let Phase::Dirty(dirty) = std::mem::replace(&mut slot.phase, Phase::Stopping) else {
             unreachable!("only called for a dirty slot");
         };
         slot.start_at = None;
         drop(state);
-        let removed = podman::remove(&self.config, &name).is_ok();
+        let removed = podman::remove_worker(
+            &self.config,
+            &dirty.workspace,
+            &dirty.name,
+            dirty.container_id.as_deref(),
+        )
+        .is_ok();
         let mut state = self.state.lock().unwrap();
         self.changed.notify_all();
         let slot = state.slot(index);
@@ -664,7 +676,7 @@ impl Controller {
             slot.start_at = slot.kept.then(Instant::now);
             state.workers -= 1;
         } else {
-            slot.phase = Phase::Dirty(name);
+            slot.phase = Phase::Dirty(dirty);
             slot.retry();
         }
         (state, removed)
@@ -686,13 +698,14 @@ impl Controller {
         }
     }
 
-    /// On failure returns the container name if it may still exist.
-    fn start_worker(self: &Arc<Self>, index: u64) -> Result<Arc<Worker>, Option<String>> {
+    /// On failure returns the dirty worker record if it may still exist.
+    fn start_worker(self: &Arc<Self>, index: u64) -> Result<Arc<Worker>, Option<DirtyWorker>> {
         let (ws, login) = self.ready(index).map_err(|_| None)?;
         let account = match self.state.lock().unwrap().slots.get(&index) {
             Some(slot) => slot.account.clone(),
             None => return Err(None),
         };
+        let workspace_id = ws.id.clone();
         let suffix = random_hex(6).map_err(|_| None)?;
         let name = format!("wsmcp-{}-{}-{suffix}", self.config.instance, ws.id);
         let began = Instant::now();
@@ -712,7 +725,11 @@ impl Controller {
             }
             Err(e) => {
                 crate::log(&format!("worker {name} failed to start: {}", e.message));
-                Err((!e.clean).then_some(name))
+                Err((!e.clean).then_some(DirtyWorker {
+                    name,
+                    workspace: workspace_id,
+                    container_id: e.container_id,
+                }))
             }
         }
     }
@@ -838,7 +855,11 @@ impl Controller {
             }
             state.workers -= 1;
         } else {
-            slot.phase = Phase::Dirty(worker.name.clone());
+            slot.phase = Phase::Dirty(DirtyWorker {
+                name: worker.name.clone(),
+                workspace: worker.workspace.id.clone(),
+                container_id: worker.container_id(),
+            });
             slot.retry();
         }
         self.changed.notify_all();

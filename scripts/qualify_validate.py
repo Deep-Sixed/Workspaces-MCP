@@ -7,18 +7,35 @@ Exit codes:
   2 -> PARTIAL (missing mandatory measurement, schema field, or evidence)
 
 Never uses Python `assert` statements for qualification decisions (P2-05).
+
+Translated Podman invocation contract (P1-04):
+  The controller invokes:
+    podman --runtime=<rt> run --rm --interactive --pull=never ...
+  `trace-podman` splits global options from `run` and translates it into:
+    1. podman <global_args> create <sub_args>        (returns 64-hex container ID)
+    2. podman <global_args> inspect --type container --format json <cid>
+       (verifies Id, pinned Image digest, OCIRuntime, instance, workspace BEFORE start)
+    3. exec podman <global_args> start --attach --interactive <cid>
+       (inherits stdin/stdout/stderr streams directly, forwards EOF and exit status,
+        uses Podman's default --sig-proxy behavior, and honors --rm removal on exit)
+  Actual end-to-end krun compatibility of this translated sequence remains subject
+  to a separately authorized disposable synthetic smoke test on P70.
 """
 
 import datetime
+import errno
 import fcntl
 import hashlib
 import json
 import math
 import os
 import pathlib
+import re
+import select
 import shlex
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import time
@@ -50,6 +67,27 @@ PODMAN_VALUE_FLAGS = {
     "-r",
 }
 
+ANCILLARY_CONTAINER_STATUSES = {
+    "attach",
+    "init",
+    "cleanup",
+    "die",
+    "died",
+    "mount",
+    "unmount",
+    "stop",
+    "kill",
+    "exited",
+    "sync",
+    "checkpoint",
+    "restore",
+    "pause",
+    "unpause",
+    "oom",
+}
+
+PERMITTED_NON_CONTAINER_EVENT_TYPES = {"image", "network", "volume", "system", "pod"}
+
 EXPECTED_CMD_GATES = [
     "g1-fmt",
     "g1-clippy",
@@ -60,6 +98,17 @@ EXPECTED_CMD_GATES = [
     "g2-build-mock-image",
     "g4-build-google-image",
 ]
+
+EXPECTED_CMD_SUBSTRINGS = {
+    "g1-fmt": ("fmt", "--check"),
+    "g1-clippy": ("clippy", "--all-targets", "--locked", "-D", "warnings"),
+    "g1-test": ("test", "--locked", "--no-fail-fast"),
+    "g1-script-tests": ("test_qualify_p70.py",),
+    "g1-build": ("build", "--release", "--locked", "--bins", "--examples"),
+    "g2-build-mock-worker": ("mock_worker", "x86_64-unknown-linux-musl"),
+    "g2-build-mock-image": ("build", "examples/Containerfile"),
+    "g4-build-google-image": ("build", "workers/google-workspace/Containerfile"),
+}
 
 EXPECTED_EXECUTION_ORDER = [
     "g0-kvm",
@@ -79,9 +128,11 @@ EXPECTED_EXECUTION_ORDER = [
     *[f"g5-native-2-run{i}" for i in range(1, 11)],
     *[f"g6-native-6-run{i}" for i in range(1, 11)],
     "g7-idle-native-mock",
+    "worker-runtime-reconciliation",
+    "cleanup-verification",
 ]
 
-EXPECTED_MANIFEST_GATES = [*EXPECTED_EXECUTION_ORDER, "worker-runtime-reconciliation"]
+EXPECTED_MANIFEST_GATES = list(EXPECTED_EXECUTION_ORDER)
 
 EXPECTED_JSON_GATES = [
     ("g2-microvm", "microvm", None),
@@ -102,6 +153,7 @@ REQUIRED_PROVENANCE_KEYS = [
     "rustc_verbose",
     "cargo",
     "podman",
+    "event_logger",
     "uname",
     "kernel",
     "machine",
@@ -114,11 +166,19 @@ REQUIRED_PROVENANCE_KEYS = [
     "git",
     "python3",
     "env_controls",
+    "effective_cargo_configs",
+    "tool_identities",
+    "external_build_inputs",
 ]
 
 MAX_BINARY_BYTES = 10 * 1024 * 1024
 MAX_IDLE_RSS_BYTES = 20 * 1024 * 1024
 MAX_IDLE_CPU_PERCENT = 0.5
+MIN_MEMORY_TOTAL_BYTES = 256 * 1024 * 1024
+
+RFC3339_UTC_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?Z$")
+RUSTC_VER_RE = re.compile(r"\brustc\s+\d+\.\d+(?:\.\d+)?")
+INVENTORY_LINE_RE = re.compile(r"^([0-9a-f]{64})\s+(\S+)(?:\s+.*)?$")
 
 
 def utc_now():
@@ -149,10 +209,7 @@ def normalize_image_id(value):
     if not isinstance(value, str):
         return None
     raw = value.strip().lower()
-    if raw.startswith("sha256:"):
-        digest = raw[7:]
-    else:
-        digest = raw
+    digest = raw[7:] if raw.startswith("sha256:") else raw
     if not is_hex(digest, 64):
         return None
     return f"sha256:{digest}"
@@ -167,6 +224,81 @@ def sha256_file(path):
                 break
             h.update(chunk)
     return h.hexdigest()
+
+
+def build_canonical_plan(run_id, mock_img, google_img, probe_cid, barrier_cid):
+    """Authoritative 37-gate qualification plan derived from pinned code and build identities."""
+    mock_norm = normalize_image_id(mock_img)
+    google_norm = normalize_image_id(google_img)
+    gates = {
+        "g2-microvm": {
+            "gate": "g2",
+            "repetition": "1",
+            "image_id": mock_norm,
+            "instance": f"{run_id}-g2",
+            "min_workers": 4,
+            "allowed_workspaces": ["alpha", "beta"],
+            "resource_report": None,
+        },
+        "g3-idle-synthetic": {
+            "gate": "g3",
+            "repetition": "1",
+            "image_id": mock_norm,
+            "instance": f"{run_id}-g3",
+            "min_workers": 200,
+            "allowed_workspaces": ["alpha", "beta"],
+            "resource_report": "g3-idle-synthetic.json",
+        },
+        "g4-google-worker": {
+            "gate": "g4",
+            "repetition": "1",
+            "image_id": google_norm,
+            "instance": f"{run_id}-g4",
+            "min_workers": 2,
+            "allowed_workspaces": ["alpha", "beta"],
+            "resource_report": None,
+        },
+        **{
+            f"g5-native-2-run{i}": {
+                "gate": "g5",
+                "repetition": str(i),
+                "image_id": google_norm,
+                "instance": f"{run_id}-g5-r{i}",
+                "min_workers": 2,
+                "allowed_workspaces": ["account-1", "account-2", "account-3"],
+                "resource_report": None,
+            }
+            for i in range(1, 11)
+        },
+        **{
+            f"g6-native-6-run{i}": {
+                "gate": "g6",
+                "repetition": str(i),
+                "image_id": google_norm,
+                "instance": f"{run_id}-g6-r{i}",
+                "min_workers": 6,
+                "allowed_workspaces": [f"account-{k}" for k in range(1, 8)],
+                "resource_report": None,
+            }
+            for i in range(1, 11)
+        },
+        "g7-idle-native-mock": {
+            "gate": "g7",
+            "repetition": "1",
+            "image_id": mock_norm,
+            "instance": f"{run_id}-g7",
+            "min_workers": 200,
+            "allowed_workspaces": ["alpha", "beta"],
+            "resource_report": "g7-idle-native-mock.json",
+        },
+    }
+    return {
+        "expected_runtime": "krun",
+        "allowed_instances": [spec["instance"] for spec in gates.values()],
+        "probe_instances": [f"{run_id}-probe", f"{run_id}-barrier"],
+        "probe_container_ids": [probe_cid, barrier_cid],
+        "gates": gates,
+    }
 
 
 def load_json_result(path):
@@ -213,6 +345,8 @@ def flock_append_line(path, line):
 
 
 def run_bounded(cmd, timeout=30):
+    if timeout <= 0:
+        return 124, "", "overall cleanup deadline exceeded", True
     try:
         res = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
         return res.returncode, res.stdout, res.stderr, False
@@ -268,22 +402,26 @@ def read_lines_set(path):
 
 
 def parse_owned_containers(path, all_owned_instances):
-    """Parse '<64-hex-cid> <instance>' entries; flag invalid/unowned entries."""
+    """Parse '<64-hex-cid> <instance> <workspace>' entries into {cid: (instance, workspace)}."""
     p = pathlib.Path(path)
-    valid = []
+    mapping = {}
     invalid_count = 0
     if not p.exists():
-        return valid, invalid_count
+        return mapping, invalid_count
     for line in p.read_text().splitlines():
         stripped = line.strip()
         if not stripped:
             continue
         parts = stripped.split()
-        if len(parts) != 2 or not is_hex(parts[0], 64) or parts[1] not in all_owned_instances:
+        if len(parts) != 3 or not is_hex(parts[0], 64) or parts[1] not in all_owned_instances or not parts[2]:
             invalid_count += 1
             continue
-        valid.append((parts[0], parts[1]))
-    return valid, invalid_count
+        cid, inst, ws = parts
+        if cid in mapping and mapping[cid] != (inst, ws):
+            invalid_count += 1
+            continue
+        mapping[cid] = (inst, ws)
+    return mapping, invalid_count
 
 
 def parse_inspect_object(stdout_text):
@@ -303,10 +441,26 @@ def cmd_trace_podman(args):
     registry = os.environ.get("WSMCP_WORKER_REGISTRY", "")
     owned_containers = os.environ.get("WSMCP_OWNED_CONTAINERS", "")
     allowed_file = os.environ.get("WSMCP_ALLOWED_INSTANCES", "")
-    gate = os.environ.get("WSMCP_CURRENT_GATE", "unknown")
-    rep = os.environ.get("WSMCP_CURRENT_REP", "1")
-    if not (real_podman and registry and owned_containers and allowed_file):
-        sys.stderr.write("FAIL: missing WSMCP_* tracing environment variables\n")
+    expected_runtime = os.environ.get("WSMCP_EXPECTED_RUNTIME", "")
+    expected_image_raw = os.environ.get("WSMCP_EXPECTED_IMAGE", "")
+    expected_instance = os.environ.get("WSMCP_EXPECTED_INSTANCE", "")
+    expected_image = normalize_image_id(expected_image_raw)
+    gate = os.environ.get("WSMCP_CURRENT_GATE", "")
+    rep = os.environ.get("WSMCP_CURRENT_REP", "")
+    allowed_ws_raw = os.environ.get("WSMCP_ALLOWED_WORKSPACES", "").strip()
+    allowed_workspaces = {w.strip() for w in allowed_ws_raw.split(",") if w.strip()} if allowed_ws_raw else set()
+    if not (
+        real_podman
+        and registry
+        and owned_containers
+        and allowed_file
+        and is_nonempty_str(expected_runtime)
+        and expected_image is not None
+        and is_nonempty_str(expected_instance)
+        and is_nonempty_str(gate)
+        and is_nonempty_str(rep)
+    ):
+        sys.stderr.write("FAIL: missing or invalid WSMCP_* tracing/expectation environment variables\n")
         return 125
 
     global_args, subcmd, sub_args = parse_podman_global_and_subcmd(args)
@@ -318,7 +472,12 @@ def cmd_trace_podman(args):
             return 127
 
     allowed_instances = read_lines_set(allowed_file)
+    if expected_instance not in allowed_instances:
+        sys.stderr.write(f"FAIL: expected instance {expected_instance!r} not in allowed instances\n")
+        return 125
+
     req_name = extract_requested_name(sub_args)
+    create_started_ns = time.time_ns()
     create_cmd = [real_podman, *global_args, "create", *sub_args]
     c_rc, c_out, c_err, c_to = run_bounded(create_cmd, timeout=30)
     cid = c_out.strip()
@@ -328,6 +487,7 @@ def cmd_trace_podman(args):
             json.dumps({
                 "action": "create_failed",
                 "ts_utc": utc_now(),
+                "create_started_ns": create_started_ns,
                 "ts_ns": time.time_ns(),
                 "exit_code": c_rc,
                 "timed_out": c_to,
@@ -370,14 +530,16 @@ def cmd_trace_podman(args):
         reason = "inspect_invalid_json"
     elif inspected_id != cid:
         reason = f"id_mismatch:{inspected_id!r}"
-    elif norm_img is None:
-        reason = f"invalid_image_id:{raw_img!r}"
-    elif not is_nonempty_str(oci_runtime):
-        reason = "missing_oci_runtime"
-    elif not isinstance(instance, str) or instance not in allowed_instances:
-        reason = f"unowned_instance:{instance!r}"
+    elif norm_img != expected_image:
+        reason = f"image_mismatch:{norm_img!r}!={expected_image!r}"
+    elif oci_runtime != expected_runtime:
+        reason = f"runtime_mismatch:{oci_runtime!r}!={expected_runtime!r}"
+    elif not isinstance(instance, str) or instance != expected_instance or instance not in allowed_instances:
+        reason = f"instance_mismatch:{instance!r}!={expected_instance!r}"
     elif not is_nonempty_str(workspace):
         reason = "missing_workspace"
+    elif allowed_workspaces and workspace not in allowed_workspaces:
+        reason = f"unexpected_workspace:{workspace!r}"
 
     if reason is not None:
         flock_append_line(
@@ -385,6 +547,7 @@ def cmd_trace_podman(args):
             json.dumps({
                 "action": "inspect_failed",
                 "ts_utc": utc_now(),
+                "create_started_ns": create_started_ns,
                 "ts_ns": time.time_ns(),
                 "container_id": cid,
                 "exit_code": i_rc,
@@ -395,18 +558,19 @@ def cmd_trace_podman(args):
                 "repetition": str(rep),
             }) + "\n",
         )
-        # Only remove if ownership was positively verified by inspect.
-        if obj is not None and inspected_id == cid and isinstance(instance, str) and instance in allowed_instances:
+        # Only remove if exact ownership tuple was positively verified by inspect.
+        if obj is not None and inspected_id == cid and isinstance(instance, str) and instance == expected_instance and instance in allowed_instances:
             run_bounded([real_podman, *global_args, "rm", "-f", "--time=0", cid], timeout=15)
         sys.stderr.write(f"FAIL: trace-podman inspect rejected {cid}: {reason}\n")
         return 124 if i_to else 125
 
-    flock_append_line(owned_containers, f"{cid} {instance}\n")
+    flock_append_line(owned_containers, f"{cid} {instance} {workspace}\n")
     flock_append_line(
         registry,
         json.dumps({
             "action": "created",
             "ts_utc": utc_now(),
+            "create_started_ns": create_started_ns,
             "ts_ns": time.time_ns(),
             "container_id": cid,
             "container_name": cname,
@@ -426,39 +590,136 @@ def cmd_trace_podman(args):
         return 127
 
 
-def read_proc_stat(pid):
+def _read_proc_stat_strict(pid):
     try:
         text = pathlib.Path(f"/proc/{pid}/stat").read_text()
         after = text.rsplit(") ", 1)[1].split()
         state = after[0]
         ppid = int(after[1])
         starttime = after[19]
-        return ppid, starttime, state
-    except Exception:
-        return None, None, None
+        return "ok", (ppid, starttime, state)
+    except (FileNotFoundError, ProcessLookupError):
+        return "gone", None
+    except OSError as exc:
+        if exc.errno in (errno.ENOENT, errno.ESRCH):
+            return "gone", None
+        return "unreadable", None
+    except (IndexError, ValueError):
+        return "unreadable", None
 
 
-def read_proc_uid(pid):
+def read_proc_stat(pid):
+    st, val = _read_proc_stat_strict(pid)
+    return val if st == "ok" else (None, None, None)
+
+
+def _read_proc_uid_strict(pid):
     try:
-        return os.stat(f"/proc/{pid}").st_uid
-    except Exception:
-        return None
+        return "ok", os.stat(f"/proc/{pid}").st_uid
+    except (FileNotFoundError, ProcessLookupError):
+        return "gone", None
+    except OSError as exc:
+        if exc.errno in (errno.ENOENT, errno.ESRCH):
+            return "gone", None
+        return "unreadable", None
 
 
-def read_proc_environ_has_token(pid, token_bytes):
+def _read_proc_environ_token_strict(pid, token_bytes):
     try:
         raw = pathlib.Path(f"/proc/{pid}/environ").read_bytes()
-    except Exception:
-        return False
+    except (FileNotFoundError, ProcessLookupError):
+        return "gone", None
+    except OSError as exc:
+        if exc.errno in (errno.ENOENT, errno.ESRCH):
+            return "gone", None
+        return "unreadable", None
     target = b"WSMCP_QUAL_RUN_TOKEN=" + token_bytes
-    return target in raw.split(b"\0")
+    return "ok", (target in raw.split(b"\0"))
 
 
-def read_proc_cmdline(pid):
+def _pidfd_check_target(pid, expected_start, my_uid, token_bytes, skip_pids):
+    """Open a pidfd bound to a verified run-token-bearing process; never matches cmdline substrings."""
+    if not is_valid_int(pid, 2) or pid in skip_pids:
+        return "skip", None
+    if not hasattr(os, "pidfd_open") or not hasattr(signal, "pidfd_send_signal"):
+        return "unreadable", None
     try:
-        return pathlib.Path(f"/proc/{pid}/cmdline").read_bytes()
+        fd = os.pidfd_open(pid, 0)
+    except ProcessLookupError:
+        return "gone", None
+    except OSError as exc:
+        if exc.errno == errno.ESRCH:
+            return "gone", None
+        return "unreadable", None
+
+    try:
+        try:
+            fdinfo = pathlib.Path(f"/proc/self/fdinfo/{fd}").read_text()
+            pid_lines = [ln.split(":", 1)[1].strip() for ln in fdinfo.splitlines() if ln.startswith("Pid:")]
+            if not pid_lines or pid_lines[0] != str(pid):
+                os.close(fd)
+                return "recycled", None
+        except OSError:
+            os.close(fd)
+            return "unreadable", None
+
+        uid_st, uid = _read_proc_uid_strict(pid)
+        if uid_st == "gone":
+            os.close(fd)
+            return "gone", None
+        if uid_st != "ok":
+            os.close(fd)
+            return "unreadable", None
+        if uid != my_uid:
+            os.close(fd)
+            return "recycled", None
+
+        st_kind, st_val = _read_proc_stat_strict(pid)
+        if st_kind == "gone":
+            os.close(fd)
+            return "gone", None
+        if st_kind != "ok":
+            os.close(fd)
+            return "unreadable", None
+        _, cur_start, cur_state = st_val
+        if cur_state == "Z":
+            os.close(fd)
+            return "gone", None
+        if expected_start and cur_start != expected_start:
+            os.close(fd)
+            return "recycled", None
+
+        tok_st, has_tok = _read_proc_environ_token_strict(pid, token_bytes)
+        if tok_st == "gone":
+            os.close(fd)
+            return "gone", None
+        if tok_st != "ok":
+            os.close(fd)
+            return "unreadable", None
+        if not has_tok:
+            os.close(fd)
+            return "no_token", None
+        return "ok", (fd, cur_start)
     except Exception:
-        return b""
+        os.close(fd)
+        raise
+
+
+def _pidfd_is_alive(fd, pid, expected_start, my_uid):
+    try:
+        r, _, _ = select.select([fd], [], [], 0)
+        if r:
+            return False
+    except OSError:
+        return False
+    uid_st, uid = _read_proc_uid_strict(pid)
+    if uid_st != "ok" or uid != my_uid:
+        return False
+    st_kind, st_val = _read_proc_stat_strict(pid)
+    if st_kind != "ok":
+        return False
+    _, cur_start, cur_state = st_val
+    return cur_state != "Z" and cur_start == expected_start
 
 
 def ancestor_pids(seed_pids):
@@ -513,7 +774,10 @@ def _rewrite_active_procs(path, transform):
 def cmd_active_proc_add(path, pid_str, role):
     pid = int(pid_str)
     _, starttime, _ = read_proc_stat(pid)
-    entry = {"pid": pid, "starttime": starttime or "", "role": role}
+    if not starttime:
+        sys.stderr.write(f"FAIL: cannot capture starttime for pid {pid}\n")
+        return 1
+    entry = {"pid": pid, "starttime": starttime, "role": role}
     _rewrite_active_procs(path, lambda items: [*items, entry])
     return 0
 
@@ -532,6 +796,83 @@ def cmd_proc_starttime(pid_str):
     return 0
 
 
+def cmd_stop_observer(events_pid_file, out_json_path, run_token):
+    """Stop the observer strictly via verified pidfd + run token (never cmdline substring)."""
+    token_bytes = run_token.encode("utf-8")
+    my_uid = os.getuid()
+    skip_pids = ancestor_pids([os.getpid()])
+    doc = {
+        "alive_before_stop": False,
+        "stop_signal": "NONE",
+        "remaining_alive": 0,
+        "verification": "unavailable",
+    }
+    p = pathlib.Path(events_pid_file)
+    if not p.exists() or not p.read_text().strip():
+        doc["verification"] = "no_pid_recorded"
+        pathlib.Path(out_json_path).write_text(json.dumps(doc, indent=2) + "\n")
+        return 1
+    parts = p.read_text().strip().split()
+    if len(parts) != 2 or not parts[0].isdigit():
+        doc["verification"] = "invalid_pid_file"
+        pathlib.Path(out_json_path).write_text(json.dumps(doc, indent=2) + "\n")
+        return 1
+    pid = int(parts[0])
+    expected_start = parts[1]
+    kind, handle = _pidfd_check_target(pid, expected_start, my_uid, token_bytes, skip_pids)
+    if kind == "gone":
+        doc["verification"] = "already_exited"
+        pathlib.Path(out_json_path).write_text(json.dumps(doc, indent=2) + "\n")
+        return 1
+    if kind != "ok":
+        doc["verification"] = kind
+        doc["remaining_alive"] = 0
+        pathlib.Path(out_json_path).write_text(json.dumps(doc, indent=2) + "\n")
+        return 1
+    fd, cur_start = handle
+    try:
+        doc["alive_before_stop"] = True
+        doc["verification"] = "verified_pidfd_token"
+        doc["stop_signal"] = "SIGTERM"
+        try:
+            signal.pidfd_send_signal(fd, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            if not _pidfd_is_alive(fd, pid, cur_start, my_uid):
+                break
+            time.sleep(0.05)
+        if _pidfd_is_alive(fd, pid, cur_start, my_uid):
+            doc["stop_signal"] = "SIGKILL"
+            try:
+                signal.pidfd_send_signal(fd, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            kill_deadline = time.monotonic() + 2.0
+            while time.monotonic() < kill_deadline:
+                if not _pidfd_is_alive(fd, pid, cur_start, my_uid):
+                    break
+                time.sleep(0.05)
+        alive_after = _pidfd_is_alive(fd, pid, cur_start, my_uid)
+        doc["remaining_alive"] = 1 if alive_after else 0
+    finally:
+        os.close(fd)
+    pathlib.Path(out_json_path).write_text(json.dumps(doc, indent=2) + "\n")
+    return 0 if (doc["remaining_alive"] == 0 and doc["stop_signal"] == "SIGTERM") else 1
+
+
+def _parse_bounded_float_env(name, default, low, high):
+    raw = os.environ.get(name, str(default))
+    try:
+        val = float(raw)
+    except ValueError:
+        return None, False
+    if not math.isfinite(val) or val < low or val > high:
+        return None, False
+    return val, True
+
+
 def cmd_cleanup(evidence_dir, real_podman, repo_root, worktree, run_id, run_token, runner_pid_str, events_pid_file):
     cleanup_began = time.monotonic()
     ev = pathlib.Path(evidence_dir)
@@ -548,257 +889,395 @@ def cmd_cleanup(evidence_dir, real_podman, repo_root, worktree, run_id, run_toke
     ownership_mismatches = 0
     late_containers_detected = 0
     stale_or_recycled_pids = 0
+    unreadable_proc_metadata = 0
     terminated_pids = 0
     remaining_pids = 0
     remaining_containers = 0
+    scratch_dirs_remaining = 0
+    cleanup_timed_out = False
     worktree_removed = True
 
-    # 1. Identify and stop positively verified run-owned processes (including process_group(0) descendants).
-    verified_targets = {}  # pid -> expected_starttime
+    stability_sec, stab_ok = _parse_bounded_float_env("WSMCP_CLEANUP_STABILITY_SEC", 1.0, 0.05, 10.0)
+    if not stab_ok:
+        stability_sec = 0.05
+        cleanup_rc = 1
+    deadline_sec, dl_ok = _parse_bounded_float_env("WSMCP_CLEANUP_DEADLINE_SEC", 90.0, 0.5, 300.0)
+    if not dl_ok:
+        deadline_sec = 10.0
+        cleanup_rc = 1
+    overall_deadline = cleanup_began + deadline_sec
 
-    def verify_registered_pid(pid, expected_start, role):
-        nonlocal stale_or_recycled_pids
-        if not is_valid_int(pid, 2) or pid in skip_pids:
+    def rem(cap):
+        nonlocal cleanup_timed_out, cleanup_rc
+        left = overall_deadline - time.monotonic()
+        if left <= 0:
+            cleanup_timed_out = True
+            cleanup_rc = 1
+            return 0.0
+        return min(cap, left)
+
+    # 1. Open verified pidfds strictly bound to WSMCP_QUAL_RUN_TOKEN (no cmdline substring matching).
+    verified_handles = {}  # pid -> (fd, expected_start)
+
+    def close_all_handles():
+        for fd, _ in list(verified_handles.values()):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        verified_handles.clear()
+
+    def register_pid_handle(pid, expected_start):
+        nonlocal stale_or_recycled_pids, unreadable_proc_metadata, cleanup_rc
+        if not is_valid_int(pid, 2) or pid in skip_pids or pid in verified_handles:
             return
-        uid = read_proc_uid(pid)
-        _, cur_start, cur_state = read_proc_stat(pid)
-        if cur_start is None or cur_state == "Z":
+        kind, handle = _pidfd_check_target(pid, expected_start, my_uid, token_bytes, skip_pids)
+        if kind == "ok":
+            verified_handles[pid] = handle
+        elif kind == "gone" or kind == "skip":
             return
-        if uid != my_uid or not expected_start or cur_start != expected_start:
-            stale_or_recycled_pids += 1
-            return
-        has_tok = read_proc_environ_has_token(pid, token_bytes)
-        if has_tok or (role == "events" and b"podman" in read_proc_cmdline(pid)):
-            verified_targets[pid] = cur_start
+        elif kind == "unreadable":
+            unreadable_proc_metadata += 1
+            cleanup_rc = 1
         else:
             stale_or_recycled_pids += 1
 
-    active_file = ev / "active-procs.jsonl"
-    if active_file.exists():
-        for line in active_file.read_text().splitlines():
-            if not line.strip():
-                continue
+    try:
+        active_file = ev / "active-procs.jsonl"
+        if active_file.exists():
+            for line in active_file.read_text().splitlines():
+                if not line.strip():
+                    continue
+                try:
+                    rec = json.loads(line)
+                except Exception:
+                    stale_or_recycled_pids += 1
+                    cleanup_rc = 1
+                    continue
+                if not isinstance(rec, dict):
+                    stale_or_recycled_pids += 1
+                    cleanup_rc = 1
+                    continue
+                register_pid_handle(rec.get("pid"), str(rec.get("starttime") or ""))
+
+        ev_pid_path = pathlib.Path(events_pid_file)
+        if ev_pid_path.exists():
+            content = ev_pid_path.read_text().strip()
+            if content:
+                parts = content.split()
+                if len(parts) == 2 and parts[0].isdigit():
+                    register_pid_handle(int(parts[0]), parts[1])
+                else:
+                    stale_or_recycled_pids += 1
+                    cleanup_rc = 1
+
+        proc_root = pathlib.Path("/proc")
+
+        def scan_token_handles():
+            nonlocal unreadable_proc_metadata, cleanup_rc
+            found = {}
+            if not proc_root.exists():
+                unreadable_proc_metadata += 1
+                cleanup_rc = 1
+                return found
             try:
-                rec = json.loads(line)
-            except Exception:
-                stale_or_recycled_pids += 1
-                continue
-            if not isinstance(rec, dict):
-                stale_or_recycled_pids += 1
-                continue
-            verify_registered_pid(rec.get("pid"), str(rec.get("starttime") or ""), str(rec.get("role") or ""))
-
-    ev_pid_path = pathlib.Path(events_pid_file)
-    if ev_pid_path.exists():
-        content = ev_pid_path.read_text().strip()
-        if content:
-            parts = content.split()
-            if len(parts) == 2 and parts[0].isdigit():
-                verify_registered_pid(int(parts[0]), parts[1], "events")
-            else:
-                stale_or_recycled_pids += 1
-
-    proc_root = pathlib.Path("/proc")
-
-    def scan_token_targets():
-        found = {}
-        if proc_root.exists():
-            for entry in proc_root.iterdir():
+                entries = list(proc_root.iterdir())
+            except OSError:
+                unreadable_proc_metadata += 1
+                cleanup_rc = 1
+                return found
+            for entry in entries:
                 if not entry.name.isdigit():
                     continue
                 pid = int(entry.name)
                 if pid in skip_pids or pid <= 1:
                     continue
-                if read_proc_uid(pid) != my_uid:
+                uid_st, uid = _read_proc_uid_strict(pid)
+                if uid_st == "gone":
                     continue
-                _, cur_start, cur_state = read_proc_stat(pid)
-                if not cur_start or cur_state == "Z":
+                if uid_st != "ok":
+                    unreadable_proc_metadata += 1
+                    cleanup_rc = 1
                     continue
-                if read_proc_environ_has_token(pid, token_bytes):
-                    found[pid] = cur_start
-        return found
+                if uid != my_uid:
+                    continue
+                kind, handle = _pidfd_check_target(pid, "", my_uid, token_bytes, skip_pids)
+                if kind == "ok":
+                    found[pid] = handle
+                elif kind == "unreadable":
+                    unreadable_proc_metadata += 1
+                    cleanup_rc = 1
+            return found
 
-    # Scan /proc for any non-zombie descendant carrying our exact WSMCP_QUAL_RUN_TOKEN.
-    verified_targets.update(scan_token_targets())
+        for pid, (fd, st) in scan_token_handles().items():
+            if pid in verified_handles:
+                os.close(fd)
+            else:
+                verified_handles[pid] = (fd, st)
 
-    def alive_with_starttime(pid, expected_start):
-        uid = read_proc_uid(pid)
-        _, cur_start, cur_state = read_proc_stat(pid)
-        return cur_start is not None and cur_state != "Z" and uid == my_uid and cur_start == expected_start
-
-    for pid, expected_start in list(verified_targets.items()):
-        if alive_with_starttime(pid, expected_start):
-            try:
-                os.kill(pid, signal.SIGTERM)
-                terminated_pids += 1
-            except ProcessLookupError:
-                pass
-            except PermissionError:
-                stale_or_recycled_pids += 1
-
-    deadline = time.monotonic() + 5.0
-    while time.monotonic() < deadline:
-        if not any(alive_with_starttime(p, s) for p, s in verified_targets.items()):
-            break
-        time.sleep(0.05)
-
-    # Re-scan before SIGKILL to catch children spawned during SIGTERM teardown.
-    verified_targets.update(scan_token_targets())
-
-    for pid, expected_start in list(verified_targets.items()):
-        if alive_with_starttime(pid, expected_start):
-            if read_proc_environ_has_token(pid, token_bytes) or b"podman" in read_proc_cmdline(pid):
+        for pid, (fd, cur_start) in list(verified_handles.items()):
+            if rem(1.0) <= 0:
+                break
+            if _pidfd_is_alive(fd, pid, cur_start, my_uid):
                 try:
-                    os.kill(pid, signal.SIGKILL)
+                    signal.pidfd_send_signal(fd, signal.SIGTERM)
+                    terminated_pids += 1
                 except ProcessLookupError:
                     pass
                 except PermissionError:
+                    stale_or_recycled_pids += 1
+                    cleanup_rc = 1
+
+        term_wait = min(5.0, max(0.0, overall_deadline - time.monotonic()))
+        term_deadline = time.monotonic() + term_wait
+        while time.monotonic() < term_deadline:
+            if not any(_pidfd_is_alive(fd, p, s, my_uid) for p, (fd, s) in verified_handles.items()):
+                break
+            time.sleep(0.05)
+
+        # Re-scan before SIGKILL to catch children spawned during SIGTERM teardown.
+        for pid, (fd, st) in scan_token_handles().items():
+            if pid in verified_handles:
+                os.close(fd)
+            else:
+                verified_handles[pid] = (fd, st)
+
+        for pid, (fd, cur_start) in list(verified_handles.items()):
+            if rem(1.0) <= 0:
+                break
+            if _pidfd_is_alive(fd, pid, cur_start, my_uid):
+                try:
+                    signal.pidfd_send_signal(fd, signal.SIGKILL)
+                except ProcessLookupError:
                     pass
+                except PermissionError:
+                    stale_or_recycled_pids += 1
+                    cleanup_rc = 1
 
-    kill_deadline = time.monotonic() + 2.0
-    while time.monotonic() < kill_deadline:
-        if not any(alive_with_starttime(p, s) for p, s in verified_targets.items()):
-            break
-        time.sleep(0.05)
+        kill_wait = min(2.0, max(0.0, overall_deadline - time.monotonic()))
+        kill_deadline = time.monotonic() + kill_wait
+        while time.monotonic() < kill_deadline:
+            if not any(_pidfd_is_alive(fd, p, s, my_uid) for p, (fd, s) in verified_handles.items()):
+                break
+            time.sleep(0.05)
 
-    # Verify zero non-zombie processes carrying this run token remain.
-    remaining_pids = len(scan_token_targets())
-    if remaining_pids > 0:
-        cleanup_rc = 1
-
-    # 2. Collect strictly verified container ID candidates.
-    owned_instances = read_lines_set(ev / "owned-instances.txt")
-    aux_instances = read_lines_set(ev / "auxiliary-instances.txt")
-    all_owned_instances = owned_instances | aux_instances
-
-    registered_pairs, invalid_entries = parse_owned_containers(ev / "owned-containers.txt", all_owned_instances)
-    if invalid_entries > 0:
-        ownership_mismatches += invalid_entries
-        cleanup_rc = 1
-
-    registered_cids = {cid for cid, _ in registered_pairs}
-    candidates = set(registered_cids)
-
-    def list_instance_cids(inst):
-        nonlocal inventory_status, cleanup_rc
-        rc, out, _, timed_out = run_bounded(
-            [real_podman, "ps", "--all", "--quiet", "--no-trunc", "--filter", f"label=io.workspaces-mcp.instance={inst}"],
-            timeout=30,
-        )
-        if timed_out or rc != 0:
-            inventory_status = "UNAVAILABLE"
+        alive_verified = sum(1 for p, (fd, s) in verified_handles.items() if _pidfd_is_alive(fd, p, s, my_uid))
+        rescanned = scan_token_handles()
+        for fd, _ in rescanned.values():
+            os.close(fd)
+        remaining_pids = max(alive_verified, len(rescanned))
+        if remaining_pids > 0:
             cleanup_rc = 1
-            return None
-        found = set()
-        for line in out.splitlines():
-            val = line.strip()
-            if not val:
-                continue
-            if not is_hex(val, 64):
+
+        # 2. Collect strictly verified container IDs with exact (instance, workspace) tuples.
+        owned_instances = read_lines_set(ev / "owned-instances.txt")
+        aux_instances = read_lines_set(ev / "auxiliary-instances.txt")
+        all_owned_instances = owned_instances | aux_instances
+
+        registered_map, invalid_entries = parse_owned_containers(ev / "owned-containers.txt", all_owned_instances)
+        if invalid_entries > 0:
+            ownership_mismatches += invalid_entries
+            cleanup_rc = 1
+
+        registered_cids = set(registered_map.keys())
+        candidates = set(registered_cids)
+
+        def list_instance_cids(inst):
+            nonlocal inventory_status, cleanup_rc
+            timeout = rem(30)
+            if timeout <= 0:
+                inventory_status = "UNAVAILABLE"
+                return None
+            rc, out, _, timed_out = run_bounded(
+                [real_podman, "ps", "--all", "--quiet", "--no-trunc", "--filter", f"label=io.workspaces-mcp.instance={inst}"],
+                timeout=timeout,
+            )
+            if timed_out or rc != 0:
                 inventory_status = "UNAVAILABLE"
                 cleanup_rc = 1
-                continue
-            found.add(val)
-        return found
+                return None
+            found = set()
+            for line in out.splitlines():
+                val = line.strip()
+                if not val:
+                    continue
+                if not is_hex(val, 64):
+                    inventory_status = "UNAVAILABLE"
+                    cleanup_rc = 1
+                    continue
+                found.add(val)
+            return found
 
-    def remove_if_owned(cid):
-        nonlocal inventory_status, cleanup_rc, ownership_mismatches, failed_removals, removed_containers
-        e_rc, _, _, e_to = run_bounded([real_podman, "container", "exists", cid], timeout=15)
-        if e_to or e_rc not in (0, 1):
-            inventory_status = "UNAVAILABLE"
-            cleanup_rc = 1
-            return "error"
-        if e_rc == 1:
-            return "absent"
-        i_rc, i_out, _, i_to = run_bounded(
-            [real_podman, "inspect", "--type", "container", "--format", "json", cid],
-            timeout=15,
-        )
-        if i_to or i_rc != 0:
-            inventory_status = "UNAVAILABLE"
-            cleanup_rc = 1
-            return "error"
-        obj = parse_inspect_object(i_out)
-        if obj is None:
-            inventory_status = "UNAVAILABLE"
-            cleanup_rc = 1
-            return "error"
-        labels = ((obj.get("Config") or {}).get("Labels")) if isinstance(obj.get("Config"), dict) else None
-        inst = labels.get("io.workspaces-mcp.instance") if isinstance(labels, dict) else None
-        if obj.get("Id") != cid or not isinstance(inst, str) or inst not in all_owned_instances:
-            ownership_mismatches += 1
-            cleanup_rc = 1
-            return "mismatch"
-        r_rc, _, _, r_to = run_bounded([real_podman, "rm", "-f", "--time=0", cid], timeout=30)
-        if r_to or r_rc != 0:
-            failed_removals += 1
-            cleanup_rc = 1
-            return "failed"
-        removed_containers += 1
-        return "removed"
-
-    for inst in sorted(all_owned_instances):
-        found = list_instance_cids(inst)
-        if found:
-            candidates.update(found)
-
-    for cid in sorted(candidates):
-        remove_if_owned(cid)
-
-    # 3. Two consecutive stability sweeps to catch late container creation.
-    try:
-        stability_sec = float(os.environ.get("WSMCP_CLEANUP_STABILITY_SEC", "1.0"))
-        if not math.isfinite(stability_sec) or stability_sec < 0.0:
-            stability_sec = 1.0
-    except ValueError:
-        stability_sec = 1.0
-
-    def sweep_owned():
-        nonlocal inventory_status, cleanup_rc
-        present = set()
-        for inst in sorted(all_owned_instances):
-            found = list_instance_cids(inst)
-            if found:
-                present.update(found)
-        for cid in sorted(registered_cids):
-            e_rc, _, _, e_to = run_bounded([real_podman, "container", "exists", cid], timeout=15)
+        def remove_if_owned(cid):
+            nonlocal inventory_status, cleanup_rc, ownership_mismatches, failed_removals, removed_containers
+            timeout = rem(15)
+            if timeout <= 0:
+                inventory_status = "UNAVAILABLE"
+                return "error"
+            e_rc, _, _, e_to = run_bounded([real_podman, "container", "exists", cid], timeout=timeout)
             if e_to or e_rc not in (0, 1):
                 inventory_status = "UNAVAILABLE"
                 cleanup_rc = 1
-            elif e_rc == 0:
-                present.add(cid)
-        return present
+                return "error"
+            if e_rc == 1:
+                return "absent"
+            timeout = rem(15)
+            if timeout <= 0:
+                inventory_status = "UNAVAILABLE"
+                return "error"
+            i_rc, i_out, _, i_to = run_bounded(
+                [real_podman, "inspect", "--type", "container", "--format", "json", cid],
+                timeout=timeout,
+            )
+            if i_to or i_rc != 0:
+                inventory_status = "UNAVAILABLE"
+                cleanup_rc = 1
+                return "error"
+            obj = parse_inspect_object(i_out)
+            if obj is None:
+                inventory_status = "UNAVAILABLE"
+                cleanup_rc = 1
+                return "error"
+            labels = ((obj.get("Config") or {}).get("Labels")) if isinstance(obj.get("Config"), dict) else None
+            inst = labels.get("io.workspaces-mcp.instance") if isinstance(labels, dict) else None
+            ws = labels.get("io.workspaces-mcp.workspace") if isinstance(labels, dict) else None
+            if obj.get("Id") != cid or not isinstance(inst, str) or inst not in all_owned_instances:
+                ownership_mismatches += 1
+                cleanup_rc = 1
+                return "mismatch"
+            if cid in registered_map:
+                exp_inst, exp_ws = registered_map[cid]
+                if inst != exp_inst or ws != exp_ws:
+                    ownership_mismatches += 1
+                    cleanup_rc = 1
+                    return "mismatch"
+            timeout = rem(30)
+            if timeout <= 0:
+                failed_removals += 1
+                return "failed"
+            r_rc, _, _, r_to = run_bounded([real_podman, "rm", "-f", "--time=0", cid], timeout=timeout)
+            if r_to or r_rc != 0:
+                failed_removals += 1
+                cleanup_rc = 1
+                return "failed"
+            removed_containers += 1
+            return "removed"
 
-    sweep1 = sweep_owned()
-    if sweep1:
-        for cid in sorted(sweep1):
+        for inst in sorted(all_owned_instances):
+            found = list_instance_cids(inst)
+            if found:
+                candidates.update(found)
+
+        for cid in sorted(candidates):
             remove_if_owned(cid)
-    time.sleep(stability_sec)
-    sweep2 = sweep_owned()
-    if sweep2:
-        late_containers_detected += len(sweep2)
-        cleanup_rc = 1
-        for cid in sorted(sweep2):
-            res = remove_if_owned(cid)
-            if res != "removed" and res != "absent":
-                remaining_containers += 1
-        sweep3 = sweep_owned()
-        remaining_containers = max(remaining_containers, len(sweep3))
-    else:
-        remaining_containers = 0
 
-    if remaining_containers > 0:
-        cleanup_rc = 1
+        def sweep_owned():
+            nonlocal inventory_status, cleanup_rc
+            present = set()
+            for inst in sorted(all_owned_instances):
+                found = list_instance_cids(inst)
+                if found:
+                    present.update(found)
+            for cid in sorted(registered_cids):
+                timeout = rem(15)
+                if timeout <= 0:
+                    inventory_status = "UNAVAILABLE"
+                    break
+                e_rc, _, _, e_to = run_bounded([real_podman, "container", "exists", cid], timeout=timeout)
+                if e_to or e_rc not in (0, 1):
+                    inventory_status = "UNAVAILABLE"
+                    cleanup_rc = 1
+                elif e_rc == 0:
+                    present.add(cid)
+            return present
 
-    # 4. Bounded detached worktree removal.
-    if worktree and os.path.isdir(worktree):
-        wt_rc, _, _, wt_to = run_bounded(
-            ["git", "-C", repo_root, "worktree", "remove", "--force", worktree],
-            timeout=30,
-        )
-        if wt_to or wt_rc != 0:
-            worktree_removed = False
+        sweep1 = sweep_owned()
+        if sweep1:
+            for cid in sorted(sweep1):
+                remove_if_owned(cid)
+        sleep_for = min(stability_sec, max(0.0, overall_deadline - time.monotonic()))
+        if sleep_for > 0:
+            time.sleep(sleep_for)
+        elif overall_deadline <= time.monotonic():
+            cleanup_timed_out = True
             cleanup_rc = 1
+        sweep2 = sweep_owned()
+        if sweep2:
+            late_containers_detected += len(sweep2)
+            cleanup_rc = 1
+            for cid in sorted(sweep2):
+                res = remove_if_owned(cid)
+                if res not in ("removed", "absent"):
+                    remaining_containers += 1
+            sweep3 = sweep_owned()
+            remaining_containers = max(remaining_containers, len(sweep3))
+
+        if remaining_containers > 0:
+            cleanup_rc = 1
+
+        # Capture final raw inventory (fail closed on error/timeout/malformed output).
+        final_inv = ev / "final-inventory.txt"
+        final_err = ev / "final-inventory.txt.stderr.log"
+        inv_to = rem(30)
+        if inv_to > 0:
+            fi_rc, fi_out, fi_err, fi_timed = run_bounded(
+                [real_podman, "ps", "--all", "--no-trunc", "--format", "{{.ID}} {{.Names}} {{.Labels}}"],
+                timeout=inv_to,
+            )
+            final_err.write_text(fi_err)
+            if fi_timed or fi_rc != 0:
+                final_inv.write_text(f"UNAVAILABLE (podman ps exit={fi_rc} timed_out={fi_timed})\n")
+                inventory_status = "UNAVAILABLE"
+                cleanup_rc = 1
+            else:
+                final_inv.write_text(fi_out)
+                for line in fi_out.splitlines():
+                    s = line.strip()
+                    if not s:
+                        continue
+                    if not INVENTORY_LINE_RE.match(s):
+                        inventory_status = "UNAVAILABLE"
+                        cleanup_rc = 1
+                        break
+        else:
+            final_err.write_text("overall cleanup deadline exceeded\n")
+            final_inv.write_text("UNAVAILABLE (overall cleanup deadline exceeded)\n")
+            inventory_status = "UNAVAILABLE"
+            cleanup_rc = 1
+
+        # Clean up any leftover scratch directories created under evidence/scratch.
+        scratch_dir = ev / "scratch"
+        if scratch_dir.is_dir() and not scratch_dir.is_symlink():
+            for child in list(scratch_dir.iterdir()):
+                if rem(1.0) <= 0:
+                    break
+                try:
+                    if child.is_dir() and not child.is_symlink():
+                        shutil.rmtree(child)
+                    else:
+                        child.unlink()
+                except OSError:
+                    cleanup_rc = 1
+            scratch_dirs_remaining = len(list(scratch_dir.iterdir()))
+            if scratch_dirs_remaining > 0:
+                cleanup_rc = 1
+
+        # 4. Bounded detached worktree removal.
+        if worktree and os.path.isdir(worktree):
+            wt_to = rem(30)
+            if wt_to <= 0:
+                worktree_removed = False
+                cleanup_rc = 1
+            else:
+                wt_rc, _, _, wt_timed = run_bounded(
+                    ["git", "-C", repo_root, "worktree", "remove", "--force", worktree],
+                    timeout=wt_to,
+                )
+                if wt_timed or wt_rc != 0:
+                    worktree_removed = False
+                    cleanup_rc = 1
+    finally:
+        close_all_handles()
 
     status = (
         "PASS"
@@ -810,6 +1289,9 @@ def cmd_cleanup(evidence_dir, real_podman, repo_root, worktree, run_id, run_toke
             and late_containers_detected == 0
             and ownership_mismatches == 0
             and failed_removals == 0
+            and unreadable_proc_metadata == 0
+            and scratch_dirs_remaining == 0
+            and cleanup_timed_out is False
             and worktree_removed is True
         )
         else "FAIL"
@@ -824,10 +1306,14 @@ def cmd_cleanup(evidence_dir, real_podman, repo_root, worktree, run_id, run_toke
         "late_containers_detected_count": late_containers_detected,
         "ownership_mismatches_count": ownership_mismatches,
         "stale_or_recycled_pids_skipped": stale_or_recycled_pids,
+        "unreadable_proc_metadata_count": unreadable_proc_metadata,
         "terminated_owned_pids_count": terminated_pids,
         "remaining_owned_pids_count": remaining_pids,
+        "scratch_dirs_remaining_count": scratch_dirs_remaining,
+        "cleanup_timed_out": cleanup_timed_out,
         "worktree_removed": worktree_removed,
         "stability_seconds": stability_sec,
+        "deadline_seconds": deadline_sec,
         "cleanup_duration_ms": round((time.monotonic() - cleanup_began) * 1000, 1),
         "status": status,
         "finished_utc": utc_now(),
@@ -836,7 +1322,162 @@ def cmd_cleanup(evidence_dir, real_podman, repo_root, worktree, run_id, run_toke
     return 0 if status == "PASS" else 1
 
 
-def cmd_verify_elf(binary_path, out_d_path, out_l_path, out_json_path):
+def _has_ancestor_symlink(abs_path):
+    cur = pathlib.Path("/")
+    parts = pathlib.Path(abs_path).parts[1:]
+    for part in parts:
+        cur = cur / part
+        try:
+            st = os.lstat(cur)
+        except FileNotFoundError:
+            return False, None
+        except OSError as exc:
+            return True, f"cannot lstat {cur}: {exc}"
+        if stat.S_ISLNK(st.st_mode):
+            return True, f"symlink component rejected: {cur}"
+    return False, None
+
+
+def cmd_prepare_evidence_dir(evidence_root, repo_root, run_subdir):
+    """Create and fd-verify a private, symlink-free, git-excluded evidence directory (P1-08)."""
+    if not is_nonempty_str(run_subdir) or "/" in run_subdir or ".." in run_subdir or run_subdir.startswith("."):
+        sys.stderr.write(f"FAIL: invalid run_subdir {run_subdir!r}\n")
+        return 1
+    abs_root = os.path.abspath(evidence_root)
+    if any(ch.isspace() for ch in abs_root):
+        sys.stderr.write(f"FAIL: evidence root must not contain whitespace: {abs_root!r}\n")
+        return 1
+    real_root = os.path.realpath(abs_root)
+    if real_root != abs_root:
+        sys.stderr.write(f"FAIL: evidence root contains symlink traversal: {abs_root} -> {real_root}\n")
+        return 1
+    bad, err_msg = _has_ancestor_symlink(abs_root)
+    if bad:
+        sys.stderr.write(f"FAIL: {err_msg}\n")
+        return 1
+
+    real_repo = os.path.realpath(repo_root)
+    if real_root == real_repo or real_root.startswith(real_repo + os.sep):
+        ig_rc, _, _, ig_to = run_bounded(["git", "-C", real_repo, "check-ignore", "-q", abs_root], timeout=15)
+        if ig_to or ig_rc != 0:
+            sys.stderr.write(f"FAIL: evidence root inside repository must be git-ignored: {abs_root}\n")
+            return 1
+
+    my_uid = os.getuid()
+    parent = os.path.dirname(abs_root)
+    leaf = os.path.basename(abs_root)
+    if not leaf:
+        sys.stderr.write(f"FAIL: evidence root cannot be filesystem root: {abs_root}\n")
+        return 1
+
+    flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        parent_fd = os.open(parent, flags)
+    except OSError as exc:
+        sys.stderr.write(f"FAIL: cannot open evidence parent {parent} without symlinks: {exc}\n")
+        return 1
+
+    root_fd = None
+    run_fd = None
+    try:
+        try:
+            os.mkdir(leaf, 0o700, dir_fd=parent_fd)
+        except FileExistsError:
+            pass
+        try:
+            root_fd = os.open(leaf, flags, dir_fd=parent_fd)
+        except OSError as exc:
+            sys.stderr.write(f"FAIL: evidence root is not a real directory or symlink rejected: {exc}\n")
+            return 1
+        root_st = os.fstat(root_fd)
+        if root_st.st_uid != my_uid:
+            sys.stderr.write(f"FAIL: evidence root owner uid={root_st.st_uid} != current uid={my_uid}\n")
+            return 1
+        if (root_st.st_mode & 0o077) != 0:
+            sys.stderr.write(f"FAIL: evidence root mode {oct(root_st.st_mode & 0o777)} is too permissive\n")
+            return 1
+
+        os.mkdir(run_subdir, 0o700, dir_fd=root_fd)
+        run_fd = os.open(run_subdir, flags, dir_fd=root_fd)
+        run_st = os.fstat(run_fd)
+        if run_st.st_uid != my_uid or (run_st.st_mode & 0o077) != 0:
+            sys.stderr.write("FAIL: created evidence run directory failed ownership/mode check\n")
+            return 1
+
+        for sub in ("bin", "target", "scratch"):
+            os.mkdir(sub, 0o700, dir_fd=run_fd)
+
+        canonical_path = os.path.join(abs_root, run_subdir)
+        ident = {
+            "canonical_path": canonical_path,
+            "root_path": abs_root,
+            "dev": run_st.st_dev,
+            "ino": run_st.st_ino,
+            "root_dev": root_st.st_dev,
+            "root_ino": root_st.st_ino,
+            "uid": my_uid,
+        }
+        wflags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+        id_fd = os.open("evidence-identity.json", wflags, 0o600, dir_fd=run_fd)
+        try:
+            os.write(id_fd, (json.dumps(ident, indent=2) + "\n").encode("utf-8"))
+        finally:
+            os.close(id_fd)
+    except OSError as exc:
+        sys.stderr.write(f"FAIL: cannot prepare secure evidence dir: {exc}\n")
+        return 1
+    finally:
+        if run_fd is not None:
+            os.close(run_fd)
+        if root_fd is not None:
+            os.close(root_fd)
+        os.close(parent_fd)
+
+    print(canonical_path)
+    return 0
+
+
+def parse_and_check_elf_transcripts(h_text, d_text, l_text):
+    """Validate readelf -h/-d/-l transcripts strictly (Residual P1-07)."""
+    if not is_nonempty_str(h_text) or not is_nonempty_str(d_text) or not is_nonempty_str(l_text):
+        return False, "one or more readelf transcripts are empty", {}
+    if "ELF64" not in h_text:
+        return False, "ELF header does not confirm ELF64", {}
+    if "Advanced Micro Devices X86-64" not in h_text:
+        return False, "ELF header does not confirm x86-64 machine", {}
+    type_match = re.search(r"^\s*Type:\s+(EXEC|DYN)\b", h_text, flags=re.M)
+    if not type_match:
+        return False, "ELF header Type must be EXEC or DYN", {}
+
+    has_no_dyn = "There is no dynamic section in this file." in d_text
+    has_dyn_sec = "Dynamic section at offset" in d_text
+    if not (has_no_dyn or has_dyn_sec):
+        return False, "readelf -d output missing dynamic section confirmation", {}
+    needed_count = sum(1 for line in d_text.splitlines() if "(NEEDED)" in line)
+    if needed_count != 0:
+        return False, f"binary has {needed_count} dynamic NEEDED entries", {"needed_count": needed_count}
+
+    has_phdr = "Program Headers:" in l_text or "Elf file type is" in l_text
+    has_load = any(line.strip().startswith("LOAD ") for line in l_text.splitlines())
+    if not (has_phdr and has_load):
+        return False, "readelf -l output missing program headers or LOAD segment", {}
+    interp_present = any(
+        line.strip().startswith("INTERP ") or "Requesting program interpreter" in line
+        for line in l_text.splitlines()
+    )
+    if interp_present:
+        return False, "binary has a dynamic ELF INTERP program header", {"interp_present": True}
+
+    return True, "", {
+        "elf_class": "ELF64",
+        "elf_machine": "Advanced Micro Devices X86-64",
+        "elf_type": type_match.group(1),
+        "needed_count": 0,
+        "interp_present": False,
+    }
+
+
+def cmd_verify_elf(binary_path, out_h_path, out_d_path, out_l_path, out_json_path):
     """Mandatory ELF static-linking verification (residual P1-07 hardening)."""
     readelf = shutil.which("readelf")
     result = {
@@ -844,6 +1485,7 @@ def cmd_verify_elf(binary_path, out_d_path, out_l_path, out_json_path):
         "binary_target": "x86_64-unknown-linux-musl",
         "binary_sha256": None,
         "readelf_path": readelf,
+        "readelf_h_exit_code": None,
         "readelf_d_exit_code": None,
         "readelf_l_exit_code": None,
         "needed_count": None,
@@ -863,42 +1505,33 @@ def cmd_verify_elf(binary_path, out_d_path, out_l_path, out_json_path):
         return 1
 
     result["binary_sha256"] = sha256_file(binary_path)
-    d_rc, d_out, d_err, d_to = run_bounded([readelf, "-d", binary_path], timeout=30)
-    pathlib.Path(out_d_path).write_text(d_out + (f"\n[stderr]\n{d_err}" if d_err else ""))
-    result["readelf_d_exit_code"] = d_rc
-    if d_to or d_rc != 0:
-        result["error"] = f"readelf -d failed (exit={d_rc}, timed_out={d_to})"
-        pathlib.Path(out_json_path).write_text(json.dumps(result, indent=2) + "\n")
-        print(f"FAIL: {result['error']}")
-        return 1
+    transcripts = {}
+    for flag, out_path, key in (
+        ("-h", out_h_path, "readelf_h_exit_code"),
+        ("-d", out_d_path, "readelf_d_exit_code"),
+        ("-l", out_l_path, "readelf_l_exit_code"),
+    ):
+        rc, out, err, timed_out = run_bounded([readelf, flag, binary_path], timeout=30)
+        pathlib.Path(out_path).write_text(out + (f"\n[stderr]\n{err}" if err else ""))
+        result[key] = rc
+        if timed_out or rc != 0:
+            result["error"] = f"readelf {flag} failed (exit={rc}, timed_out={timed_out})"
+            pathlib.Path(out_json_path).write_text(json.dumps(result, indent=2) + "\n")
+            print(f"FAIL: {result['error']}")
+            return 1
+        transcripts[flag] = out
 
-    l_rc, l_out, l_err, l_to = run_bounded([readelf, "-l", binary_path], timeout=30)
-    pathlib.Path(out_l_path).write_text(l_out + (f"\n[stderr]\n{l_err}" if l_err else ""))
-    result["readelf_l_exit_code"] = l_rc
-    if l_to or l_rc != 0:
-        result["error"] = f"readelf -l failed (exit={l_rc}, timed_out={l_to})"
-        pathlib.Path(out_json_path).write_text(json.dumps(result, indent=2) + "\n")
-        print(f"FAIL: {result['error']}")
-        return 1
-
-    needed_count = sum(1 for line in d_out.splitlines() if "(NEEDED)" in line)
-    interp_present = any(
-        line.strip().startswith("INTERP ") or "Requesting program interpreter" in line
-        for line in l_out.splitlines()
-    )
-    result["needed_count"] = needed_count
-    result["interp_present"] = interp_present
-    if needed_count != 0:
-        result["error"] = f"binary has {needed_count} dynamic NEEDED entries"
-    elif interp_present:
-        result["error"] = "binary has a dynamic ELF INTERP program header"
+    ok, err_msg, meta = parse_and_check_elf_transcripts(transcripts["-h"], transcripts["-d"], transcripts["-l"])
+    result.update(meta)
+    if not ok:
+        result["error"] = err_msg
     else:
         result["status"] = "PASS"
     pathlib.Path(out_json_path).write_text(json.dumps(result, indent=2) + "\n")
     if result["status"] != "PASS":
         print(f"FAIL: {result['error']}")
         return 1
-    print(f"PASS: static musl ELF verified (needed_count=0, interp_present=False, sha256={result['binary_sha256']})")
+    print(f"PASS: static musl ELF verified (ELF64 x86-64 {meta['elf_type']}, needed_count=0, interp_present=False, sha256={result['binary_sha256']})")
     return 0
 
 
@@ -947,8 +1580,7 @@ def cmd_wait_event(events_path, target_cid, target_status, timeout_sec_str):
                 raw = p.read_text()
             except OSError:
                 raw = ""
-            lines = raw.splitlines(keepends=True)
-            for line in lines:
+            for line in raw.splitlines(keepends=True):
                 if not line.endswith("\n") or not line.strip():
                     continue
                 try:
@@ -977,11 +1609,14 @@ def check_microvm(path):
         return err
     expected = {
         "separate_guest_kernels",
+        "isolated_scratch_space",
         "no_direct_network",
+        "cancellation_tears_down_worker",
         "stalled_worker_outlives_crash",
         "restart_removes_leftovers",
         "works_after_restart",
         "clean_shutdown",
+        "scratch_cleaned",
     }
     missing = sorted(expected - set(d.keys()))
     extra = sorted(set(d.keys()) - expected)
@@ -992,7 +1627,7 @@ def check_microvm(path):
     failed = {k: v for k, v in d.items() if v is not True}
     if failed:
         return 1, f"FAIL: failed microvm checks in {path}: {failed}"
-    return 0, f"PASS: microvm (6/6) validated in {path}"
+    return 0, f"PASS: microvm (9/9) validated in {path}"
 
 
 def check_google_worker(path):
@@ -1007,6 +1642,7 @@ def check_google_worker(path):
         "one_request_per_provider_error",
         "one_worker_each",
         "clean_shutdown",
+        "scratch_cleaned",
     }
     checks = d.get("checks")
     if not isinstance(checks, dict):
@@ -1022,6 +1658,8 @@ def check_google_worker(path):
         return 1, f"FAIL: failed google-worker checks in {path}: {failed}"
     if not is_valid_int(d.get("worker_memory_limit_mib"), 1):
         return 2, f"PARTIAL: missing or invalid worker_memory_limit_mib in {path}"
+    if d.get("peak_worker_memory_scope") != "podman_state_pid_vmhwm_not_complete_microvm_cgroup_rss":
+        return 2, f"PARTIAL: missing or invalid peak_worker_memory_scope in {path}"
     mem = d.get("peak_worker_memory_bytes")
     if not isinstance(mem, list) or len(mem) != 2 or any(not is_valid_int(x, 1) for x in mem):
         return 2, f"PARTIAL: missing or invalid peak_worker_memory_bytes in {path}: {mem}"
@@ -1029,7 +1667,7 @@ def check_google_worker(path):
         vals = d.get(key)
         if not isinstance(vals, list) or len(vals) != 2 or any(not is_valid_int(x, 0) for x in vals):
             return 2, f"PARTIAL: missing or invalid {key} in {path}: {vals}"
-    return 0, f"PASS: google-worker (7/7) peak_worker_memory_bytes={mem}"
+    return 0, f"PASS: google-worker (8/8) peak_worker_memory_bytes={mem}"
 
 
 def check_native(path, expected_accounts):
@@ -1061,6 +1699,7 @@ def check_native(path, expected_accounts):
         "logs_have_no_account_data",
         "only_expected_hosts",
         "no_anonymous_requests",
+        "scratch_cleaned",
     }
     checks = d.get("checks")
     if not isinstance(checks, dict):
@@ -1079,6 +1718,8 @@ def check_native(path, expected_accounts):
         return 1, f"FAIL: nonempty failures despite passing checks in {path}: {failures}"
     if not is_valid_int(d.get("accounts"), 1) or d["accounts"] != expected_accounts:
         return 1, f"FAIL: accounts={d.get('accounts')} != expected {expected_accounts} in {path}"
+    if d.get("peak_worker_memory_scope") != "podman_state_pid_vmhwm_not_complete_microvm_cgroup_rss":
+        return 2, f"PARTIAL: missing or invalid peak_worker_memory_scope in {path}"
     for key in ("worker_memory_limit_mib", "all_first_responses_ms", "controller_rss_bytes_with_all_active"):
         if not is_valid_int(d.get(key), 1):
             return 2, f"PARTIAL: missing or invalid mandatory measurement {key}={d.get(key)} in {path}"
@@ -1097,7 +1738,7 @@ def check_native(path, expected_accounts):
         return 2, f"PARTIAL: missing or invalid revoked_texts in {path}: {revoked}"
     return (
         0,
-        f"PASS: native-{expected_accounts} (24/24) "
+        f"PASS: native-{expected_accounts} (25/25) "
         f"first_responses_ms={d['all_first_responses_ms']} "
         f"peak_worker_bytes_max={max(mem)} "
         f"controller_rss_active={d['controller_rss_bytes_with_all_active']}",
@@ -1113,6 +1754,7 @@ def check_resource(
     expected_image,
     expected_workload,
     expected_instance,
+    expected_executable_path=None,
 ):
     d, err = load_json_result(path)
     if err:
@@ -1124,6 +1766,8 @@ def check_resource(
         "platform",
         "kernel",
         "machine",
+        "logical_cpus",
+        "memory_total_bytes",
         "podman",
         "runtime",
         "image",
@@ -1148,10 +1792,13 @@ def check_resource(
         "shutdown_duration_ms",
         "cleanup_duration_ms",
         "cycles",
+        "cycles_completed",
         "workers_started",
+        "workers_started_by_workspace",
         "worker_start_ms_max",
         "cold_call_ms_max",
         "provider_connections",
+        "scratch_cleaned",
     ]
     missing = [k for k in required_top if k not in d or d[k] is None]
     if missing:
@@ -1160,6 +1807,16 @@ def check_resource(
     for key in ("toolchain", "platform", "kernel", "machine", "podman", "executable_path", "discovery_finished_utc"):
         if not is_nonempty_str(d[key]):
             return 2, f"PARTIAL: empty or invalid provenance field {key}={d[key]!r} in {path}"
+    if not RUSTC_VER_RE.search(d["toolchain"]):
+        return 1, f"FAIL: invalid toolchain string {d['toolchain']!r} in {path}"
+    if not RFC3339_UTC_RE.match(d["discovery_finished_utc"]):
+        return 1, f"FAIL: invalid discovery_finished_utc {d['discovery_finished_utc']!r} in {path}"
+    if expected_executable_path and d["executable_path"] != expected_executable_path:
+        return 1, f"FAIL: executable_path={d['executable_path']!r} != expected {expected_executable_path!r} in {path}"
+    if not is_valid_int(d["logical_cpus"], 1):
+        return 1, f"FAIL: invalid logical_cpus={d['logical_cpus']!r} in {path}"
+    if not is_valid_int(d["memory_total_bytes"], MIN_MEMORY_TOTAL_BYTES):
+        return 1, f"FAIL: invalid memory_total_bytes={d['memory_total_bytes']!r} in {path}"
 
     if not is_hex(expected_commit, 40) or d["commit"] != expected_commit:
         return 1, f"FAIL: commit={d['commit']} != expected {expected_commit} in {path}"
@@ -1189,6 +1846,8 @@ def check_resource(
         return 1, f"FAIL: sample_seconds={d['sample_seconds']} != 180 in {path}"
     if not is_valid_int(d["discovery_started_ns"], 1) or not is_valid_int(d["discovery_finished_ns"], d["discovery_started_ns"]):
         return 1, f"FAIL: invalid discovery timestamps in {path}"
+    if d["scratch_cleaned"] is not True:
+        return 1, f"FAIL: scratch_cleaned={d['scratch_cleaned']} is not True in {path}"
     for zero_key in (
         "workers_started_during_discovery",
         "workers_after_discovery",
@@ -1203,8 +1862,19 @@ def check_resource(
             return 1, f"FAIL: invalid {dur_key}={d[dur_key]} in {path}"
     if not is_valid_int(d["cycles"], 100):
         return 1, f"FAIL: cycles={d['cycles']} < 100 in {path}"
+    if not is_valid_int(d["cycles_completed"], 100) or d["cycles_completed"] != d["cycles"]:
+        return 1, f"FAIL: cycles_completed={d['cycles_completed']} != cycles={d['cycles']} in {path}"
     if not is_valid_int(d["workers_started"], 2 * d["cycles"]):
         return 1, f"FAIL: workers_started={d['workers_started']} < 2 * cycles ({2 * d['cycles']}) in {path}"
+    by_ws = d["workers_started_by_workspace"]
+    if (
+        not isinstance(by_ws, dict)
+        or set(by_ws.keys()) != {"alpha", "beta"}
+        or not is_valid_int(by_ws["alpha"], d["cycles"])
+        or not is_valid_int(by_ws["beta"], d["cycles"])
+        or by_ws["alpha"] + by_ws["beta"] != d["workers_started"]
+    ):
+        return 1, f"FAIL: invalid workers_started_by_workspace={by_ws!r} in {path}"
     if not is_valid_int(d["worker_start_ms_max"], 0) or not is_valid_number(d["cold_call_ms_max"], 0.0):
         return 2, f"PARTIAL: invalid startup/call timing in {path}: start={d['worker_start_ms_max']} call={d['cold_call_ms_max']}"
     if expected_workload == "synthetic-mock":
@@ -1214,25 +1884,53 @@ def check_resource(
         if not is_valid_int(d["provider_connections"], 2 * d["cycles"]):
             return 1, f"FAIL: provider_connections={d['provider_connections']} < {2 * d['cycles']} in {path}"
 
+    required_sample_fields = (
+        "window_started_ns",
+        "window_finished_ns",
+        "sample_count",
+        "elapsed_seconds",
+        "cpu_delta_seconds",
+        "host_cpu_busy_percent",
+        "peak_rss_bytes",
+        "cpu_percent_of_one_core",
+        "within_budget",
+    )
     for phase in ("cold", "after_cycles"):
         s = d[phase]
         if not isinstance(s, dict):
             return 2, f"PARTIAL: invalid {phase} object in {path}"
-        for field in ("host_cpu_busy_percent", "peak_rss_bytes", "cpu_percent_of_one_core", "within_budget"):
+        for field in required_sample_fields:
             if field not in s or s[field] is None:
                 return 2, f"PARTIAL: missing {phase}.{field} in {path}"
-        if not is_valid_number(s["host_cpu_busy_percent"], 0.0):
+        if not is_valid_int(s["window_started_ns"], 1) or not is_valid_int(s["window_finished_ns"], s["window_started_ns"] + 1):
+            return 1, f"FAIL: invalid {phase} window timestamps in {path}"
+        if not is_valid_int(s["sample_count"], 180) or s["sample_count"] != d["sample_seconds"]:
+            return 1, f"FAIL: {phase}.sample_count={s['sample_count']} != sample_seconds={d['sample_seconds']} in {path}"
+        if not is_valid_number(s["elapsed_seconds"], 171.0) or s["elapsed_seconds"] > 270.0:
+            return 1, f"FAIL: {phase}.elapsed_seconds={s['elapsed_seconds']} outside [171, 270] in {path}"
+        if not is_valid_number(s["cpu_delta_seconds"], 0.0):
+            return 1, f"FAIL: invalid {phase}.cpu_delta_seconds={s['cpu_delta_seconds']} in {path}"
+        if not is_valid_number(s["host_cpu_busy_percent"], 0.0) or s["host_cpu_busy_percent"] > 100.0:
             return 1, f"FAIL: invalid {phase}.host_cpu_busy_percent={s['host_cpu_busy_percent']} in {path}"
         if not is_valid_int(s["peak_rss_bytes"], 1):
             return 1, f"FAIL: invalid {phase}.peak_rss_bytes={s['peak_rss_bytes']} in {path}"
         if not is_valid_number(s["cpu_percent_of_one_core"], 0.0):
             return 1, f"FAIL: invalid {phase}.cpu_percent_of_one_core={s['cpu_percent_of_one_core']} in {path}"
+        expected_cpu_pct = 100.0 * s["cpu_delta_seconds"] / s["elapsed_seconds"]
+        if abs(s["cpu_percent_of_one_core"] - expected_cpu_pct) > 0.05:
+            return 1, f"FAIL: {phase}.cpu_percent_of_one_core={s['cpu_percent_of_one_core']} inconsistent with cpu_delta/elapsed ({expected_cpu_pct:.4f}) in {path}"
         if s["peak_rss_bytes"] >= MAX_IDLE_RSS_BYTES:
             return 1, f"FAIL: {phase}.peak_rss_bytes={s['peak_rss_bytes']} >= 20 MiB in {path}"
         if s["cpu_percent_of_one_core"] >= MAX_IDLE_CPU_PERCENT:
             return 1, f"FAIL: {phase}.cpu_percent_of_one_core={s['cpu_percent_of_one_core']}% >= 0.5% in {path}"
         if s["within_budget"] is not True:
             return 1, f"FAIL: {phase}.within_budget={s['within_budget']} is not True in {path}"
+
+    if not (
+        d["cold"]["window_finished_ns"] <= d["discovery_started_ns"]
+        and d["discovery_finished_ns"] < d["after_cycles"]["window_started_ns"]
+    ):
+        return 1, f"FAIL: non-monotonic resource windows (cold -> discovery -> after_cycles) in {path}"
 
     return (
         0,
@@ -1247,10 +1945,53 @@ def check_resource(
     )
 
 
-def check_workers(registry_path, events_path, gate_expectations_path, evidence_dir):
-    exp, err = load_json_result(gate_expectations_path)
-    if err:
-        return err
+def _validate_ordered_lifecycle(label, evs, expected_image=None):
+    """Require exactly one ordered create -> start -> remove sequence with zero pre-create/post-remove/unknown events."""
+    creates = []
+    starts = []
+    removes = []
+    prev_ts = None
+    create_ts = None
+    remove_ts = None
+    for seq, st, ts_ns, exact, ev_img in evs:
+        if st not in ("create", "start", "remove") and st not in ANCILLARY_CONTAINER_STATUSES:
+            return False, f"{label} emitted unexpected event status {st!r}", None, None
+        if expected_image and ev_img is not None and ev_img != expected_image:
+            return False, f"{label} event image mismatch {ev_img} != {expected_image}", None, None
+        if ts_ns is not None and exact:
+            if prev_ts is not None and ts_ns < prev_ts:
+                return False, f"{label} event timestamps moved backwards ({ts_ns} < {prev_ts})", None, None
+            prev_ts = ts_ns
+        if st == "create":
+            creates.append(seq)
+            create_ts = (ts_ns, exact)
+        elif st == "start":
+            starts.append(seq)
+        elif st == "remove":
+            removes.append(seq)
+            remove_ts = (ts_ns, exact)
+    if len(creates) != 1 or len(starts) != 1 or len(removes) != 1:
+        return False, f"{label} requires exact create=1 start=1 remove=1 (got create={len(creates)} start={len(starts)} remove={len(removes)})", None, None
+    c_seq, s_seq, r_seq = creates[0], starts[0], removes[0]
+    if not (c_seq < s_seq < r_seq):
+        return False, f"{label} lifecycle out of order (create_seq={c_seq}, start_seq={s_seq}, remove_seq={r_seq})", None, None
+    for seq, st, _, _, _ in evs:
+        if seq < c_seq or seq > r_seq:
+            return False, f"{label} emitted event {st!r} at seq={seq} outside [{c_seq}, {r_seq}]", None, None
+    return True, (c_seq, s_seq, r_seq), create_ts, remove_ts
+
+
+def _ranges_overlap(a_start, a_end, b_start, b_end):
+    return a_start <= b_end and b_start <= a_end
+
+
+def check_workers(registry_path, events_path, plan_or_path, evidence_dir):
+    if isinstance(plan_or_path, dict):
+        exp = plan_or_path
+    else:
+        exp, err = load_json_result(plan_or_path)
+        if err:
+            return err
     expected_runtime = exp.get("expected_runtime")
     allowed_instances = set(exp.get("allowed_instances") or [])
     probe_instances = set(exp.get("probe_instances") or [])
@@ -1259,13 +2000,15 @@ def check_workers(registry_path, events_path, gate_expectations_path, evidence_d
     if (
         not is_nonempty_str(expected_runtime)
         or not allowed_instances
+        or len(probe_cids) != 2
+        or any(not is_hex(c, 64) for c in probe_cids)
+        or probe_cids[0] == probe_cids[1]
         or not isinstance(gates, dict)
         or not gates
         or (allowed_instances & probe_instances)
     ):
-        return 2, f"PARTIAL: invalid gate expectations schema in {gate_expectations_path}"
+        return 2, "PARTIAL: invalid gate expectations schema for worker reconciliation"
 
-    # Index gate specifications by (gate, repetition) and enforce unique instances.
     by_gate_rep = {}
     for gate_name, spec in gates.items():
         if not isinstance(spec, dict):
@@ -1295,7 +2038,7 @@ def check_workers(registry_path, events_path, gate_expectations_path, evidence_d
             return 1, f"FAIL: worker registry recorded {action} at record {idx}: {rec}"
         if action != "created":
             return 1, f"FAIL: unexpected worker registry action {action!r} at record {idx}"
-        required = ("container_id", "image_id", "oci_runtime", "instance", "workspace", "gate", "repetition", "ts_ns")
+        required = ("container_id", "image_id", "oci_runtime", "instance", "workspace", "gate", "repetition", "create_started_ns", "ts_ns")
         missing = [f for f in required if rec.get(f) is None or rec.get(f) == ""]
         if missing:
             return 2, f"PARTIAL: worker record {idx} missing mandatory fields {missing}: {rec}"
@@ -1316,8 +2059,8 @@ def check_workers(registry_path, events_path, gate_expectations_path, evidence_d
             return 1, f"FAIL: worker {cid} instance {inst!r} not in run-owned registry"
         if not is_nonempty_str(rec["workspace"]):
             return 1, f"FAIL: worker {cid} has empty workspace label"
-        if not is_valid_int(rec["ts_ns"], 1):
-            return 1, f"FAIL: worker {cid} has invalid ts_ns={rec['ts_ns']!r}"
+        if not is_valid_int(rec["create_started_ns"], 1) or not is_valid_int(rec["ts_ns"], rec["create_started_ns"]):
+            return 1, f"FAIL: worker {cid} has invalid create_started_ns/ts_ns"
         g_key = (str(rec["gate"]), str(rec["repetition"]))
         if g_key not in by_gate_rep:
             return 1, f"FAIL: worker {cid} has invalid gate/repetition {g_key}"
@@ -1326,6 +2069,9 @@ def check_workers(registry_path, events_path, gate_expectations_path, evidence_d
             return 1, f"FAIL: worker {cid} instance {inst!r} != expected {spec['instance']!r} for {gate_name}"
         if img != normalize_image_id(spec["image_id"]):
             return 1, f"FAIL: worker {cid} image {img} != pinned {spec['image_id']} for {gate_name}"
+        allowed_ws = spec.get("allowed_workspaces")
+        if allowed_ws and rec["workspace"] not in allowed_ws:
+            return 1, f"FAIL: worker {cid} unexpected workspace {rec['workspace']!r} for {gate_name}"
         traced_by_cid[cid] = {**rec, "image_id": img, "gate_name": gate_name}
 
     if not traced_by_cid:
@@ -1334,69 +2080,94 @@ def check_workers(registry_path, events_path, gate_expectations_path, evidence_d
     traced_cids = set(traced_by_cid.keys())
     probe_cid_set = set(probe_cids)
 
-    # Reconcile every event strictly by immutable 64-hex container ID.
-    qual_events = {}  # cid -> set of statuses
-    qual_create_ts = {}  # cid -> (ts_ns, is_exact_ns)
-    qual_event_inst = {}
-    qual_event_img = {}
-    probe_events = {}  # cid -> set of statuses
+    qual_events = {}
+    probe_events = {}
 
-    for ev in ev_records:
+    for seq, ev in enumerate(ev_records, 1):
+        if not ev:
+            return 1, f"FAIL: empty event object at line {seq} in {events_path}"
         ev_type = ev.get("Type")
-        if is_nonempty_str(ev_type) and ev_type != "container":
-            continue
+        if "Type" in ev:
+            if not is_nonempty_str(ev_type):
+                return 1, f"FAIL: invalid Type field at event {seq}: {ev}"
+            if ev_type != "container":
+                if ev_type in PERMITTED_NON_CONTAINER_EVENT_TYPES:
+                    continue
+                return 1, f"FAIL: unexpected event Type {ev_type!r} at event {seq}"
         cid, attrs = parse_event_cid_and_attrs(ev)
         inst = attrs.get("io.workspaces-mcp.instance")
+        ws = attrs.get("io.workspaces-mcp.workspace")
         status = parse_event_status(ev)
-        is_probe_ev = inst in probe_instances or (inst is None and cid in probe_cid_set)
-        if is_probe_ev:
-            if is_hex(cid, 64) and status:
-                probe_events.setdefault(cid, set()).add(status)
+        if not is_nonempty_str(status):
+            return 1, f"FAIL: event {seq} missing Status/Action: {ev}"
+        ts_ns, exact = parse_event_ts_ns(ev)
+        ev_img = normalize_image_id(ev.get("Image") or "") if ev.get("Image") else None
+
+        # Resolve known container IDs FIRST before trusting labels.
+        if cid in traced_cids:
+            rec = traced_by_cid[cid]
+            if inst is not None and inst != rec["instance"]:
+                return 1, f"FAIL: conflicting instance label {inst!r} != {rec['instance']!r} for known worker {cid} at event {seq}"
+            if ws is not None and ws != rec["workspace"]:
+                return 1, f"FAIL: conflicting workspace label {ws!r} != {rec['workspace']!r} for known worker {cid} at event {seq}"
+            qual_events.setdefault(cid, []).append((seq, status, ts_ns, exact, ev_img))
             continue
-        is_qual_ev = inst in allowed_instances or (inst is None and cid in traced_cids)
-        if not is_qual_ev:
+        if cid in probe_cid_set:
+            if inst is not None and inst not in probe_instances:
+                return 1, f"FAIL: conflicting instance label {inst!r} for probe container {cid} at event {seq}"
+            probe_events.setdefault(cid, []).append((seq, status, ts_ns, exact, ev_img))
             continue
+
+        # Unknown container ID: classify by run-owned instance labels (must reject unmatched/invalid!).
+        if inst in probe_instances:
+            if not is_hex(cid, 64):
+                return 1, f"FAIL: probe event {seq} missing valid 64-hex container ID: {ev}"
+            return 1, f"FAIL: unexpected probe container ID {cid} at event {seq}"
+        if inst in allowed_instances:
+            if not is_hex(cid, 64):
+                return 1, f"FAIL: qualification event {seq} missing valid 64-hex container ID: {ev}"
+            return 1, f"FAIL: unmatched event container ID {cid} for run instance {inst!r} without trace record"
+        # Foreign unrelated container event: ignore only if it carries a distinct non-run instance or non-matching ID.
         if not is_hex(cid, 64):
-            return 1, f"FAIL: qualification event missing valid 64-hex container ID: {ev}"
-        if not status:
-            return 1, f"FAIL: qualification event missing Status/Action for {cid}: {ev}"
-        qual_events.setdefault(cid, set()).add(status)
-        if inst is not None:
-            if cid in qual_event_inst and qual_event_inst[cid] != inst:
-                return 1, f"FAIL: conflicting instance labels for {cid} in events"
-            qual_event_inst[cid] = inst
-        if status == "create":
-            ts_ns, exact = parse_event_ts_ns(ev)
-            if ts_ns is not None:
-                qual_create_ts[cid] = (ts_ns, exact)
-            ev_img = normalize_image_id(ev.get("Image") or "")
-            if ev_img is not None:
-                qual_event_img[cid] = ev_img
+            return 1, f"FAIL: malformed event {seq} missing valid 64-hex container ID: {ev}"
 
-    for pcid in probe_cids:
-        pst = probe_events.get(pcid, set())
-        if "create" not in pst or "remove" not in pst:
-            return 1, f"FAIL: observer missing create/remove barrier events for probe container {pcid}: {sorted(pst)}"
+    # Validate probe & completion barriers in strict order and confirm bracketing.
+    probe_cid, barrier_cid = probe_cids[0], probe_cids[1]
+    p_ok, p_info, _, _ = _validate_ordered_lifecycle(f"probe {probe_cid}", probe_events.get(probe_cid, []))
+    if not p_ok:
+        return 1, f"FAIL: {p_info}"
+    b_ok, b_info, _, _ = _validate_ordered_lifecycle(f"barrier {barrier_cid}", probe_events.get(barrier_cid, []))
+    if not b_ok:
+        return 1, f"FAIL: {b_info}"
+    probe_remove_seq = p_info[2]
+    barrier_create_seq = b_info[0]
 
-    all_event_cids = set(qual_events.keys())
-    event_created_cids = {cid for cid, st in qual_events.items() if "create" in st}
+    min_worker_create_seq = None
+    max_worker_remove_seq = None
+    worker_lifespans = {}
 
-    unmatched_events = sorted(all_event_cids - traced_cids)
-    if unmatched_events:
-        return 1, f"FAIL: unmatched event container IDs without trace records: {unmatched_events}"
-    missing_create = sorted(traced_cids - event_created_cids)
-    if missing_create:
-        return 1, f"FAIL: traced workers missing create event: {missing_create}"
+    missing_events = sorted(traced_cids - set(qual_events.keys()))
+    if missing_events:
+        return 1, f"FAIL: traced workers missing lifecycle events: {missing_events}"
 
     for cid in sorted(traced_cids):
-        st = qual_events[cid]
-        for req_st in ("create", "start", "remove"):
-            if req_st not in st:
-                return 1, f"FAIL: worker {cid} missing {req_st!r} lifecycle event (saw {sorted(st)})"
-        if cid in qual_event_inst and qual_event_inst[cid] != traced_by_cid[cid]["instance"]:
-            return 1, f"FAIL: event instance mismatch for {cid}"
-        if cid in qual_event_img and qual_event_img[cid] != traced_by_cid[cid]["image_id"]:
-            return 1, f"FAIL: event image mismatch for {cid}: {qual_event_img[cid]} != {traced_by_cid[cid]['image_id']}"
+        rec = traced_by_cid[cid]
+        ok, info, create_ts, remove_ts = _validate_ordered_lifecycle(
+            f"worker {cid}", qual_events[cid], expected_image=rec["image_id"]
+        )
+        if not ok:
+            return 1, f"FAIL: {info}"
+        c_seq, _, r_seq = info
+        min_worker_create_seq = c_seq if min_worker_create_seq is None else min(min_worker_create_seq, c_seq)
+        max_worker_remove_seq = r_seq if max_worker_remove_seq is None else max(max_worker_remove_seq, r_seq)
+        worker_lifespans[cid] = (create_ts, remove_ts)
+
+    if not (probe_remove_seq < min_worker_create_seq and max_worker_remove_seq < barrier_create_seq):
+        return 1, (
+            f"FAIL: observer barriers do not bracket workers "
+            f"(probe_remove_seq={probe_remove_seq}, min_worker_create_seq={min_worker_create_seq}, "
+            f"max_worker_remove_seq={max_worker_remove_seq}, barrier_create_seq={barrier_create_seq})"
+        )
 
     ev_root = pathlib.Path(evidence_dir)
     for gate_name, spec in gates.items():
@@ -1411,34 +2182,62 @@ def check_workers(registry_path, events_path, gate_expectations_path, evidence_d
             claimed = rep_data.get("workers_started")
             if not is_valid_int(claimed, 1) or len(gate_cids) != claimed:
                 return 1, f"FAIL: gate {gate_name} traced {len(gate_cids)} workers != report workers_started={claimed}"
-            disc_ns = rep_data.get("discovery_finished_ns")
-            if not is_valid_int(disc_ns, 1):
-                return 2, f"PARTIAL: gate {gate_name} missing discovery_finished_ns"
+            by_ws = rep_data.get("workers_started_by_workspace")
+            traced_ws = {"alpha": 0, "beta": 0}
             for cid in gate_cids:
-                if traced_by_cid[cid]["ts_ns"] <= disc_ns:
-                    return 1, f"FAIL: gate {gate_name} worker {cid} created during discovery window"
-                if cid not in qual_create_ts:
-                    return 2, f"PARTIAL: gate {gate_name} create event for {cid} missing timestamp"
-                ev_ns, exact = qual_create_ts[cid]
-                if exact and ev_ns <= disc_ns:
-                    return 1, f"FAIL: gate {gate_name} event create for {cid} occurred during discovery window"
-                if not exact and ev_ns < (disc_ns // 1_000_000_000) * 1_000_000_000:
-                    return 1, f"FAIL: gate {gate_name} event create second for {cid} preceded discovery end"
+                ws = traced_by_cid[cid]["workspace"]
+                if ws not in traced_ws:
+                    return 1, f"FAIL: gate {gate_name} worker {cid} unexpected workspace {ws!r}"
+                traced_ws[ws] += 1
+            if not isinstance(by_ws, dict) or traced_ws != by_ws:
+                return 1, f"FAIL: gate {gate_name} traced workspace counts {traced_ws} != report {by_ws}"
+            try:
+                windows = [
+                    ("cold", rep_data["cold"]["window_started_ns"], rep_data["cold"]["window_finished_ns"]),
+                    ("discovery", rep_data["discovery_started_ns"], rep_data["discovery_finished_ns"]),
+                    ("after_cycles", rep_data["after_cycles"]["window_started_ns"], rep_data["after_cycles"]["window_finished_ns"]),
+                ]
+            except (KeyError, TypeError):
+                return 2, f"PARTIAL: gate {gate_name} missing idle/discovery window timestamps"
+            for wname, ws_ns, we_ns in windows:
+                if not is_valid_int(ws_ns, 1) or not is_valid_int(we_ns, ws_ns):
+                    return 2, f"PARTIAL: gate {gate_name} invalid {wname} window timestamps"
+            for cid in gate_cids:
+                c_ts, r_ts = worker_lifespans[cid]
+                if c_ts is None or not c_ts[1] or r_ts is None or not r_ts[1]:
+                    return 2, f"PARTIAL: gate {gate_name} worker {cid} missing exact nanosecond create/remove event timestamps"
+                w_start = min(traced_by_cid[cid]["create_started_ns"], c_ts[0])
+                w_end = r_ts[0]
+                if w_end < w_start:
+                    return 1, f"FAIL: gate {gate_name} worker {cid} remove timestamp precedes create timestamp"
+                for wname, ws_ns, we_ns in windows:
+                    if _ranges_overlap(w_start, w_end, ws_ns, we_ns):
+                        return 1, f"FAIL: gate {gate_name} worker {cid} lifespan [{w_start},{w_end}] overlapped {wname} window [{ws_ns},{we_ns}]"
 
     return (
         0,
-        f"PASS: verified {len(traced_cids)} worker lifecycles (create+start+remove) "
-        f"under runtime={expected_runtime}, probe_barriers={len(probe_cids)}",
+        f"PASS: verified {len(traced_cids)} worker lifecycles (ordered create->start->remove) "
+        f"under runtime={expected_runtime}, bracketed by probe/barrier",
     )
 
 
-def _check_non_unavailable_file(path, label):
+def _check_inventory(path, label, forbidden_instances=None):
     p = pathlib.Path(path)
     if not p.exists():
         return 2, f"PARTIAL: missing {label} ({path})"
-    text = p.read_text().strip()
-    if text.startswith("UNAVAILABLE"):
-        return 1, f"FAIL: {label} unavailable: {text}"
+    text = p.read_text()
+    if text.strip().startswith("UNAVAILABLE"):
+        return 1, f"FAIL: {label} unavailable: {text.strip()}"
+    for lineno, line in enumerate(text.splitlines(), 1):
+        s = line.strip()
+        if not s:
+            continue
+        if not INVENTORY_LINE_RE.match(s):
+            return 1, f"FAIL: malformed {label} line {lineno}: {s!r}"
+        if forbidden_instances:
+            for inst in forbidden_instances:
+                if f"io.workspaces-mcp.instance={inst}" in s:
+                    return 1, f"FAIL: {label} still lists run-owned container for instance {inst}: {s!r}"
     return 0, ""
 
 
@@ -1446,10 +2245,13 @@ def _check_pass_marker(path, label):
     p = pathlib.Path(path)
     if not p.exists():
         return 2, f"PARTIAL: missing {label} ({path})"
-    text = p.read_text().strip()
-    if not text.startswith("PASS:"):
-        first = text.splitlines()[0] if text else "empty"
+    lines = [ln.strip() for ln in p.read_text().splitlines() if ln.strip()]
+    if not lines or not lines[0].startswith("PASS:"):
+        first = lines[0] if lines else "empty"
         return 1, f"FAIL: {label} non-PASS: {first}"
+    for ln in lines:
+        if ln.startswith("FAIL:") or ln.startswith("PARTIAL:"):
+            return 1, f"FAIL: {label} contains contradictory marker: {ln}"
     return 0, ""
 
 
@@ -1489,6 +2291,33 @@ def _has_flag_value(tokens, flag, expected):
     return _get_flag_value(tokens, flag) == expected
 
 
+def _verify_image_inspect(path, expected_id, target_sha, run_id, label):
+    obj_raw, err = load_json_result(path)
+    if err:
+        # Podman image inspect may emit a 1-element JSON array.
+        try:
+            parsed = json.loads(pathlib.Path(path).read_text())
+        except Exception as exc:
+            return 1, f"FAIL: invalid {label}: {exc}"
+        if isinstance(parsed, list) and len(parsed) == 1 and isinstance(parsed[0], dict):
+            obj = parsed[0]
+        else:
+            return err
+    else:
+        obj = obj_raw
+    got_id = normalize_image_id(obj.get("Id"))
+    labels = ((obj.get("Config") or {}).get("Labels")) if isinstance(obj.get("Config"), dict) else {}
+    if not isinstance(labels, dict):
+        labels = {}
+    if got_id != expected_id:
+        return 1, f"FAIL: {label} Id {got_id!r} != {expected_id!r}"
+    if labels.get("io.workspaces-mcp.commit") != target_sha:
+        return 1, f"FAIL: {label} commit label != {target_sha}"
+    if labels.get("io.workspaces-mcp.run") != run_id:
+        return 1, f"FAIL: {label} run label != {run_id}"
+    return 0, ""
+
+
 def check_manifest(evidence_dir, target_sha, expected_script_sha256, expected_validator_sha256):
     root = pathlib.Path(evidence_dir)
     if not root.is_dir():
@@ -1498,13 +2327,33 @@ def check_manifest(evidence_dir, target_sha, expected_script_sha256, expected_va
     if not is_hex(expected_script_sha256, 64) or not is_hex(expected_validator_sha256, 64):
         return 1, "FAIL: invalid expected script/validator SHA-256"
 
-    # 1. Global baseline, storage, provenance, binary, ELF, images, observer, cleanup.
-    for fn, label in (
-        (root / "baseline-inventory.txt", "baseline-inventory"),
-    ):
-        rc, msg = _check_non_unavailable_file(fn, label)
-        if rc:
-            return rc, msg
+    # 0. Evidence directory identity and symlink-free containment (P1-08).
+    abs_ev = os.path.abspath(evidence_dir)
+    if os.path.realpath(root) != abs_ev:
+        return 1, f"FAIL: evidence directory contains symlink traversal: {abs_ev}"
+    bad_anc, anc_err = _has_ancestor_symlink(abs_ev)
+    if bad_anc:
+        return 1, f"FAIL: {anc_err}"
+    root_lst = os.lstat(root)
+    if stat.S_ISLNK(root_lst.st_mode) or not stat.S_ISDIR(root_lst.st_mode):
+        return 1, "FAIL: evidence directory must be a non-symlink directory"
+    if root_lst.st_uid != os.getuid() or (root_lst.st_mode & 0o077) != 0:
+        return 1, f"FAIL: insecure evidence directory ownership/mode ({oct(root_lst.st_mode & 0o777)})"
+    ident, err = load_json_result(root / "evidence-identity.json")
+    if err:
+        return err
+    if ident.get("canonical_path") != abs_ev:
+        return 1, f"FAIL: evidence-identity canonical_path {ident.get('canonical_path')!r} != {abs_ev!r}"
+    if ident.get("dev") != root_lst.st_dev or ident.get("ino") != root_lst.st_ino:
+        return 1, "FAIL: evidence directory device/inode mismatch (possible path replacement)"
+    parent_lst = os.lstat(root.parent)
+    if ident.get("root_dev") != parent_lst.st_dev or ident.get("root_ino") != parent_lst.st_ino:
+        return 1, "FAIL: evidence parent root device/inode mismatch (possible path replacement)"
+
+    # 1. Baseline inventory, storage, provenance, retained binaries, ELF, images, observer, cleanup.
+    rc, msg = _check_inventory(root / "baseline-inventory.txt", "baseline-inventory")
+    if rc:
+        return rc, msg
     if not (root / "baseline-inventory.txt.stderr.log").exists():
         return 2, "PARTIAL: missing baseline-inventory.txt.stderr.log"
 
@@ -1523,20 +2372,33 @@ def check_manifest(evidence_dir, target_sha, expected_script_sha256, expected_va
         return err
     for key in REQUIRED_PROVENANCE_KEYS:
         val = prov.get(key)
-        if key == "env_controls":
+        if key in ("env_controls", "effective_cargo_configs", "tool_identities", "external_build_inputs"):
             if not isinstance(val, dict) or not val:
-                return 2, "PARTIAL: missing or empty provenance field env_controls"
+                return 2, f"PARTIAL: missing or empty provenance dict {key}"
         elif not is_nonempty_str(val):
             return 2, f"PARTIAL: missing or empty provenance field {key}"
-    ext_inputs = prov.get("external_build_inputs")
-    if not isinstance(ext_inputs, dict) or not ext_inputs:
-        return 2, "PARTIAL: missing or empty provenance field external_build_inputs"
+    run_id = prov["run_id"]
     if prov["commit"] != target_sha:
         return 1, f"FAIL: provenance commit {prov['commit']} != {target_sha}"
     if prov["script_sha256"] != expected_script_sha256:
         return 1, f"FAIL: provenance script_sha256 {prov['script_sha256']} != {expected_script_sha256}"
     if prov["validator_sha256"] != expected_validator_sha256:
         return 1, f"FAIL: provenance validator_sha256 {prov['validator_sha256']} != {expected_validator_sha256}"
+    for cfg_path, cfg_val in prov["effective_cargo_configs"].items():
+        if not is_nonempty_str(cfg_path) or (cfg_val != "<absent>" and not is_hex(cfg_val, 64)):
+            return 1, f"FAIL: invalid effective_cargo_configs entry {cfg_path!r}: {cfg_val!r}"
+    for tool_name in ("rustc", "cargo", "podman", "readelf", "strip", "git", "python3", "krun"):
+        entry = prov["tool_identities"].get(tool_name)
+        if (
+            not isinstance(entry, dict)
+            or not is_nonempty_str(entry.get("path"))
+            or not is_hex(entry.get("sha256"), 64)
+        ):
+            return 1, f"FAIL: missing or invalid tool_identities.{tool_name}: {entry!r}"
+    ext_inputs = prov["external_build_inputs"]
+    for req_ext in ("google_base_image", "google_upstream_repo", "google_upstream_commit"):
+        if not is_nonempty_str(ext_inputs.get(req_ext)):
+            return 2, f"PARTIAL: missing external_build_inputs.{req_ext}"
 
     bin_meta, err = load_json_result(root / "g1-binary-metadata.json")
     if err:
@@ -1550,12 +2412,21 @@ def check_manifest(evidence_dir, target_sha, expected_script_sha256, expected_va
     ):
         return 1, f"FAIL: invalid g1-binary-metadata.json: {bin_meta}"
 
+    retained_exe = root / "bin" / "workspaces-mcp"
+    if not retained_exe.exists() or retained_exe.is_symlink() or not retained_exe.is_file():
+        return 2, "PARTIAL: missing or invalid retained bin/workspaces-mcp"
+    actual_exe_bytes = retained_exe.stat().st_size
+    actual_exe_sha = sha256_file(retained_exe)
+    if actual_exe_bytes != bin_meta["stripped_binary_bytes"] or actual_exe_sha != bin_meta["stripped_binary_sha256"]:
+        return 1, f"FAIL: retained bin/workspaces-mcp mismatch (bytes={actual_exe_bytes}, sha256={actual_exe_sha})"
+
     mock_elf, err = load_json_result(root / "g2-mock-binary.json")
     if err:
         return err
     if (
         mock_elf.get("status") != "PASS"
         or mock_elf.get("binary_target") != "x86_64-unknown-linux-musl"
+        or mock_elf.get("readelf_h_exit_code") != 0
         or mock_elf.get("readelf_d_exit_code") != 0
         or mock_elf.get("readelf_l_exit_code") != 0
         or mock_elf.get("needed_count") != 0
@@ -1563,9 +2434,24 @@ def check_manifest(evidence_dir, target_sha, expected_script_sha256, expected_va
         or not is_hex(mock_elf.get("binary_sha256"), 64)
     ):
         return 1, f"FAIL: invalid g2-mock-binary.json: {mock_elf}"
-    for fn in ("g2-mock-readelf-d.stdout.log", "g2-mock-readelf-l.stdout.log"):
-        if not (root / fn).exists():
+    retained_mock = root / "bin" / "mock_worker"
+    if not retained_mock.exists() or retained_mock.is_symlink() or not retained_mock.is_file():
+        return 2, "PARTIAL: missing or invalid retained bin/mock_worker"
+    if sha256_file(retained_mock) != mock_elf["binary_sha256"]:
+        return 1, "FAIL: retained bin/mock_worker SHA-256 mismatch against g2-mock-binary.json"
+    elf_texts = {}
+    for flag, fn in (
+        ("-h", "g2-mock-readelf-h.stdout.log"),
+        ("-d", "g2-mock-readelf-d.stdout.log"),
+        ("-l", "g2-mock-readelf-l.stdout.log"),
+    ):
+        p = root / fn
+        if not p.exists():
             return 2, f"PARTIAL: missing {fn}"
+        elf_texts[flag] = p.read_text()
+    elf_ok, elf_err, _ = parse_and_check_elf_transcripts(elf_texts["-h"], elf_texts["-d"], elf_texts["-l"])
+    if not elf_ok:
+        return 1, f"FAIL: retained readelf transcript validation failed: {elf_err}"
 
     img_prov, err = load_json_result(root / "image-provenance.json")
     if err:
@@ -1589,29 +2475,52 @@ def check_manifest(evidence_dir, target_sha, expected_script_sha256, expected_va
         got_iid = normalize_image_id(iid_path.read_text())
         if got_iid != want_img:
             return 1, f"FAIL: {iid_name} digest {got_iid!r} != {want_img!r}"
+    for ins_name, want_img in (("g2-mock-image-inspect.json", mock_img), ("g4-google-image-inspect.json", google_img)):
+        rc, msg = _verify_image_inspect(root / ins_name, want_img, target_sha, run_id, ins_name)
+        if rc:
+            return rc, msg
 
     obs, err = load_json_result(root / "observer-status.json")
     if err:
         return err
+    probe_cid = obs.get("probe_container_id")
+    barrier_cid = obs.get("completion_container_id")
     if (
         obs.get("status") != "PASS"
         or not is_nonempty_str(obs.get("event_logger"))
         or obs.get("event_logger") == "none"
+        or not is_hex(probe_cid, 64)
+        or not is_hex(barrier_cid, 64)
+        or probe_cid == barrier_cid
         or obs.get("probe_barrier_seen") is not True
         or obs.get("completion_barrier_seen") is not True
         or obs.get("alive_before_stop") is not True
         or obs.get("stop_signal") != "SIGTERM"
+        or obs.get("remaining_alive") != 0
         or not is_valid_int(obs.get("observer_exit_code"), 0)
         or obs.get("observer_exit_code") not in (0, 143)
     ):
         return 1, f"FAIL: invalid observer-status.json: {obs}"
+
+    for fn in ("g0-probe-runtime.txt", "g0-probe-create.stdout.log", "g0-probe-create.stderr.log", "g0-probe.stdout.log", "g0-probe.stderr.log", "observer-barrier-create.stdout.log"):
+        if not (root / fn).exists():
+            return 2, f"PARTIAL: missing {fn}"
+    probe_create_cid = (root / "g0-probe-create.stdout.log").read_text().strip()
+    barrier_create_cid = (root / "observer-barrier-create.stdout.log").read_text().strip()
+    if probe_create_cid != probe_cid:
+        return 1, f"FAIL: observer probe_container_id {probe_cid} != g0-probe-create {probe_create_cid}"
+    if barrier_create_cid != barrier_cid:
+        return 1, f"FAIL: observer completion_container_id {barrier_cid} != observer-barrier-create {barrier_create_cid}"
+    probe_rt_text = (root / "g0-probe-runtime.txt").read_text()
+    if "probe_oci_runtime=krun" not in probe_rt_text or f"probe_container_id={probe_cid}" not in probe_rt_text:
+        return 1, "FAIL: g0-probe-runtime.txt does not bind OCIRuntime=krun and probe_container_id"
 
     cleanup, err = load_json_result(root / "cleanup-status.json")
     if err:
         return err
     if (
         cleanup.get("status") != "PASS"
-        or cleanup.get("run_id") != prov["run_id"]
+        or cleanup.get("run_id") != run_id
         or cleanup.get("cleanup_exit_code") != 0
         or cleanup.get("inventory_status") != "OK"
         or cleanup.get("remaining_owned_pids_count") != 0
@@ -1619,19 +2528,47 @@ def check_manifest(evidence_dir, target_sha, expected_script_sha256, expected_va
         or cleanup.get("late_containers_detected_count") != 0
         or cleanup.get("ownership_mismatches_count") != 0
         or cleanup.get("failed_removals_count") != 0
+        or cleanup.get("unreadable_proc_metadata_count") != 0
+        or cleanup.get("scratch_dirs_remaining_count") != 0
+        or cleanup.get("cleanup_timed_out") is not False
         or cleanup.get("worktree_removed") is not True
     ):
         return 1, f"FAIL: cleanup verification did not PASS: {cleanup}"
 
-    # 2. Execution order reconciliation.
+    # Build authoritative canonical plan internally and verify gate-expectations.json matches it exactly.
+    canonical_plan = build_canonical_plan(run_id, mock_img, google_img, probe_cid, barrier_cid)
+    all_run_instances = set(canonical_plan["allowed_instances"]) | set(canonical_plan["probe_instances"])
+
+    exp_gates_doc, err = load_json_result(root / "gate-expectations.json")
+    if err:
+        return err
+    if exp_gates_doc != canonical_plan:
+        return 1, "FAIL: gate-expectations.json diverges from authoritative canonical qualification plan"
+
+    rc, msg = _check_inventory(root / "final-inventory.txt", "final-inventory", all_run_instances)
+    if rc:
+        return rc, msg
+    if not (root / "final-inventory.txt.stderr.log").exists():
+        return 2, "PARTIAL: missing final-inventory.txt.stderr.log"
+
+    scratch_dir = root / "scratch"
+    if scratch_dir.exists() and (scratch_dir.is_symlink() or any(scratch_dir.iterdir())):
+        return 1, "FAIL: scratch directory contains leftover files or is a symlink"
+
+    # 2. Execution order reconciliation (37 gates with monotonic ts_ns).
     order_recs, err = load_jsonl_strict(root / "execution-order.jsonl")
     if err:
         return err
     if len(order_recs) != len(EXPECTED_EXECUTION_ORDER):
         return 1, f"FAIL: execution-order length {len(order_recs)} != expected {len(EXPECTED_EXECUTION_ORDER)}"
+    prev_order_ns = 0
     for idx, (rec, expected_gate) in enumerate(zip(order_recs, EXPECTED_EXECUTION_ORDER), 1):
         if rec.get("seq") != idx or rec.get("gate") != expected_gate or rec.get("exit_code") != 0:
             return 1, f"FAIL: execution-order mismatch at {idx}: got {rec}, expected gate={expected_gate} exit=0"
+        ts_ns = rec.get("ts_ns")
+        if not is_valid_int(ts_ns, 1) or ts_ns < prev_order_ns:
+            return 1, f"FAIL: non-monotonic or missing ts_ns in execution-order at {idx}: {rec}"
+        prev_order_ns = ts_ns
 
     # 3. Special G0/G1 gates.
     for fn in ("g0-kvm.stdout.log", "g0-kvm.stderr.log"):
@@ -1646,11 +2583,6 @@ def check_manifest(evidence_dir, target_sha, expected_script_sha256, expected_va
     if rc:
         return rc, msg
 
-    for fn in ("g0-probe-runtime.txt", "g0-probe-create.stdout.log", "g0-probe-create.stderr.log", "g0-probe.stdout.log", "g0-probe.stderr.log"):
-        if not (root / fn).exists():
-            return 2, f"PARTIAL: missing {fn}"
-    if "probe_oci_runtime=krun" not in (root / "g0-probe-runtime.txt").read_text():
-        return 1, "FAIL: g0-probe-runtime.txt does not confirm OCIRuntime=krun"
     if "synthetic worker diagnostics" not in (root / "g0-probe.stderr.log").read_text():
         return 1, "FAIL: g0-probe.stderr.log missing 'synthetic worker diagnostics' boot marker"
     for ev_marker in ("g0-probe-event.validation.txt", "observer-barrier-event.validation.txt"):
@@ -1676,6 +2608,10 @@ def check_manifest(evidence_dir, target_sha, expected_script_sha256, expected_va
         args_tokens = _parse_args_tokens(root / f"{gate}.args.txt")
         if not args_tokens:
             return 1, f"FAIL: empty or unparseable {gate}.args.txt"
+        raw_args = (root / f"{gate}.args.txt").read_text()
+        for needed_sub in EXPECTED_CMD_SUBSTRINGS[gate]:
+            if needed_sub not in raw_args:
+                return 1, f"FAIL: {gate}.args.txt missing expected token {needed_sub!r}"
         rc, msg = _check_exit_zero(root / f"{gate}.exitcode", gate)
         if rc:
             return rc, msg
@@ -1683,11 +2619,8 @@ def check_manifest(evidence_dir, target_sha, expected_script_sha256, expected_va
         if rc:
             return rc, msg
 
-    # 5. JSON gates (re-run underlying validators directly!).
-    exp_gates_doc, err = load_json_result(root / "gate-expectations.json")
-    if err:
-        return err
-    exp_gates_map = exp_gates_doc.get("gates") or {}
+    # 5. JSON gates (re-run underlying validators directly against canonical expectations).
+    exp_gates_map = canonical_plan["gates"]
     for gate, kind, extra in EXPECTED_JSON_GATES:
         for suffix in (".args.txt", ".json", ".stderr.log", ".exitcode", ".post-inventory.txt", ".validation.txt"):
             if not (root / f"{gate}{suffix}").exists():
@@ -1695,7 +2628,7 @@ def check_manifest(evidence_dir, target_sha, expected_script_sha256, expected_va
         rc, msg = _check_exit_zero(root / f"{gate}.exitcode", gate)
         if rc:
             return rc, msg
-        rc, msg = _check_non_unavailable_file(root / f"{gate}.post-inventory.txt", f"{gate}.post-inventory")
+        rc, msg = _check_inventory(root / f"{gate}.post-inventory.txt", f"{gate}.post-inventory", all_run_instances)
         if rc:
             return rc, msg
         rc, msg = _check_pass_marker(root / f"{gate}.validation.txt", gate)
@@ -1704,22 +2637,19 @@ def check_manifest(evidence_dir, target_sha, expected_script_sha256, expected_va
         tokens = _parse_args_tokens(root / f"{gate}.args.txt")
         if not tokens:
             return 1, f"FAIL: empty or unparseable {gate}.args.txt"
-        spec = exp_gates_map.get(gate)
-        if not isinstance(spec, dict):
-            return 1, f"FAIL: gate {gate} missing from gate-expectations.json"
+        spec = exp_gates_map[gate]
         if not _has_flag_value(tokens, "--runtime", "krun"):
             return 1, f"FAIL: {gate}.args.txt missing --runtime krun"
-        if not _has_flag_value(tokens, "--instance", spec.get("instance", "")):
-            return 1, f"FAIL: {gate}.args.txt missing --instance {spec.get('instance')}"
-        expected_img = mock_img if gate in ("g2-microvm", "g3-idle-synthetic", "g7-idle-native-mock") else google_img
-        if normalize_image_id(_get_flag_value(tokens, "--image")) != expected_img:
-            return 1, f"FAIL: {gate}.args.txt missing pinned --image {expected_img}"
+        if not _has_flag_value(tokens, "--instance", spec["instance"]):
+            return 1, f"FAIL: {gate}.args.txt missing --instance {spec['instance']}"
+        if normalize_image_id(_get_flag_value(tokens, "--image")) != spec["image_id"]:
+            return 1, f"FAIL: {gate}.args.txt missing pinned --image {spec['image_id']}"
         if gate == "g7-idle-native-mock":
             if "--native" not in tokens or "--fake-google" in tokens or any(t.startswith("--fake-google=") for t in tokens):
-                return 1, f"FAIL: g7-idle-native-mock.args.txt must have --native and must not have --fake-google"
+                return 1, "FAIL: g7-idle-native-mock.args.txt must have --native and must not have --fake-google"
         if gate == "g3-idle-synthetic":
             if "--native" in tokens or "--fake-google" in tokens or any(t.startswith("--fake-google=") for t in tokens):
-                return 1, f"FAIL: g3-idle-synthetic.args.txt must not have --native or --fake-google"
+                return 1, "FAIL: g3-idle-synthetic.args.txt must not have --native or --fake-google"
         if kind == "native" and not _has_flag_value(tokens, "--accounts", str(extra)):
             return 1, f"FAIL: {gate}.args.txt missing --accounts {extra}"
 
@@ -1734,30 +2664,35 @@ def check_manifest(evidence_dir, target_sha, expected_script_sha256, expected_va
             v_rc, v_msg = check_resource(
                 json_path,
                 target_sha,
-                bin_meta["stripped_binary_sha256"],
-                bin_meta["stripped_binary_bytes"],
+                actual_exe_sha,
+                actual_exe_bytes,
                 "krun",
-                mock_img,
+                spec["image_id"],
                 extra,
                 spec["instance"],
+                expected_executable_path=str(retained_exe),
             )
         else:
             return 1, f"FAIL: unknown gate kind {kind}"
         if v_rc != 0:
             return v_rc, f"FAIL: manifest re-validation failed for {gate}: {v_msg}"
 
-    # 6. Worker runtime reconciliation (re-run directly!).
+    # 6. Worker runtime reconciliation & final cleanup verification markers.
     rc, msg = _check_pass_marker(root / "worker-runtime-reconciliation.validation.txt", "worker-runtime-reconciliation")
     if rc:
         return rc, msg
     w_rc, w_msg = check_workers(
         str(root / "worker-registry.jsonl"),
         str(root / "podman-events.jsonl"),
-        str(root / "gate-expectations.json"),
+        canonical_plan,
         str(root),
     )
     if w_rc != 0:
         return w_rc, f"FAIL: manifest worker reconciliation failed: {w_msg}"
+
+    rc, msg = _check_pass_marker(root / "cleanup-verification.validation.txt", "cleanup-verification")
+    if rc:
+        return rc, msg
 
     return 0, f"PASS: manifest complete ({len(EXPECTED_MANIFEST_GATES)}/{len(EXPECTED_MANIFEST_GATES)} gates passed, artifacts and cleanup verified)"
 
@@ -1765,7 +2700,7 @@ def check_manifest(evidence_dir, target_sha, expected_script_sha256, expected_va
 def main():
     if len(sys.argv) < 2:
         print(
-            "usage: qualify_validate.py <microvm|google-worker|native|resource|workers|manifest|trace-podman|cleanup|verify-elf|wait-event|active-proc-add|active-proc-remove|proc-starttime> ...",
+            "usage: qualify_validate.py <microvm|google-worker|native|resource|workers|manifest|trace-podman|cleanup|stop-observer|prepare-evidence-dir|verify-elf|wait-event|active-proc-add|active-proc-remove|proc-starttime> ...",
             file=sys.stderr,
         )
         sys.exit(1)
@@ -1778,10 +2713,14 @@ def main():
         sys.exit(cmd_active_proc_remove(sys.argv[2], sys.argv[3]))
     elif mode == "proc-starttime" and len(sys.argv) >= 3:
         sys.exit(cmd_proc_starttime(sys.argv[2]))
+    elif mode == "stop-observer" and len(sys.argv) >= 5:
+        sys.exit(cmd_stop_observer(sys.argv[2], sys.argv[3], sys.argv[4]))
+    elif mode == "prepare-evidence-dir" and len(sys.argv) >= 5:
+        sys.exit(cmd_prepare_evidence_dir(sys.argv[2], sys.argv[3], sys.argv[4]))
     elif mode == "cleanup" and len(sys.argv) >= 10:
         sys.exit(cmd_cleanup(*sys.argv[2:10]))
-    elif mode == "verify-elf" and len(sys.argv) >= 6:
-        sys.exit(cmd_verify_elf(*sys.argv[2:6]))
+    elif mode == "verify-elf" and len(sys.argv) >= 7:
+        sys.exit(cmd_verify_elf(*sys.argv[2:7]))
     elif mode == "wait-event" and len(sys.argv) >= 6:
         sys.exit(cmd_wait_event(*sys.argv[2:6]))
     elif mode == "microvm" and len(sys.argv) >= 3:
@@ -1797,6 +2736,7 @@ def main():
         print(msg)
         sys.exit(rc)
     elif mode == "resource" and len(sys.argv) >= 10:
+        exe_path = sys.argv[10] if len(sys.argv) >= 11 else None
         rc, msg = check_resource(
             sys.argv[2],
             sys.argv[3],
@@ -1806,6 +2746,7 @@ def main():
             sys.argv[7],
             sys.argv[8],
             sys.argv[9],
+            expected_executable_path=exe_path,
         )
         print(msg)
         sys.exit(rc)

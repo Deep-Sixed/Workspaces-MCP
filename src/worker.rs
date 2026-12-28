@@ -48,6 +48,7 @@ pub struct Worker {
     outbox: Arc<Outbox>,
     /// Only for native mode.
     native: Option<Native>,
+    container_id: Mutex<Option<String>>,
     child: Mutex<Child>,
     state: Mutex<State>,
     began: Instant,
@@ -80,6 +81,7 @@ pub struct StartError {
     pub message: String,
     /// Whether the container is confirmed gone.
     pub clean: bool,
+    pub container_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -134,6 +136,7 @@ impl Worker {
         let failed = |message: String| StartError {
             message,
             clean: true,
+            container_id: None,
         };
         let lease = random_hex(32).map_err(|e| failed(format!("no random source: {e}")))?;
         let outbox = Arc::new(Outbox::default());
@@ -179,6 +182,7 @@ impl Worker {
             max_frame: config.limits.max_frame_bytes,
             outbox: outbox.clone(),
             native,
+            container_id: Mutex::new(None),
             child: Mutex::new(child),
             state: Mutex::new(State {
                 ready: Some(ready_tx),
@@ -205,8 +209,11 @@ impl Worker {
             let mut kept = diagnostics.lock().unwrap();
             kept.clear();
             kept.shrink_to_fit();
+            drop(kept);
+            worker.record_container_id(config);
             return Ok(worker);
         }
+        worker.record_container_id(config);
         let reason = worker.closed().unwrap_or("worker did not become ready");
         let clean = worker.stop(controller);
         let text = String::from_utf8_lossy(&diagnostics.lock().unwrap())
@@ -216,7 +223,30 @@ impl Worker {
         Err(StartError {
             message: format!("{reason}: {text}"),
             clean,
+            container_id: worker.container_id(),
         })
+    }
+
+    fn record_container_id(&self, config: &crate::config::Config) {
+        if self.container_id().is_some() {
+            return;
+        }
+        match podman::discover_worker_id(config, &self.workspace.id, &self.name) {
+            Ok(Some(cid)) => {
+                *self.container_id.lock().unwrap() = Some(cid);
+            }
+            Ok(None) => {}
+            Err(e) => {
+                crate::log(&format!(
+                    "worker {} container id discovery failed: {e}",
+                    self.name
+                ));
+            }
+        }
+    }
+
+    pub fn container_id(&self) -> Option<String> {
+        self.container_id.lock().unwrap().clone()
     }
 
     pub fn closed(&self) -> Option<&'static str> {
@@ -533,14 +563,18 @@ impl Worker {
 
         let mut child = self.child.lock().unwrap();
         let graceful = podman::wait_until(&mut child, began + config.limits.stop_grace()).is_some();
-        let mut result = podman::remove(config, &self.name);
+        let cid = self.container_id();
+        let mut result =
+            podman::remove_worker(config, &self.workspace.id, &self.name, cid.as_deref());
         if !graceful
             && podman::wait_until(&mut child, Instant::now() + Duration::from_secs(5)).is_none()
         {
             let _ = child.kill();
             let _ = child.wait();
             // The client could have created the container after the first removal.
-            result = podman::remove(config, &self.name);
+            self.record_container_id(config);
+            let cid = self.container_id();
+            result = podman::remove_worker(config, &self.workspace.id, &self.name, cid.as_deref());
         }
         let how = if graceful { "cooperative" } else { "forced" };
         let ms = began.elapsed().as_millis();
@@ -641,6 +675,7 @@ mod tests {
             max_frame: 1024 * 1024,
             outbox,
             native: Some(Native { session, relay }),
+            container_id: Mutex::new(None),
             child: Mutex::new(child),
             state: Mutex::new(State::default()),
             began: Instant::now(),

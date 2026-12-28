@@ -7,22 +7,43 @@
 #     --expected-validator-sha256 <64-hex> \
 #     [--evidence-root <dir>]
 #
-# Enforces P1-01..P1-08 and P2-03..P2-05:
+# Enforces P1-01..P1-08, Residual P1-07, and P2-03..P2-08:
+#   - Inherited Git/Cargo/Rust/linker/wrapper environment sanitized BEFORE git discovery
 #   - Mandatory explicit 40-hex commit SHA plus mandatory runner & validator SHA-256
 #   - Invoked artifacts verified byte-for-byte against the pinned detached worktree
-#   - Canonicalized private (0700), owner-verified, git-excluded evidence directory
-#   - Isolated CARGO_TARGET_DIR and controlled/recorded compiler/Cargo/Git env vars
-#   - Static x86_64-unknown-linux-musl mock_worker with mandatory readelf checks
+#   - Symlink-free, fd-verified, private (0700), owner-verified, git-excluded evidence dir
+#   - Isolated CARGO_TARGET_DIR and recorded effective Cargo configs, tool identities & inputs
+#   - Static x86_64-unknown-linux-musl mock_worker retained & verified via readelf -h/-d/-l
 #   - Global-option-aware two-step trace-podman (create -> inspect -> exec start)
-#     with immutable 64-hex container IDs and independent podman events barriers
-#   - Ownership- & token-scoped cleanup (no stale PGIDs, no name-based deletion,
-#     repeated stability sweeps, fail-closed inventory checks)
-#   - README order: G0 -> G1 -> G2 -> G3 (synthetic idle) ->
-#     G4 (build Google image + managed worker) -> G5 (10x 2-acct native) ->
-#     G6 (10x 6-acct native) -> G7 (native mock-relay idle)
-#   - Zero Python assert statements; full artifact/content manifest reconciliation
+#     checking runtime/image/instance/workspace BEFORE attach, with 3-tuple ownership
+#   - Pidfd + exact run-token cleanup & observer shutdown (no cmdline fallback, bounded deadlines)
+#   - README order (37 gates): G0 -> G1 -> G2 -> G3 (synthetic idle) ->
+#     G4 (Google image + managed worker) -> G5 (10x 2-acct native) ->
+#     G6 (10x 6-acct native) -> G7 (native mock-relay idle) ->
+#     worker-runtime-reconciliation -> cleanup-verification
+#   - Zero Python assert statements; canonical plan & retained artifact manifest reconciliation
 set -euo pipefail
 umask 077
+
+# P1-08: Sanitize inherited compiler, Cargo, linker, wrapper, and Git overrides
+# BEFORE any git discovery or path resolution.
+unset RUSTFLAGS CARGO_ENCODED_RUSTFLAGS RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER \
+  RUSTC RUSTDOC RUSTDOCFLAGS RUSTUP_TOOLCHAIN RUSTC_BOOTSTRAP \
+  CC CXX CFLAGS CXXFLAGS LDFLAGS AR RANLIB LINK LD_PRELOAD LD_LIBRARY_PATH \
+  CARGO_BUILD_TARGET CARGO_BUILD_RUSTFLAGS CARGO_BUILD_JOBS \
+  CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER \
+  CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER \
+  GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_ALTERNATE_OBJECT_DIRECTORIES \
+  GIT_OBJECT_DIRECTORY GIT_COMMON_DIR GIT_CONFIG_GLOBAL GIT_CONFIG_SYSTEM \
+  GIT_CONFIG_NOSYSTEM GIT_CONFIG_COUNT GIT_CONFIG_PARAMETERS GIT_CONFIG || true
+while IFS='=' read -r var_name _; do
+  case "$var_name" in
+    CARGO_HOME) ;;
+    GIT_*|RUSTC_*|CARGO_*)
+      unset "$var_name" || true ;;
+  esac
+done < <(env)
+export CARGO_INCREMENTAL=0
 
 # Canonicalize paths BEFORE any directory change (P1-08).
 SCRIPT_PATH="$(readlink -f "$0")"
@@ -82,61 +103,11 @@ if [ "$ACTUAL_VALIDATOR_SHA256" != "$EXPECTED_VALIDATOR_SHA256" ]; then
   exit 1
 fi
 
-# P1-08: Validate evidence root safety, ownership, permissions, and git exclusion BEFORE mkdir/cd.
-EVIDENCE_ROOT_TRIM="${EVIDENCE_ROOT%/}"
-[ -z "$EVIDENCE_ROOT_TRIM" ] && EVIDENCE_ROOT_TRIM="/"
-if [ -L "$EVIDENCE_ROOT_TRIM" ]; then
-  echo "FAIL: evidence root must not be a symlink: $EVIDENCE_ROOT" >&2
-  exit 1
-fi
-EVIDENCE_ROOT_ABS="$(python3 -c 'import os,sys; print(os.path.abspath(sys.argv[1]))' "$EVIDENCE_ROOT")"
-if [ -e "$EVIDENCE_ROOT_ABS" ]; then
-  if [ ! -d "$EVIDENCE_ROOT_ABS" ] || [ -L "$EVIDENCE_ROOT_ABS" ]; then
-    echo "FAIL: evidence root is not a real directory: $EVIDENCE_ROOT_ABS" >&2
-    exit 1
-  fi
-  EV_OWNER="$(stat -c '%u' "$EVIDENCE_ROOT_ABS")"
-  MY_UID="$(id -u)"
-  if [ "$EV_OWNER" != "$MY_UID" ]; then
-    echo "FAIL: evidence root owner uid=$EV_OWNER != current uid=$MY_UID" >&2
-    exit 1
-  fi
-  EV_MODE="$(stat -c '%a' "$EVIDENCE_ROOT_ABS")"
-  if [ $(( 8#$EV_MODE & 8#077 )) -ne 0 ]; then
-    echo "FAIL: evidence root permissions $EV_MODE are too permissive (must have no group/other bits)" >&2
-    exit 1
-  fi
-fi
-case "$EVIDENCE_ROOT_ABS" in
-  "$REPO_ROOT"|"$REPO_ROOT"/*)
-    if ! git -C "$REPO_ROOT" check-ignore -q "$EVIDENCE_ROOT_ABS"; then
-      echo "FAIL: evidence root inside repository must be git-ignored: $EVIDENCE_ROOT_ABS" >&2
-      exit 1
-    fi ;;
-esac
-
 REAL_PODMAN="${PODMAN_BIN:-$(command -v podman || true)}"
 if [ -z "$REAL_PODMAN" ] || [ ! -x "$REAL_PODMAN" ]; then
   echo "FAIL: podman executable not found" >&2
   exit 1
 fi
-
-# P1-08: Control/unset inherited compiler, Cargo, linker, wrapper, and Git overrides.
-unset RUSTFLAGS CARGO_ENCODED_RUSTFLAGS RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER \
-  RUSTC RUSTDOC RUSTDOCFLAGS CC CFLAGS LDFLAGS \
-  CARGO_BUILD_TARGET CARGO_BUILD_RUSTFLAGS CARGO_BUILD_JOBS \
-  CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER \
-  CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER \
-  GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_ALTERNATE_OBJECT_DIRECTORIES \
-  GIT_OBJECT_DIRECTORY GIT_COMMON_DIR GIT_CONFIG_GLOBAL GIT_CONFIG_SYSTEM \
-  GIT_CONFIG_NOSYSTEM GIT_CONFIG_COUNT GIT_CONFIG_PARAMETERS GIT_CONFIG || true
-while IFS='=' read -r var_name _; do
-  case "$var_name" in
-    GIT_CONFIG_*|CARGO_BUILD_*|CARGO_TARGET_*|CARGO_PROFILE_*)
-      unset "$var_name" || true ;;
-  esac
-done < <(env)
-export CARGO_INCREMENTAL=0
 
 # P1-05: Generate unique qualification-run identity and unguessable process token.
 RUN_ID="q$(python3 -c 'import secrets; print(secrets.token_hex(4))')"
@@ -144,16 +115,15 @@ RUN_TOKEN="$(python3 -c 'import secrets; print(secrets.token_hex(24))')"
 export WSMCP_QUAL_RUN_TOKEN="$RUN_TOKEN"
 
 RUN_STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
-EVIDENCE_DIR="${EVIDENCE_ROOT_ABS}/${TARGET_SHA:0:12}-${RUN_STAMP}-${RUN_ID}"
+RUN_SUBDIR="${TARGET_SHA:0:12}-${RUN_STAMP}-${RUN_ID}"
 
-mkdir -p -m 0700 "$EVIDENCE_ROOT_ABS"
-mkdir -m 0700 "$EVIDENCE_DIR"
-mkdir -m 0700 "$EVIDENCE_DIR/bin"
+# P1-08: Symlink-free, fd-verified evidence root & run directory preparation.
+EVIDENCE_DIR="$(python3 "$INVOKED_VALIDATOR" prepare-evidence-dir "$EVIDENCE_ROOT" "$REPO_ROOT" "$RUN_SUBDIR")"
 test -w "$EVIDENCE_DIR"
 
 WORKTREE="$EVIDENCE_DIR/worktree"
 export CARGO_TARGET_DIR="$EVIDENCE_DIR/target"
-mkdir -m 0700 "$CARGO_TARGET_DIR"
+SCRATCH_DIR="$EVIDENCE_DIR/scratch"
 
 OWNED_INSTANCES="$EVIDENCE_DIR/owned-instances.txt"
 AUX_INSTANCES="$EVIDENCE_DIR/auxiliary-instances.txt"
@@ -196,12 +166,13 @@ record_order() {
   local rc="$2"
   ORDER_SEQ=$((ORDER_SEQ + 1))
   python3 - "$EXECUTION_ORDER" "$ORDER_SEQ" "$gate" "$rc" <<'PY'
-import datetime, json, sys
+import datetime, json, sys, time
 out, seq, gate, rc = sys.argv[1:]
 rec = {
     "seq": int(seq),
     "gate": gate,
     "exit_code": int(rc),
+    "ts_ns": time.time_ns(),
     "ts_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
 }
 with open(out, "a", encoding="utf-8") as fh:
@@ -229,6 +200,25 @@ run_owned_cleanup() {
     "$RUN_ID" "$RUN_TOKEN" "$$" "$EVENTS_PID_FILE"
 }
 
+stop_observer_bounded() {
+  local stop_json="$1"
+  local obs_rc=0
+  local stop_rc=0
+  python3 "$VALIDATOR_BIN" stop-observer "$EVENTS_PID_FILE" "$stop_json" "$RUN_TOKEN" || stop_rc=$?
+  if [ -n "$EVENTS_PID" ] && [ -s "$stop_json" ]; then
+    local rem_alive
+    rem_alive="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("remaining_alive", 1))' "$stop_json" 2>/dev/null || echo 1)"
+    if [ "$rem_alive" = "0" ]; then
+      wait "$EVENTS_PID" || obs_rc=$?
+    fi
+  fi
+  : >"$EVENTS_PID_FILE"
+  EVENTS_PID=""
+  STOP_OBSERVER_RC="$stop_rc"
+  STOP_OBSERVER_EXIT="$obs_rc"
+  return "$stop_rc"
+}
+
 cleanup_trap() {
   local orig_rc=$?
   if [ "$CLEANUP_RAN" -eq 1 ]; then
@@ -236,9 +226,11 @@ cleanup_trap() {
   fi
   CLEANUP_RAN=1
   set +e
+  if [ -n "$EVENTS_PID" ]; then
+    stop_observer_bounded "$EVIDENCE_DIR/observer-stop.json" >/dev/null 2>&1 || true
+  fi
   local c_rc=0
   run_owned_cleanup || c_rc=$?
-  [ -n "$EVENTS_PID" ] && wait "$EVENTS_PID" 2>/dev/null || true
   if [ "$orig_rc" -ne 0 ]; then
     exit "$orig_rc"
   fi
@@ -274,8 +266,14 @@ if [ "$ACTUAL_SHA" != "$TARGET_SHA" ]; then
   echo "FAIL: worktree SHA mismatch $ACTUAL_SHA != $TARGET_SHA" >&2
   exit 1
 fi
-if [ -n "$(git status --porcelain)" ]; then
-  echo "FAIL: detached worktree is not clean" >&2
+STATUS_RC=0
+STATUS_OUT="$(git status --porcelain)" || STATUS_RC=$?
+if [ "$STATUS_RC" -ne 0 ]; then
+  echo "FAIL: git status --porcelain failed with exit $STATUS_RC" >&2
+  exit 1
+fi
+if [ -n "$STATUS_OUT" ]; then
+  echo "FAIL: detached worktree is not clean: $STATUS_OUT" >&2
   exit 1
 fi
 
@@ -313,17 +311,28 @@ record_args() {
   printf '\n' >>"$args_file"
 }
 
+# P1-05: Never invoke inside `|| rc=$?`; active-proc registration/deregistration
+# failures abort immediately rather than being masked.
 run_in_group() {
   local limit_sec="$1"; shift
   local out="$1"; shift
   local err="$1"; shift
+  local rc_file="$1"; shift
   local rc=0
   setsid timeout --signal=TERM --kill-after=30 "$limit_sec" "$@" >"$out" 2>"$err" &
   local pid=$!
-  python3 "$VALIDATOR_BIN" active-proc-add "$ACTIVE_PROCS" "$pid" "gate"
+  if ! python3 "$VALIDATOR_BIN" active-proc-add "$ACTIVE_PROCS" "$pid" "gate"; then
+    kill -TERM "$pid" 2>/dev/null || true
+    wait "$pid" 2>/dev/null || true
+    echo "FAIL: active-proc-add failed for pid $pid" >&2
+    exit 125
+  fi
   wait "$pid" || rc=$?
-  python3 "$VALIDATOR_BIN" active-proc-remove "$ACTIVE_PROCS" "$pid"
-  return "$rc"
+  if ! python3 "$VALIDATOR_BIN" active-proc-remove "$ACTIVE_PROCS" "$pid"; then
+    echo "FAIL: active-proc-remove failed for pid $pid" >&2
+    exit 125
+  fi
+  echo "$rc" >"$rc_file"
 }
 
 run_cmd() {
@@ -335,9 +344,9 @@ run_cmd() {
   local rc_file="$EVIDENCE_DIR/${name}.exitcode"
   local val_file="$EVIDENCE_DIR/${name}.validation.txt"
   record_args "$args_file" "$@"
-  local rc=0
-  run_in_group "$limit_sec" "$out" "$err" "$@" || rc=$?
-  echo "$rc" >"$rc_file"
+  run_in_group "$limit_sec" "$out" "$err" "$rc_file" "$@"
+  local rc
+  rc="$(cat "$rc_file")"
   record_order "$name" "$rc"
   if [ "$rc" -ne 0 ]; then
     echo "FAIL: command exited with code $rc (timeout=${limit_sec}s)" | tee "$val_file"
@@ -352,26 +361,40 @@ run_json_gate() {
   local limit_sec="$1"; shift
   local gate_label="$1"; shift
   local rep_label="$1"; shift
+  local expected_image="$1"; shift
+  local expected_instance="$1"; shift
+  local allowed_workspaces="$1"; shift
   local validator_mode="$1"; shift
-  local validator_extra="$1"; shift
+  local -a validator_args=()
+  while [ "$#" -gt 0 ]; do
+    if [ "$1" = "--" ]; then
+      shift
+      break
+    fi
+    validator_args+=("$1")
+    shift
+  done
   local args_file="$EVIDENCE_DIR/${name}.args.txt"
   local out="$EVIDENCE_DIR/${name}.json"
   local err="$EVIDENCE_DIR/${name}.stderr.log"
   local rc_file="$EVIDENCE_DIR/${name}.exitcode"
   local val_file="$EVIDENCE_DIR/${name}.validation.txt"
   record_args "$args_file" "$@"
+  export WSMCP_EXPECTED_RUNTIME="krun"
+  export WSMCP_EXPECTED_IMAGE="$expected_image"
+  export WSMCP_EXPECTED_INSTANCE="$expected_instance"
+  export WSMCP_ALLOWED_WORKSPACES="$allowed_workspaces"
   export WSMCP_CURRENT_GATE="$gate_label"
   export WSMCP_CURRENT_REP="$rep_label"
-  local rc=0
-  run_in_group "$limit_sec" "$out" "$err" "$@" || rc=$?
-  echo "$rc" >"$rc_file"
+  run_in_group "$limit_sec" "$out" "$err" "$rc_file" "$@"
+  local rc
+  rc="$(cat "$rc_file")"
   record_order "$name" "$rc"
 
   # P2-05: Validate partial reports even when producer fails, preserving original rc.
   local v_rc=0
   if [ -s "$out" ]; then
-    # shellcheck disable=SC2086
-    python3 "$VALIDATOR_BIN" "$validator_mode" "$out" $validator_extra >"$val_file" 2>&1 || v_rc=$?
+    python3 "$VALIDATOR_BIN" "$validator_mode" "$out" "${validator_args[@]}" >"$val_file" 2>&1 || v_rc=$?
   else
     echo "FAIL: producer exited $rc with empty JSON output" >"$val_file"
     v_rc=1
@@ -413,17 +436,26 @@ run_barrier_container() {
   local info_json
   info_json="$(timeout --signal=TERM --kill-after=10 15 "$REAL_PODMAN" inspect --type container --format json "$cid")"
   local rt
-  rt="$(python3 - "$info_json" "$cid" "$inst" <<'PY'
+  rt="$(python3 - "$info_json" "$cid" "$inst" "$image_id" <<'PY'
 import json, sys
-raw, want_cid, want_inst = sys.argv[1:]
+raw, want_cid, want_inst, want_img = sys.argv[1:]
 data = json.loads(raw)
 obj = data[0] if isinstance(data, list) else data
 if obj.get("Id") != want_cid:
     sys.stderr.write(f"FAIL: barrier inspect ID mismatch {obj.get('Id')} != {want_cid}\n")
     sys.exit(1)
+got_img = str(obj.get("Image") or "").strip().lower()
+if not got_img.startswith("sha256:"):
+    got_img = f"sha256:{got_img}"
+if got_img != want_img.lower():
+    sys.stderr.write(f"FAIL: barrier inspect Image mismatch {got_img} != {want_img}\n")
+    sys.exit(1)
 labels = (obj.get("Config") or {}).get("Labels") or {}
 if labels.get("io.workspaces-mcp.instance") != want_inst:
-    sys.stderr.write(f"FAIL: barrier inspect instance mismatch\n")
+    sys.stderr.write("FAIL: barrier inspect instance mismatch\n")
+    sys.exit(1)
+if labels.get("io.workspaces-mcp.workspace") != "probe":
+    sys.stderr.write("FAIL: barrier inspect workspace mismatch\n")
     sys.exit(1)
 print(obj.get("OCIRuntime") or "")
 PY
@@ -432,8 +464,8 @@ PY
     echo "FAIL: barrier $prefix OCIRuntime=$rt != krun" >&2
     exit 1
   fi
-  # Register container ID ONLY after inspect confirmed ownership.
-  echo "$cid $inst" >>"$OWNED_CONTAINERS"
+  # Register 3-tuple container ownership ONLY after inspect confirmed ownership.
+  echo "$cid $inst probe" >>"$OWNED_CONTAINERS"
   if [ "$prefix" = "g0-probe" ]; then
     echo "probe_oci_runtime=$rt" >"$EVIDENCE_DIR/g0-probe-runtime.txt"
     echo "probe_container_id=$cid" >>"$EVIDENCE_DIR/g0-probe-runtime.txt"
@@ -500,7 +532,7 @@ ldconfig -p | grep libkrun >"$EVIDENCE_DIR/g0-libkrun.txt"
 python3 - "$EVIDENCE_DIR/g0-provenance.json" "$RUN_ID" "$ACTUAL_SHA" \
   "$SCRIPT_PATH" "$ACTUAL_SCRIPT_SHA256" "$INVOKED_VALIDATOR" "$ACTUAL_VALIDATOR_SHA256" \
   "$REAL_PODMAN" "$CARGO_TARGET_DIR" "$EVENT_LOGGER" <<'PY'
-import hashlib, json, os, pathlib, platform, re, subprocess, sys
+import hashlib, json, os, pathlib, platform, re, shutil, subprocess, sys
 
 out, run_id, commit, script_path, script_sha, val_path, val_sha, podman, target_dir, event_logger = sys.argv[1:]
 
@@ -515,11 +547,25 @@ def must_cmd(cmd):
 def file_sha(path):
     return hashlib.sha256(open(path, "rb").read()).hexdigest()
 
+def tool_id(name_or_path):
+    resolved = name_or_path if os.path.isabs(name_or_path) else shutil.which(name_or_path)
+    if not resolved or not os.path.isfile(resolved):
+        return {"path": resolved or "<absent>", "sha256": "<absent>"}
+    return {"path": os.path.realpath(resolved), "sha256": file_sha(resolved)}
+
 cargo_home = pathlib.Path(os.environ.get("CARGO_HOME", str(pathlib.Path.home() / ".cargo")))
-cargo_config_status = {}
-for name in ("config.toml", "config"):
-    cfg = cargo_home / name
-    cargo_config_status[name] = file_sha(cfg) if cfg.is_file() else "<absent>"
+effective_cargo_configs = {}
+search_dirs = [cargo_home]
+cur = pathlib.Path.cwd().resolve()
+while True:
+    search_dirs.append(cur / ".cargo")
+    if cur == cur.parent:
+        break
+    cur = cur.parent
+for d in search_dirs:
+    for name in ("config.toml", "config"):
+        cfg = d / name
+        effective_cargo_configs[str(cfg)] = file_sha(cfg) if cfg.is_file() else "<absent>"
 
 google_cf = pathlib.Path("workers/google-workspace/Containerfile").read_text()
 from_match = re.search(r"^FROM\s+(\S+@sha256:[0-9a-f]{64})", google_cf, flags=re.M)
@@ -527,6 +573,24 @@ git_match = re.search(r"git fetch[^\n]*\s+(https://\S+)\s+([0-9a-f]{40})", googl
 if not from_match or not git_match:
     sys.stderr.write("FAIL: could not parse pinned FROM digest and upstream commit from Google Containerfile\n")
     sys.exit(1)
+apk_pins = re.findall(r"apk add[^\n\\]*(?:\\\n[^\n\\]*)*", google_cf)
+examples_cf_sha = file_sha("examples/Containerfile")
+google_cf_sha = file_sha("workers/google-workspace/Containerfile")
+cargo_lock_sha = file_sha("Cargo.lock")
+
+tool_identities = {
+    "rustc": tool_id("rustc"),
+    "cargo": tool_id("cargo"),
+    "podman": tool_id(podman),
+    "readelf": tool_id("readelf"),
+    "strip": tool_id("strip"),
+    "git": tool_id("git"),
+    "python3": tool_id("python3"),
+    "krun": tool_id("krun"),
+}
+for opt in ("cc", "ld", "musl-gcc"):
+    if shutil.which(opt):
+        tool_identities[opt] = tool_id(opt)
 
 doc = {
     "run_id": run_id,
@@ -543,14 +607,20 @@ doc = {
     "kernel": platform.release(),
     "machine": platform.machine(),
     "cargo_target_dir": target_dir,
-    "cargo_config_status": cargo_config_status,
-    "cargo_lock_sha256": file_sha("Cargo.lock"),
-    "examples_containerfile_sha256": file_sha("examples/Containerfile"),
-    "google_containerfile_sha256": file_sha("workers/google-workspace/Containerfile"),
+    "effective_cargo_configs": effective_cargo_configs,
+    "tool_identities": tool_identities,
+    "cargo_lock_sha256": cargo_lock_sha,
+    "examples_containerfile_sha256": examples_cf_sha,
+    "google_containerfile_sha256": google_cf_sha,
     "external_build_inputs": {
         "google_base_image": from_match.group(1),
         "google_upstream_repo": git_match.group(1),
         "google_upstream_commit": git_match.group(2),
+        "google_apk_add_directives": apk_pins,
+        "examples_containerfile_sha256": examples_cf_sha,
+        "google_containerfile_sha256": google_cf_sha,
+        "cargo_toml_sha256": file_sha("Cargo.toml"),
+        "cargo_lock_sha256": cargo_lock_sha,
     },
     "readelf": must_cmd(["readelf", "--version"]).splitlines()[0],
     "strip": must_cmd(["strip", "--version"]).splitlines()[0],
@@ -561,7 +631,11 @@ doc = {
         "CARGO_HOME": str(cargo_home),
         "RUSTFLAGS": "<unset>" if "RUSTFLAGS" not in os.environ else os.environ["RUSTFLAGS"],
         "RUSTC": "<unset>" if "RUSTC" not in os.environ else os.environ["RUSTC"],
+        "RUSTUP_TOOLCHAIN": "<unset>" if "RUSTUP_TOOLCHAIN" not in os.environ else os.environ["RUSTUP_TOOLCHAIN"],
+        "RUSTC_BOOTSTRAP": "<unset>" if "RUSTC_BOOTSTRAP" not in os.environ else os.environ["RUSTC_BOOTSTRAP"],
         "CC": "<unset>" if "CC" not in os.environ else os.environ["CC"],
+        "LD_PRELOAD": "<unset>" if "LD_PRELOAD" not in os.environ else os.environ["LD_PRELOAD"],
+        "LD_LIBRARY_PATH": "<unset>" if "LD_LIBRARY_PATH" not in os.environ else os.environ["LD_LIBRARY_PATH"],
         "RUSTC_WRAPPER": "<unset>" if "RUSTC_WRAPPER" not in os.environ else os.environ["RUSTC_WRAPPER"],
         "CARGO_ENCODED_RUSTFLAGS": "<unset>" if "CARGO_ENCODED_RUSTFLAGS" not in os.environ else os.environ["CARGO_ENCODED_RUSTFLAGS"],
     },
@@ -577,7 +651,9 @@ run_cmd g1-clippy 600 cargo clippy --all-targets --locked -- -D warnings
 run_cmd g1-test 600 cargo test --locked --no-fail-fast
 run_cmd g1-script-tests 180 env \
   -u WSMCP_REAL_PODMAN -u WSMCP_WORKER_REGISTRY -u WSMCP_OWNED_CONTAINERS \
-  -u WSMCP_ALLOWED_INSTANCES -u WSMCP_CURRENT_GATE -u WSMCP_CURRENT_REP \
+  -u WSMCP_ALLOWED_INSTANCES -u WSMCP_EXPECTED_RUNTIME -u WSMCP_EXPECTED_IMAGE \
+  -u WSMCP_EXPECTED_INSTANCE -u WSMCP_ALLOWED_WORKSPACES -u WSMCP_QUAL_RUN_TOKEN \
+  -u WSMCP_CURRENT_GATE -u WSMCP_CURRENT_REP \
   python3 -m unittest -v scripts/test_qualify_p70.py
 run_cmd g1-build 900 cargo build --release --locked --bins --examples
 
@@ -614,7 +690,7 @@ record_order "g1-binary-size" 0
 echo "PASS: stripped_binary_bytes=${BIN_BYTES} sha256=${STRIPPED_SHA256} (< 10 MiB)" >"$EVIDENCE_DIR/g1-binary-size.validation.txt"
 
 # ---------------------------------------------------------------------------
-# G2 (README step 1): Static musl mock_worker + mandatory ELF check +
+# G2 (README step 1): Static musl mock_worker + retained ELF -h/-d/-l check +
 #     examples/Containerfile + krun observer-readiness probe + check_microvm.py
 # ---------------------------------------------------------------------------
 if ! rustup target list --installed | grep -Fxq "x86_64-unknown-linux-musl"; then
@@ -625,13 +701,17 @@ run_cmd g2-build-mock-worker 600 cargo build --release --locked \
   --example mock_worker --target x86_64-unknown-linux-musl
 
 MUSL_MOCK_BIN="$CARGO_TARGET_DIR/x86_64-unknown-linux-musl/release/examples/mock_worker"
-python3 "$VALIDATOR_BIN" verify-elf "$MUSL_MOCK_BIN" \
+RETAINED_MOCK_BIN="$EVIDENCE_DIR/bin/mock_worker"
+cp "$MUSL_MOCK_BIN" "$RETAINED_MOCK_BIN"
+chmod 0700 "$RETAINED_MOCK_BIN"
+python3 "$VALIDATOR_BIN" verify-elf "$RETAINED_MOCK_BIN" \
+  "$EVIDENCE_DIR/g2-mock-readelf-h.stdout.log" \
   "$EVIDENCE_DIR/g2-mock-readelf-d.stdout.log" \
   "$EVIDENCE_DIR/g2-mock-readelf-l.stdout.log" \
   "$EVIDENCE_DIR/g2-mock-binary.json"
 
 mkdir -p "$WORKTREE/target/x86_64-unknown-linux-musl/release/examples"
-cp "$MUSL_MOCK_BIN" "$WORKTREE/target/x86_64-unknown-linux-musl/release/examples/mock_worker"
+cp "$RETAINED_MOCK_BIN" "$WORKTREE/target/x86_64-unknown-linux-musl/release/examples/mock_worker"
 
 MOCK_IMAGE_TAG="localhost/workspaces-mcp-mock:${RUN_ID}"
 MOCK_IID_FILE="$EVIDENCE_DIR/g2-mock-image.iid"
@@ -642,28 +722,29 @@ run_cmd g2-build-mock-image 300 "$REAL_PODMAN" build --pull=never \
   -t "$MOCK_IMAGE_TAG" -f examples/Containerfile .
 rm -f "$WORKTREE/target/x86_64-unknown-linux-musl/release/examples/mock_worker"
 
-MOCK_INSPECT_ID="$(timeout --signal=TERM --kill-after=10 30 "$REAL_PODMAN" image inspect --format '{{.Id}}' "$MOCK_IMAGE_TAG")"
-MOCK_IMAGE_ID="$(python3 - "$MOCK_IID_FILE" "$MOCK_INSPECT_ID" <<'PY'
-import pathlib, sys
+timeout --signal=TERM --kill-after=10 30 "$REAL_PODMAN" image inspect --format json "$MOCK_IMAGE_TAG" \
+  >"$EVIDENCE_DIR/g2-mock-image-inspect.json"
+MOCK_IMAGE_ID="$(python3 - "$MOCK_IID_FILE" "$EVIDENCE_DIR/g2-mock-image-inspect.json" "$ACTUAL_SHA" "$RUN_ID" <<'PY'
+import json, pathlib, sys
 iid_raw = pathlib.Path(sys.argv[1]).read_text().strip().lower()
-ins_raw = sys.argv[2].strip().lower()
+ins = json.loads(pathlib.Path(sys.argv[2]).read_text())
+obj = ins[0] if isinstance(ins, list) else ins
+want_sha, want_run = sys.argv[3], sys.argv[4]
 def norm(v):
-    d = v[7:] if v.startswith("sha256:") else v
+    d = str(v).strip().lower()
+    d = d[7:] if d.startswith("sha256:") else d
     if len(d) != 64 or any(c not in "0123456789abcdef" for c in d):
         sys.exit(f"FAIL: invalid image digest {v!r}")
     return f"sha256:{d}"
-a, b = norm(iid_raw), norm(ins_raw)
+a, b = norm(iid_raw), norm(obj.get("Id"))
 if a != b:
     sys.exit(f"FAIL: mock iidfile {a} != inspect {b}")
+labels = ((obj.get("Config") or {}).get("Labels")) or {}
+if labels.get("io.workspaces-mcp.commit") != want_sha or labels.get("io.workspaces-mcp.run") != want_run:
+    sys.exit(f"FAIL: mock image labels mismatch: {labels}")
 print(a)
 PY
 )"
-MOCK_IMAGE_COMMIT="$(timeout --signal=TERM --kill-after=10 30 "$REAL_PODMAN" image inspect --format '{{index .Config.Labels "io.workspaces-mcp.commit"}}' "$MOCK_IMAGE_ID")"
-MOCK_IMAGE_RUN="$(timeout --signal=TERM --kill-after=10 30 "$REAL_PODMAN" image inspect --format '{{index .Config.Labels "io.workspaces-mcp.run"}}' "$MOCK_IMAGE_ID")"
-if [ "$MOCK_IMAGE_COMMIT" != "$ACTUAL_SHA" ] || [ "$MOCK_IMAGE_RUN" != "$RUN_ID" ]; then
-  echo "FAIL: mock image labels commit='$MOCK_IMAGE_COMMIT' run='$MOCK_IMAGE_RUN' != expected commit='$ACTUAL_SHA' run='$RUN_ID'" >&2
-  exit 1
-fi
 
 PROBE_INST="${RUN_ID}-probe"
 PROBE_NAME="wsmcp-${PROBE_INST}"
@@ -675,19 +756,19 @@ echo "PASS: krun probe OCIRuntime=krun cid=${PROBE_CID} observer_ready=true" >"$
 
 G2_INST="${RUN_ID}-g2"
 register_instance "$G2_INST"
-run_json_gate g2-microvm 300 g2 1 "microvm" "" \
+run_json_gate g2-microvm 300 g2 1 "$MOCK_IMAGE_ID" "$G2_INST" "alpha,beta" "microvm" -- \
   python3 scripts/check_microvm.py --binary "$STRIPPED_BIN" --podman "$PODMAN_TRACE" \
-  --runtime krun --image "$MOCK_IMAGE_ID" --instance "$G2_INST"
+  --runtime krun --image "$MOCK_IMAGE_ID" --instance "$G2_INST" --scratch-dir "$SCRATCH_DIR"
 
 # ---------------------------------------------------------------------------
 # G3 (README step 1/2): Synthetic 100-cycle idle qualification BEFORE Google image
 # ---------------------------------------------------------------------------
 G3_INST="${RUN_ID}-g3"
 register_instance "$G3_INST"
-run_json_gate g3-idle-synthetic 1800 g3 1 \
-  "resource" "$ACTUAL_SHA $STRIPPED_SHA256 $BIN_BYTES krun $MOCK_IMAGE_ID synthetic-mock $G3_INST" \
+run_json_gate g3-idle-synthetic 1800 g3 1 "$MOCK_IMAGE_ID" "$G3_INST" "alpha,beta" \
+  "resource" "$ACTUAL_SHA" "$STRIPPED_SHA256" "$BIN_BYTES" "krun" "$MOCK_IMAGE_ID" "synthetic-mock" "$G3_INST" "$STRIPPED_BIN" -- \
   python3 scripts/measure_idle.py --binary "$STRIPPED_BIN" --podman "$PODMAN_TRACE" \
-  --runtime krun --image "$MOCK_IMAGE_ID" --instance "$G3_INST" \
+  --runtime krun --image "$MOCK_IMAGE_ID" --instance "$G3_INST" --scratch-dir "$SCRATCH_DIR" \
   --cycles 100 --settle 30 --seconds 180
 
 # ---------------------------------------------------------------------------
@@ -701,31 +782,32 @@ run_cmd g4-build-google-image 900 "$REAL_PODMAN" build \
   --label "io.workspaces-mcp.run=$RUN_ID" \
   -t "$GOOGLE_IMAGE_TAG" -f workers/google-workspace/Containerfile .
 
-GOOGLE_INSPECT_ID="$(timeout --signal=TERM --kill-after=10 30 "$REAL_PODMAN" image inspect --format '{{.Id}}' "$GOOGLE_IMAGE_TAG")"
-GOOGLE_IMAGE_ID="$(python3 - "$GOOGLE_IID_FILE" "$GOOGLE_INSPECT_ID" <<'PY'
-import pathlib, sys
+timeout --signal=TERM --kill-after=10 30 "$REAL_PODMAN" image inspect --format json "$GOOGLE_IMAGE_TAG" \
+  >"$EVIDENCE_DIR/g4-google-image-inspect.json"
+GOOGLE_IMAGE_ID="$(python3 - "$GOOGLE_IID_FILE" "$EVIDENCE_DIR/g4-google-image-inspect.json" "$ACTUAL_SHA" "$RUN_ID" <<'PY'
+import json, pathlib, sys
 iid_raw = pathlib.Path(sys.argv[1]).read_text().strip().lower()
-ins_raw = sys.argv[2].strip().lower()
+ins = json.loads(pathlib.Path(sys.argv[2]).read_text())
+obj = ins[0] if isinstance(ins, list) else ins
+want_sha, want_run = sys.argv[3], sys.argv[4]
 def norm(v):
-    d = v[7:] if v.startswith("sha256:") else v
+    d = str(v).strip().lower()
+    d = d[7:] if d.startswith("sha256:") else d
     if len(d) != 64 or any(c not in "0123456789abcdef" for c in d):
         sys.exit(f"FAIL: invalid image digest {v!r}")
     return f"sha256:{d}"
-a, b = norm(iid_raw), norm(ins_raw)
+a, b = norm(iid_raw), norm(obj.get("Id"))
 if a != b:
     sys.exit(f"FAIL: google iidfile {a} != inspect {b}")
+labels = ((obj.get("Config") or {}).get("Labels")) or {}
+if labels.get("io.workspaces-mcp.commit") != want_sha or labels.get("io.workspaces-mcp.run") != want_run:
+    sys.exit(f"FAIL: google image labels mismatch: {labels}")
 print(a)
 PY
 )"
-GOOGLE_IMAGE_COMMIT="$(timeout --signal=TERM --kill-after=10 30 "$REAL_PODMAN" image inspect --format '{{index .Config.Labels "io.workspaces-mcp.commit"}}' "$GOOGLE_IMAGE_ID")"
-GOOGLE_IMAGE_RUN="$(timeout --signal=TERM --kill-after=10 30 "$REAL_PODMAN" image inspect --format '{{index .Config.Labels "io.workspaces-mcp.run"}}' "$GOOGLE_IMAGE_ID")"
-if [ "$GOOGLE_IMAGE_COMMIT" != "$ACTUAL_SHA" ] || [ "$GOOGLE_IMAGE_RUN" != "$RUN_ID" ]; then
-  echo "FAIL: google image labels commit='$GOOGLE_IMAGE_COMMIT' run='$GOOGLE_IMAGE_RUN' != expected commit='$ACTUAL_SHA' run='$RUN_ID'" >&2
-  exit 1
-fi
 python3 - "$EVIDENCE_DIR/image-provenance.json" \
-  "$MOCK_IMAGE_TAG" "$MOCK_IMAGE_ID" "$MOCK_IMAGE_COMMIT" \
-  "$GOOGLE_IMAGE_TAG" "$GOOGLE_IMAGE_ID" "$GOOGLE_IMAGE_COMMIT" <<'PY'
+  "$MOCK_IMAGE_TAG" "$MOCK_IMAGE_ID" "$ACTUAL_SHA" \
+  "$GOOGLE_IMAGE_TAG" "$GOOGLE_IMAGE_ID" "$ACTUAL_SHA" <<'PY'
 import json, sys
 out, mt, mi, mc, gt, gi, gc = sys.argv[1:]
 doc = {
@@ -741,9 +823,10 @@ PY
 
 G4_INST="${RUN_ID}-g4"
 register_instance "$G4_INST"
-run_json_gate g4-google-worker 300 g4 1 "google-worker" "" \
+run_json_gate g4-google-worker 300 g4 1 "$GOOGLE_IMAGE_ID" "$G4_INST" "alpha,beta" "google-worker" -- \
   python3 scripts/check_google_worker.py --binary "$STRIPPED_BIN" --podman "$PODMAN_TRACE" \
-  --runtime krun --image "$GOOGLE_IMAGE_ID" --fake-google "$FAKE_GOOGLE_BIN" --instance "$G4_INST"
+  --runtime krun --image "$GOOGLE_IMAGE_ID" --fake-google "$FAKE_GOOGLE_BIN" \
+  --instance "$G4_INST" --scratch-dir "$SCRATCH_DIR"
 
 # ---------------------------------------------------------------------------
 # G5: Ten consecutive two-account native runs (krun)
@@ -751,10 +834,10 @@ run_json_gate g4-google-worker 300 g4 1 "google-worker" "" \
 for i in $(seq 1 10); do
   G5_INST="${RUN_ID}-g5-r${i}"
   register_instance "$G5_INST"
-  run_json_gate "g5-native-2-run${i}" 300 g5 "$i" "native" "2" \
+  run_json_gate "g5-native-2-run${i}" 300 g5 "$i" "$GOOGLE_IMAGE_ID" "$G5_INST" "account-1,account-2,account-3" "native" "2" -- \
     python3 scripts/check_native.py --binary "$STRIPPED_BIN" --podman "$PODMAN_TRACE" \
     --runtime krun --image "$GOOGLE_IMAGE_ID" --fake-google "$FAKE_GOOGLE_BIN" \
-    --accounts 2 --instance "$G5_INST"
+    --accounts 2 --instance "$G5_INST" --scratch-dir "$SCRATCH_DIR"
 done
 
 # ---------------------------------------------------------------------------
@@ -763,10 +846,11 @@ done
 for i in $(seq 1 10); do
   G6_INST="${RUN_ID}-g6-r${i}"
   register_instance "$G6_INST"
-  run_json_gate "g6-native-6-run${i}" 420 g6 "$i" "native" "6" \
+  run_json_gate "g6-native-6-run${i}" 420 g6 "$i" "$GOOGLE_IMAGE_ID" "$G6_INST" \
+    "account-1,account-2,account-3,account-4,account-5,account-6,account-7" "native" "6" -- \
     python3 scripts/check_native.py --binary "$STRIPPED_BIN" --podman "$PODMAN_TRACE" \
     --runtime krun --image "$GOOGLE_IMAGE_ID" --fake-google "$FAKE_GOOGLE_BIN" \
-    --accounts 6 --instance "$G6_INST"
+    --accounts 6 --instance "$G6_INST" --scratch-dir "$SCRATCH_DIR"
 done
 
 # ---------------------------------------------------------------------------
@@ -774,14 +858,14 @@ done
 # ---------------------------------------------------------------------------
 G7_INST="${RUN_ID}-g7"
 register_instance "$G7_INST"
-run_json_gate g7-idle-native-mock 2400 g7 1 \
-  "resource" "$ACTUAL_SHA $STRIPPED_SHA256 $BIN_BYTES krun $MOCK_IMAGE_ID native-mock-relay $G7_INST" \
+run_json_gate g7-idle-native-mock 2400 g7 1 "$MOCK_IMAGE_ID" "$G7_INST" "alpha,beta" \
+  "resource" "$ACTUAL_SHA" "$STRIPPED_SHA256" "$BIN_BYTES" "krun" "$MOCK_IMAGE_ID" "native-mock-relay" "$G7_INST" "$STRIPPED_BIN" -- \
   python3 scripts/measure_idle.py --binary "$STRIPPED_BIN" --podman "$PODMAN_TRACE" \
-  --runtime krun --native --image "$MOCK_IMAGE_ID" --instance "$G7_INST" \
+  --runtime krun --native --image "$MOCK_IMAGE_ID" --instance "$G7_INST" --scratch-dir "$SCRATCH_DIR" \
   --cycles 100 --settle 30 --seconds 180
 
 # ---------------------------------------------------------------------------
-# Observer completion barrier: confirm all events flushed, then stop & reap
+# Observer completion barrier: confirm all events flushed, then stop via pidfd
 # ---------------------------------------------------------------------------
 BARRIER_INST="${RUN_ID}-barrier"
 BARRIER_NAME="wsmcp-${BARRIER_INST}"
@@ -789,37 +873,29 @@ register_aux_instance "$BARRIER_INST"
 BARRIER_CID=""
 run_barrier_container "$BARRIER_INST" "$BARRIER_NAME" "$MOCK_IMAGE_ID" "observer-barrier" BARRIER_CID
 
-OBS_RC=0
-OBS_ALIVE_BEFORE="false"
-OBS_STOP_SIGNAL="NONE"
-if [ -n "$EVENTS_PID" ] && kill -0 "$EVENTS_PID" 2>/dev/null; then
-  OBS_ALIVE_BEFORE="true"
-  OBS_STOP_SIGNAL="SIGTERM"
-  kill -TERM "$EVENTS_PID" 2>/dev/null || true
-  if ! timeout 5 tail --pid="$EVENTS_PID" -f /dev/null 2>/dev/null; then
-    OBS_STOP_SIGNAL="SIGKILL"
-    kill -KILL "$EVENTS_PID" 2>/dev/null || true
-  fi
-  wait "$EVENTS_PID" || OBS_RC=$?
-elif [ -n "$EVENTS_PID" ]; then
-  wait "$EVENTS_PID" || OBS_RC=$?
-fi
-: >"$EVENTS_PID_FILE"
-EVENTS_PID=""
+STOP_OBSERVER_RC=0
+STOP_OBSERVER_EXIT=0
+stop_observer_bounded "$EVIDENCE_DIR/observer-stop.json" || true
 
-python3 - "$EVIDENCE_DIR/observer-status.json" "$EVENT_LOGGER" "$PROBE_CID" "$BARRIER_CID" \
-  "$OBS_ALIVE_BEFORE" "$OBS_STOP_SIGNAL" "$OBS_RC" <<'PY'
+python3 - "$EVIDENCE_DIR/observer-status.json" "$EVIDENCE_DIR/observer-stop.json" \
+  "$EVENT_LOGGER" "$PROBE_CID" "$BARRIER_CID" "$STOP_OBSERVER_EXIT" "$STOP_OBSERVER_RC" <<'PY'
 import json, sys
-out, logger, pcid, bcid, alive_raw, stop_sig, obs_rc_raw = sys.argv[1:]
-alive = alive_raw == "true"
+out, stop_path, logger, pcid, bcid, obs_rc_raw, stop_rc_raw = sys.argv[1:]
+stop_doc = json.loads(open(stop_path, encoding="utf-8").read())
 obs_rc = int(obs_rc_raw)
+stop_rc = int(stop_rc_raw)
+alive = stop_doc.get("alive_before_stop") is True
+stop_sig = stop_doc.get("stop_signal")
+rem_alive = stop_doc.get("remaining_alive")
 ok = (
-    bool(logger)
+    stop_rc == 0
+    and bool(logger)
     and logger != "none"
     and bool(pcid)
     and bool(bcid)
     and alive
     and stop_sig == "SIGTERM"
+    and rem_alive == 0
     and obs_rc in (0, 143)
 )
 doc = {
@@ -831,7 +907,9 @@ doc = {
     "completion_barrier_seen": bool(bcid),
     "alive_before_stop": alive,
     "stop_signal": stop_sig,
+    "remaining_alive": rem_alive,
     "observer_exit_code": obs_rc,
+    "stop_verification": stop_doc.get("verification"),
 }
 open(out, "w", encoding="utf-8").write(json.dumps(doc, indent=2) + "\n")
 if not ok:
@@ -840,27 +918,16 @@ if not ok:
 PY
 
 # ---------------------------------------------------------------------------
-# Build gate expectations & run worker reconciliation
+# Gate 36: Write canonical gate expectations & run worker reconciliation
 # ---------------------------------------------------------------------------
-python3 - "$EVIDENCE_DIR/gate-expectations.json" "$RUN_ID" "$MOCK_IMAGE_ID" "$GOOGLE_IMAGE_ID" \
-  "$PROBE_INST" "$PROBE_CID" "$BARRIER_INST" "$BARRIER_CID" <<'PY'
-import json, sys
-out, run_id, mock_img, google_img, probe_inst, probe_cid, barrier_inst, barrier_cid = sys.argv[1:]
-gates = {
-    "g2-microvm": {"gate": "g2", "repetition": "1", "image_id": mock_img, "instance": f"{run_id}-g2", "min_workers": 1, "resource_report": None},
-    "g3-idle-synthetic": {"gate": "g3", "repetition": "1", "image_id": mock_img, "instance": f"{run_id}-g3", "min_workers": 200, "resource_report": "g3-idle-synthetic.json"},
-    "g4-google-worker": {"gate": "g4", "repetition": "1", "image_id": google_img, "instance": f"{run_id}-g4", "min_workers": 2, "resource_report": None},
-    **{f"g5-native-2-run{i}": {"gate": "g5", "repetition": str(i), "image_id": google_img, "instance": f"{run_id}-g5-r{i}", "min_workers": 2, "resource_report": None} for i in range(1, 11)},
-    **{f"g6-native-6-run{i}": {"gate": "g6", "repetition": str(i), "image_id": google_img, "instance": f"{run_id}-g6-r{i}", "min_workers": 6, "resource_report": None} for i in range(1, 11)},
-    "g7-idle-native-mock": {"gate": "g7", "repetition": "1", "image_id": mock_img, "instance": f"{run_id}-g7", "min_workers": 200, "resource_report": "g7-idle-native-mock.json"},
-}
-doc = {
-    "expected_runtime": "krun",
-    "allowed_instances": [spec["instance"] for spec in gates.values()],
-    "probe_instances": [probe_inst, barrier_inst],
-    "probe_container_ids": [probe_cid, barrier_cid],
-    "gates": gates,
-}
+python3 - "$EVIDENCE_DIR/gate-expectations.json" "$VALIDATOR_BIN" "$RUN_ID" \
+  "$MOCK_IMAGE_ID" "$GOOGLE_IMAGE_ID" "$PROBE_CID" "$BARRIER_CID" <<'PY'
+import importlib.util, json, sys
+out, mod_path, run_id, mock_img, google_img, probe_cid, barrier_cid = sys.argv[1:]
+spec = importlib.util.spec_from_file_location("qualify_validate", mod_path)
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+doc = mod.build_canonical_plan(run_id, mock_img, google_img, probe_cid, barrier_cid)
 open(out, "w", encoding="utf-8").write(json.dumps(doc, indent=2) + "\n")
 PY
 
@@ -868,13 +935,21 @@ python3 "$VALIDATOR_BIN" workers \
   "$WORKER_REGISTRY" "$PODMAN_EVENTS" "$EVIDENCE_DIR/gate-expectations.json" "$EVIDENCE_DIR" \
   >"$EVIDENCE_DIR/worker-runtime-reconciliation.validation.txt" 2>&1
 cat "$EVIDENCE_DIR/worker-runtime-reconciliation.validation.txt"
+record_order "worker-runtime-reconciliation" 0
 
-# Run cleanup explicitly BEFORE final manifest verification and PASS output (P1-05).
+# ---------------------------------------------------------------------------
+# Gate 37: Run cleanup explicitly BEFORE final manifest verification and PASS
+# ---------------------------------------------------------------------------
 CLEANUP_RAN=1
 if ! run_owned_cleanup; then
-  echo "FAIL: post-run cleanup verification failed. See $EVIDENCE_DIR/cleanup-status.json" >&2
+  echo "FAIL: post-run cleanup verification failed. See $EVIDENCE_DIR/cleanup-status.json" \
+    | tee "$EVIDENCE_DIR/cleanup-verification.validation.txt" >&2
+  record_order "cleanup-verification" 1
   exit 1
 fi
+echo "PASS: cleanup verified (zero owned pids, zero owned containers, scratch & worktree removed)" \
+  >"$EVIDENCE_DIR/cleanup-verification.validation.txt"
+record_order "cleanup-verification" 0
 
 python3 "$VALIDATOR_BIN" manifest "$EVIDENCE_DIR" \
   "$ACTUAL_SHA" "$EXPECTED_SCRIPT_SHA256" "$EXPECTED_VALIDATOR_SHA256" \

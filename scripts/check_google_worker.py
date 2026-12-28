@@ -11,13 +11,13 @@ import argparse
 import json
 import os
 import pathlib
+import signal
 import subprocess
 import sys
-import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
 
-from measure_idle import Client, FakeGoogle, output, output_or
+from measure_idle import Client, FakeGoogle, _make_scratch, _remove_scratch, output, output_or
 
 VERSION = "0.0.8-089927e"
 CALENDAR = [
@@ -35,25 +35,22 @@ def main():
     p.add_argument("--image", default=f"localhost/workspaces-mcp-google:{VERSION}")
     p.add_argument("--fake-google", help="fake_google binary, built from examples/")
     p.add_argument("--instance", help="explicit controller instance name")
+    p.add_argument("--scratch-dir", help="private parent directory for temporary workspace state")
     a = p.parse_args()
 
-    root = pathlib.Path(tempfile.mkdtemp(prefix="wsmcp-google-"))
+    root = _make_scratch(a.scratch_dir, "wsmcp-google-")
     instance = a.instance or f"google-{os.getpid()}"
     config = root / "workspaces.toml"
-    text = f"instance = '{instance}'\nruntime_dir = '{root}/run'\n"
-    text += f"[limits]\nworker_memory_mib = {a.memory}\n"
-    text += f"[podman]\npath = '{a.podman}'\nruntime = '{a.runtime}'\n"
-    google = FakeGoogle(a.fake_google, root, ("alpha", "beta")) if a.fake_google else None
-    text += google.settings if google else ""
-    for ws, operations in (("alpha", CALENDAR + GMAIL), ("beta", CALENDAR)):
-        provider = google.provider(ws) if google else "provider = 'synthetic'\n"
-        text += (
-            f"[[workspace]]\nid = '{ws}'\nenabled = true\nadapter = 'google-workspace'\n"
-            f"adapter_version = '{VERSION}'\nimage = '{a.image}'\n{provider}operations = {json.dumps(operations)}\n"
-        )
-    config.write_text(text)
-    config.chmod(0o600)
     log = root / "log"
+    google = None
+    controller = None
+    alpha = beta = None
+
+    def _on_signal(signum, _frame):
+        raise KeyboardInterrupt(f"received signal {signum}")
+
+    signal.signal(signal.SIGTERM, _on_signal)
+    signal.signal(signal.SIGINT, _on_signal)
 
     def workers():
         return output(
@@ -95,10 +92,29 @@ def main():
         return client, good, first, round((time.monotonic() - began) * 1000)
 
     checks = {}
-    report = {"checks": checks, "worker_memory_limit_mib": a.memory}
-    with open(log, "w") as sink:
-        controller = subprocess.Popen([a.binary, "serve", "--config", str(config)], stderr=sink)
+    report = {
+        "checks": checks,
+        "worker_memory_limit_mib": a.memory,
+        "peak_worker_memory_scope": "podman_state_pid_vmhwm_not_complete_microvm_cgroup_rss",
+    }
+    log_text = ""
     try:
+        text = f"instance = '{instance}'\nruntime_dir = '{root}/run'\n"
+        text += f"[limits]\nworker_memory_mib = {a.memory}\n"
+        text += f"[podman]\npath = '{a.podman}'\nruntime = '{a.runtime}'\n"
+        google = FakeGoogle(a.fake_google, root, ("alpha", "beta")) if a.fake_google else None
+        text += google.settings if google else ""
+        for ws, operations in (("alpha", CALENDAR + GMAIL), ("beta", CALENDAR)):
+            provider = google.provider(ws) if google else "provider = 'synthetic'\n"
+            text += (
+                f"[[workspace]]\nid = '{ws}'\nenabled = true\nadapter = 'google-workspace'\n"
+                f"adapter_version = '{VERSION}'\nimage = '{a.image}'\n{provider}operations = {json.dumps(operations)}\n"
+            )
+        config.write_text(text)
+        config.chmod(0o600)
+
+        with open(log, "w") as sink:
+            controller = subprocess.Popen([a.binary, "serve", "--config", str(config)], stderr=sink)
         deadline = time.monotonic() + 60
         while "ready" not in log.read_text():
             if controller.poll() is not None or time.monotonic() > deadline:
@@ -141,18 +157,39 @@ def main():
         names = workers()
         checks["one_worker_each"] = len(names) == 2
         report["peak_worker_memory_bytes"] = [peak_memory(n) for n in names]
+        alpha.close()
+        beta.close()
+        alpha = beta = None
         controller.terminate()
         checks["clean_shutdown"] = (
             controller.wait(90) == 0 and workers() == [] and log.read_text().count("(cooperative") == 2
         )
-    finally:
-        if controller.poll() is None:
-            controller.terminate()
-            controller.wait(90)
+        log_text = log.read_text()
         if google:
             google.stop()
+            google = None
+        checks["scratch_cleaned"] = _remove_scratch(root)
+    finally:
+        for c in (alpha, beta):
+            if c is not None:
+                c.close()
+        if controller is not None and controller.poll() is None:
+            controller.terminate()
+            try:
+                controller.wait(90)
+            except subprocess.TimeoutExpired:
+                controller.kill()
+                controller.wait(10)
+        if google is not None:
+            google.stop()
+        if log.exists() and not log_text:
+            try:
+                log_text = log.read_text()
+            except OSError:
+                pass
+        _remove_scratch(root)
     print(json.dumps(report, indent=2))
-    sys.exit(0 if all(checks.values()) else "some checks failed:\n" + log.read_text())
+    sys.exit(0 if all(checks.values()) else "some checks failed:\n" + log_text)
 
 
 if __name__ == "__main__":
