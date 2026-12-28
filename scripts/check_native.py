@@ -174,7 +174,7 @@ def main():
             ("calendar_list", {}, own),
             ("calendar_listEvents", {"calendarId": own, **DAY}, event),
             ("calendar_getEvent", {"eventId": event}, event),
-            ("calendar_findFreeTime", {"attendees": ["me"], "duration": 30, **DAY}, "2030-01-01T10:00:00"),
+            ("calendar_findFreeTime", {"attendees": ["me"], "duration": 30, **DAY}, "2030-01-01T10:00:00.000Z"),
         ]
         if len(scopes[ws]) > 1:
             cases.append(("gmail_search", {"query": "is:unread"}, f"{ws}-message-1"))
