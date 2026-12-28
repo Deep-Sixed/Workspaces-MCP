@@ -697,3 +697,93 @@ fn native_login_renewal_and_removal_leave_no_per_account_lock_files() {
     );
     assert_eq!(entries(), [".lock", "two.json", "two.toml"]);
 }
+
+/// `add`, `set` and `remove` must not hold `accounts/.lock` while they wait up
+/// to 30 seconds for the controller to confirm a reload: every other added
+/// account's credential renewal takes that lock. A stand-in controller holds
+/// the reload unanswered, so the overlap is certain rather than timed.
+#[test]
+fn account_commands_release_the_lock_before_waiting_for_the_controller() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
+    use std::process::Stdio;
+
+    let mut rig = empty("");
+    rig.signal("-TERM");
+    rig.controller.take().unwrap().wait().unwrap();
+    fs::write(rig.dir.join("ca.pem"), "test authority").unwrap();
+    let google = format!(
+        "[google]\ntest_server='127.0.0.1:1'\ntest_ca='{}/ca.pem'\n",
+        rig.dir.display()
+    );
+    rig.configure("", &[section(&rig, "native"), google]);
+    let run_dir = rig.dir.join("run");
+    fs::create_dir_all(&run_dir).unwrap();
+    let socket = run_dir.join("controller.sock");
+    let _ = fs::remove_file(&socket);
+    let controller = UnixListener::bind(&socket).unwrap();
+
+    let entries = || {
+        let mut names: Vec<_> = fs::read_dir(rig.dir.join("accounts"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    };
+    // Run a command and hold its reload unanswered while checking the files.
+    let stalled = |args: &[&str], expected: &[&str]| {
+        let child = Command::new(BIN)
+            .args(args)
+            .arg("--config")
+            .arg(rig.config())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let (stream, _) = controller.accept().unwrap();
+        let mut hello = String::new();
+        BufReader::new(&stream).read_line(&mut hello).unwrap();
+        assert_eq!(hello.trim(), "\"reload\"", "{args:?}");
+        let lock = fs::File::open(file(&rig, ".lock")).unwrap();
+        if let Err(e) = lock.try_lock() {
+            panic!("{args:?} holds accounts/.lock while awaiting the reload: {e:?}");
+        }
+        lock.unlock().unwrap();
+        // The controller must see the finished change when it reloads.
+        assert_eq!(entries(), expected, "{args:?}");
+        (&stream).write_all(b"[]\n").unwrap();
+        let out = child.wait_with_output().unwrap();
+        let text = String::from_utf8_lossy(&[out.stdout, out.stderr].concat()).into_owned();
+        assert!(out.status.success(), "{args:?}: {text}");
+        assert!(!text.contains("did not confirm"), "{args:?}: {text}");
+    };
+
+    stalled(
+        &["add", "two", "--services", "calendar"],
+        &[".lock", "two.toml"],
+    );
+    stalled(
+        &["add", "one", "--services", "calendar"],
+        &[".lock", "one.toml", "two.toml"],
+    );
+    stalled(
+        &["set", "one", "--services", "gmail,calendar"],
+        &[".lock", "one.toml", "two.toml"],
+    );
+    let login = json!({
+        "type": "native_extension", "generation": "one",
+        "scopes": ["https://www.googleapis.com/auth/calendar.readonly"],
+        "files": {"key": "a2V5", "token": "token-one"},
+    });
+    let path = file(&rig, "one.json");
+    fs::write(&path, login.to_string()).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    // The account and its login are both gone before the reload is requested.
+    stalled(&["remove", "one"], &[".lock", "two.toml"]);
+    // The same name can be added again straight away, as a new account.
+    stalled(
+        &["add", "one", "--services", "calendar"],
+        &[".lock", "one.toml", "two.toml"],
+    );
+}

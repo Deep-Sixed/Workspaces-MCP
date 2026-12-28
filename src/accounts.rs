@@ -128,7 +128,7 @@ pub fn add(id: &str, options: &[&str]) -> Result<(), String> {
     if !valid_name(id) {
         return Err("names are 1-32 lowercase letters, digits or hyphens".into());
     }
-    let (accounts, _lock) = open(&config)?;
+    let (accounts, lock) = open(&config)?;
     if present(&accounts.file(id))? || config.workspaces.iter().any(|ws| ws.id == id) {
         return Err(format!("workspace {id} already exists"));
     }
@@ -152,6 +152,7 @@ pub fn add(id: &str, options: &[&str]) -> Result<(), String> {
     };
     let ws = config.account_workspace(accounts, id, file.clone())?;
     write(accounts, id, &file)?;
+    drop(lock);
     println!("Added workspace {id}: {}.", file.services.join(", "));
     apply(&config);
     if ws.credentials.is_some() {
@@ -163,7 +164,7 @@ pub fn add(id: &str, options: &[&str]) -> Result<(), String> {
 pub fn set(id: &str, options: &[&str]) -> Result<(), String> {
     let options = parse(options)?;
     let config = Config::load(options.config.ok_or("--config is required")?)?;
-    let (accounts, _lock) = open(&config)?;
+    let (accounts, lock) = open(&config)?;
     let mut file = existing(&config, accounts, id)?;
     let before = file.services.clone();
     if let Some(services) = options.services {
@@ -172,15 +173,16 @@ pub fn set(id: &str, options: &[&str]) -> Result<(), String> {
     file.enabled = options.enabled.unwrap_or(file.enabled);
     file.always_on = options.always_on.unwrap_or(file.always_on);
     write(accounts, id, &file)?;
-    println!("Changed workspace {id}.");
-    apply(&config);
-    if file
+    let permissions_changed = file
         .services
         .iter()
         .collect::<std::collections::BTreeSet<_>>()
         != before.iter().collect()
-        && accounts.login(id).exists()
-    {
+        && accounts.login(id).exists();
+    drop(lock);
+    println!("Changed workspace {id}.");
+    apply(&config);
+    if permissions_changed {
         println!("Its permissions changed. Run the login command again.");
     }
     Ok(())
@@ -188,7 +190,7 @@ pub fn set(id: &str, options: &[&str]) -> Result<(), String> {
 
 pub fn remove(config: &Path, id: &str) -> Result<(), String> {
     let config = Config::load(config)?;
-    let (accounts, _lock) = open(&config)?;
+    let (accounts, lock) = open(&config)?;
     if !accounts.file(id).exists() || !valid_name(id) {
         existing(&config, accounts, id)?;
     }
@@ -200,13 +202,15 @@ pub fn remove(config: &Path, id: &str) -> Result<(), String> {
         _ => Ok(()),
     };
     gone(&accounts.file(id))?;
-    apply(&config);
     let login = accounts.login(id);
     let had_login = present(&login)?;
-    // `_lock` (`accounts/.lock`) already serializes with renewals and sign-in,
-    // so no per-account lock file is needed or created here.
+    // `lock` (`accounts/.lock`) already serializes with renewals and sign-in,
+    // so no per-account lock file is needed or created here. Delete the login
+    // before releasing the lock and waiting for the controller reload.
     gone(&login)?;
     gone(&native::lock_path(&login))?;
+    drop(lock);
+    apply(&config);
     println!("Removed workspace {id}.");
     if had_login {
         println!(
