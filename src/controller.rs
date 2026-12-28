@@ -47,6 +47,9 @@ pub struct Account {
 pub struct Controller {
     pub config: Config,
     config_path: PathBuf,
+    /// Serializes disk reads with slot updates in `reload` and `bind` so a
+    /// stale snapshot can never overwrite newer account state.
+    reloading: Mutex<()>,
     state: Mutex<State>,
     changed: Condvar,
 }
@@ -195,6 +198,7 @@ impl Controller {
         let controller = Arc::new(Self {
             config,
             config_path,
+            reloading: Mutex::new(()),
             state: Mutex::new(State {
                 slots: BTreeMap::new(),
                 next_slot: 0,
@@ -237,6 +241,7 @@ impl Controller {
 
     /// Find or make the slot of a workspace. It need not be enabled yet.
     pub fn bind(&self, id: &str) -> Result<u64, CallError> {
+        let _reload = self.reloading.lock().unwrap();
         let record = self.lookup(id)?;
         self.bind_record(record).map_err(|e| {
             crate::log(&format!("workspace {id} is unusable: {e}"));
@@ -800,8 +805,15 @@ impl Controller {
     /// Returns what the user should know. A problem with one workspace does not
     /// affect the others.
     pub fn reload(&self) -> Vec<String> {
+        self.reload_with_hook(|| {})
+    }
+
+    fn reload_with_hook(&self, after_read: impl FnOnce()) -> Vec<String> {
+        let _reload = self.reloading.lock().unwrap();
         let mut problems = Vec::new();
-        match self.policy().and_then(|config| config.all()) {
+        let loaded = self.policy().and_then(|config| config.all());
+        after_read();
+        match loaded {
             Ok(found) => self.update(found, &mut problems),
             // Nothing is authorized until it can be read again.
             Err(e) => problems.push(format!("the configuration is unusable: {e}")),
@@ -928,4 +940,180 @@ fn pause(failures: u32) -> Duration {
 
 fn remaining(deadline: Instant) -> Duration {
     deadline.saturating_duration_since(Instant::now())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::mpsc::channel;
+
+    /// An earlier reload that read disk before a newer mutation must not
+    /// overwrite the controller's state after the newer reload completes.
+    #[test]
+    fn concurrent_reloads_cannot_overwrite_newer_account_state() {
+        let dir =
+            std::env::temp_dir().join(format!("wsmcp-reload-order-{}", random_hex(8).unwrap()));
+        let accounts = dir.join("accounts");
+        fs::create_dir_all(&accounts).unwrap();
+        fs::set_permissions(&accounts, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let config_path = dir.join("workspaces.toml");
+        let config_text = format!(
+            "instance = 'test'\nruntime_dir = '{0}/run'\n[limits]\nmax_workers = 4\n[podman]\npath = '/bin/false'\n[accounts]\ndirectory = '{1}'\nprovider = 'synthetic'\nadapter = 'mock'\nadapter_version = '1'\nimage = 'mock:1'\n",
+            dir.display(),
+            accounts.display(),
+        );
+        fs::write(&config_path, config_text).unwrap();
+        fs::set_permissions(&config_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let write_account = |id: &str, always_on: bool| {
+            let path = accounts.join(format!("{id}.toml"));
+            let body =
+                format!("enabled = true\nalways_on = {always_on}\nservices = [\"calendar\"]\n");
+            fs::write(&path, body).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        };
+        write_account("alpha", true);
+
+        let config = Config::load(&config_path).unwrap();
+        let controller = Arc::new(Controller {
+            config,
+            config_path: config_path.clone(),
+            reloading: Mutex::new(()),
+            state: Mutex::new(State {
+                slots: BTreeMap::new(),
+                next_slot: 0,
+                host: Host::default(),
+                workers: 0,
+                shutdown: false,
+                reload_epoch: 0,
+            }),
+            changed: Condvar::new(),
+        });
+        assert!(controller.reload().is_empty());
+
+        let (read_tx, read_rx) = channel();
+        let (go_tx, go_rx) = channel();
+        let stale = controller.clone();
+        let t1 = std::thread::spawn(move || {
+            stale.reload_with_hook(move || {
+                read_tx.send(()).unwrap();
+                go_rx.recv().unwrap();
+            })
+        });
+
+        read_rx.recv().unwrap();
+        // Mutate disk after the stale reload has already read it: remove alpha,
+        // add beta as always-on, and trigger a newer reload concurrently.
+        fs::remove_file(accounts.join("alpha.toml")).unwrap();
+        write_account("beta", true);
+        let newer = controller.clone();
+        let (started_tx, started_rx) = channel();
+        let t2 = std::thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            newer.reload()
+        });
+        started_rx.recv().unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        go_tx.send(()).unwrap();
+
+        assert!(t1.join().unwrap().is_empty());
+        assert!(t2.join().unwrap().is_empty());
+
+        let state = controller.state.lock().unwrap();
+        assert!(
+            state.find("alpha").is_none(),
+            "stale reload resurrected removed account alpha"
+        );
+        let beta = state
+            .find("beta")
+            .expect("stale reload removed newly added account beta");
+        assert!(
+            state.slots[&beta].kept,
+            "beta should remain always-on after concurrent reloads"
+        );
+        drop(state);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A client binding to a newly added account while an older reload is in
+    /// progress must not have its newly bound slot marked removed by the stale
+    /// reload snapshot.
+    #[test]
+    fn concurrent_bind_is_not_dropped_by_stale_reload() {
+        let dir =
+            std::env::temp_dir().join(format!("wsmcp-bind-reload-{}", random_hex(8).unwrap()));
+        let accounts = dir.join("accounts");
+        fs::create_dir_all(&accounts).unwrap();
+        fs::set_permissions(&accounts, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let config_path = dir.join("workspaces.toml");
+        let config_text = format!(
+            "instance = 'test'\nruntime_dir = '{0}/run'\n[limits]\nmax_workers = 4\n[podman]\npath = '/bin/false'\n[accounts]\ndirectory = '{1}'\nprovider = 'synthetic'\nadapter = 'mock'\nadapter_version = '1'\nimage = 'mock:1'\n",
+            dir.display(),
+            accounts.display(),
+        );
+        fs::write(&config_path, config_text).unwrap();
+        fs::set_permissions(&config_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let config = Config::load(&config_path).unwrap();
+        let controller = Arc::new(Controller {
+            config,
+            config_path: config_path.clone(),
+            reloading: Mutex::new(()),
+            state: Mutex::new(State {
+                slots: BTreeMap::new(),
+                next_slot: 0,
+                host: Host::default(),
+                workers: 0,
+                shutdown: false,
+                reload_epoch: 0,
+            }),
+            changed: Condvar::new(),
+        });
+
+        let (read_tx, read_rx) = channel();
+        let (go_tx, go_rx) = channel();
+        let stale = controller.clone();
+        let t1 = std::thread::spawn(move || {
+            stale.reload_with_hook(move || {
+                read_tx.send(()).unwrap();
+                go_rx.recv().unwrap();
+            })
+        });
+
+        read_rx.recv().unwrap();
+        let beta = accounts.join("beta.toml");
+        fs::write(
+            &beta,
+            "enabled = true\nalways_on = false\nservices = [\"calendar\"]\n",
+        )
+        .unwrap();
+        fs::set_permissions(&beta, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let binder = controller.clone();
+        let (started_tx, started_rx) = channel();
+        let t2 = std::thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            binder.bind("beta")
+        });
+        started_rx.recv().unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        go_tx.send(()).unwrap();
+
+        assert!(t1.join().unwrap().is_empty());
+        let slot = t2
+            .join()
+            .unwrap()
+            .expect("bind of newly added beta should succeed");
+        let state = controller.state.lock().unwrap();
+        assert!(
+            !state.slots[&slot].removed,
+            "stale reload marked newly bound slot as removed"
+        );
+        drop(state);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
