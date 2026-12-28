@@ -141,8 +141,17 @@ def main():
             client.sendall((json.dumps({"workspace": ws}) + "\n").encode())
             return client.makefile("r").readline()
 
+    failures = []
+
+    def sanitize(text):
+        return re.sub(r"(?:access|native)-[A-Za-z0-9_.-]+", "<redacted>", text)[:240]
+
     def works(ws):
-        return f"{ws}@example.test" in call(ws, "calendar_list")
+        text = call(ws, "calendar_list")
+        if f"{ws}@example.test" in text:
+            return True
+        failures.append({"ws": ws, "tool": "calendar_list", "response": sanitize(text)})
+        return False
 
     def everything(ws):
         """Overlapping calls, which must all see this account and no other."""
@@ -161,7 +170,12 @@ def main():
         with ThreadPoolExecutor(4) as calls:
             texts = list(calls.map(lambda c: call(ws, c[0], **c[1]), cases))
         others = [n for n in names if n != ws]
-        return all(c[2] in t for c, t in zip(cases, texts)) and not any(o in t for o in others for t in texts)
+        ok = True
+        for c, t in zip(cases, texts):
+            if c[2] not in t or any(o in t for o in others):
+                ok = False
+                failures.append({"ws": ws, "tool": c[0], "response": sanitize(t)})
+        return ok
 
     def renewals(ws):
         path = google.root / "requests"
@@ -325,6 +339,8 @@ def main():
             controller.terminate()
             controller.wait(90)
         google.stop()
+    if failures:
+        report["failures"] = failures
     print(json.dumps(report, indent=2))
     sys.exit(0 if all(checks.values()) else "some checks failed:\n" + log.read_text())
 
