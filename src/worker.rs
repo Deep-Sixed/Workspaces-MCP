@@ -51,6 +51,8 @@ pub struct Worker {
     child: Mutex<Child>,
     state: Mutex<State>,
     began: Instant,
+    #[cfg(test)]
+    duplicate_close_entries: std::sync::atomic::AtomicUsize,
 }
 
 struct Native {
@@ -183,6 +185,8 @@ impl Worker {
                 ..State::default()
             }),
             began: Instant::now(),
+            #[cfg(test)]
+            duplicate_close_entries: std::sync::atomic::AtomicUsize::new(0),
         });
 
         std::thread::spawn(move || outbox.write_to(stdin));
@@ -227,6 +231,8 @@ impl Worker {
             let mut state = self.state.lock().unwrap();
             if state.closed.is_some() {
                 drop(state);
+                #[cfg(test)]
+                self.duplicate_close_entries.fetch_add(1, Ordering::SeqCst);
                 if let Some(native) = &self.native {
                     // Synchronize with any in-flight credential commit before returning,
                     // even when another caller already transitioned `state.closed`.
@@ -567,5 +573,201 @@ fn drain_stderr(mut stderr: ChildStderr, kept: &Mutex<Vec<u8>>, keep: &AtomicBoo
             Err(e) if e.kind() == ErrorKind::Interrupted => {}
             Err(_) => return,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+    use crate::native::{Files, Login};
+    use crate::private;
+    use std::collections::BTreeSet;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
+    use std::sync::mpsc::channel;
+
+    #[test]
+    fn duplicate_production_worker_close_waits_for_in_flight_commit_and_replacement() {
+        let dir =
+            std::env::temp_dir().join(format!("wsmcp-worker-dup-close-{}", random_hex(8).unwrap()));
+        let accounts = dir.join("accounts");
+        fs::create_dir_all(&accounts).unwrap();
+        fs::set_permissions(&accounts, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let ca_path = dir.join("ca.pem");
+        fs::write(&ca_path, "test authority").unwrap();
+        let path = accounts.join("extra.json");
+        let shared_lock = accounts.join(".lock");
+        let config_path = dir.join("workspaces.toml");
+        let config_text = format!(
+            "instance = 'test'\nruntime_dir = '{0}/run'\n[limits]\nmax_workers = 4\n[podman]\npath = '/bin/false'\n[google]\ntest_server = '127.0.0.1:1'\ntest_ca = '{1}'\n[[workspace]]\nid = 'extra'\nenabled = true\nadapter = 'mock'\nadapter_version = '1'\nimage = 'mock:1'\nprovider = 'native'\ncredentials = '{2}'\noperations = ['calendar.calendarList.list']\n",
+            dir.display(),
+            ca_path.display(),
+            path.display(),
+        );
+        fs::write(&config_path, config_text).unwrap();
+        fs::set_permissions(&config_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let config = Config::load(&config_path).unwrap();
+        let ws = config.workspace("extra").unwrap().unwrap();
+        let provider = provider::Provider::new(&config, &ws).unwrap();
+        let account = Arc::new(Account::new_for_test(ws.clone(), provider));
+        let controller = Controller::new_without_supervisor(config, config_path);
+
+        let mut scopes = BTreeSet::new();
+        scopes.insert("https://www.googleapis.com/auth/calendar.readonly".to_owned());
+        let login = Login::new(
+            "gen-1".into(),
+            scopes,
+            Files::new_for_test("a2V5", "aW5pdA=="),
+        );
+        {
+            let _lock = private::lock(&shared_lock).unwrap();
+            login.write(&path).unwrap();
+        }
+
+        let session = Session::serve(login, path.clone(), shared_lock.clone());
+        let outbox = Arc::new(Outbox::default());
+        let relay = Arc::new(Relay::new(outbox.clone(), 1024 * 1024, None));
+        let child = Command::new("sh").args(["-c", "exit 0"]).spawn().unwrap();
+        let worker = Arc::new(Worker {
+            slot: 1,
+            workspace: ws,
+            account,
+            name: "wsmcp-test-extra-dup".into(),
+            lease: random_hex(16).unwrap(),
+            max_frame: 1024 * 1024,
+            outbox,
+            native: Some(Native { session, relay }),
+            child: Mutex::new(child),
+            state: Mutex::new(State::default()),
+            began: Instant::now(),
+            duplicate_close_entries: std::sync::atomic::AtomicUsize::new(0),
+        });
+
+        let (at_write_tx, at_write_rx) = channel();
+        let (finish_tx, finish_rx) = channel();
+        let w_writer = worker.clone();
+        let writer = std::thread::spawn(move || {
+            w_writer.native.as_ref().unwrap().session.save_with_hooks(
+                Save::token_for_test("d29ya2VyMQ=="),
+                || {},
+                move || {
+                    at_write_tx.send(()).unwrap();
+                    finish_rx.recv().unwrap();
+                },
+            )
+        });
+        at_write_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("writer did not reach pre-write boundary");
+
+        let (done_tx, done_rx) = channel();
+        let w_c1 = worker.clone();
+        let c_c1 = controller.clone();
+        let tx1 = done_tx.clone();
+        let closer1 = std::thread::spawn(move || {
+            w_c1.close(&c_c1, "first close");
+            tx1.send(1).unwrap();
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while worker.closed() != Some("first close")
+            || worker
+                .native
+                .as_ref()
+                .unwrap()
+                .session
+                .close_waiters
+                .load(Ordering::SeqCst)
+                < 1
+        {
+            if let Ok(id) = done_rx.try_recv() {
+                panic!("close {id} returned while credential commit was still held");
+            }
+            assert!(
+                Instant::now() < deadline,
+                "first Worker::close did not reach Session::close lock boundary"
+            );
+            std::thread::yield_now();
+        }
+
+        let w_c2 = worker.clone();
+        let c_c2 = controller.clone();
+        let tx2 = done_tx;
+        let closer2 = std::thread::spawn(move || {
+            w_c2.close(&c_c2, "duplicate close");
+            tx2.send(2).unwrap();
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while worker.duplicate_close_entries.load(Ordering::SeqCst) < 1
+            || worker
+                .native
+                .as_ref()
+                .unwrap()
+                .session
+                .close_waiters
+                .load(Ordering::SeqCst)
+                < 2
+        {
+            if let Ok(id) = done_rx.try_recv() {
+                panic!("close {id} returned while credential commit was still held");
+            }
+            assert!(
+                Instant::now() < deadline,
+                "duplicate Worker::close did not enter early-return sync branch"
+            );
+            std::thread::yield_now();
+        }
+
+        if let Ok(id) = done_rx.try_recv() {
+            panic!("close {id} returned while credential commit was still held");
+        }
+
+        finish_tx.send(()).unwrap();
+        assert!(writer.join().unwrap().is_ok());
+        closer1.join().unwrap();
+        closer2.join().unwrap();
+
+        let mut finished = vec![
+            done_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            done_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+        ];
+        finished.sort();
+        assert_eq!(finished, [1, 2]);
+        assert_eq!(
+            worker
+                .native
+                .as_ref()
+                .unwrap()
+                .session
+                .close_waiters
+                .load(Ordering::SeqCst),
+            0
+        );
+
+        let committed = Login::load(&path).unwrap();
+        assert_eq!(committed.files.token_for_test(), Some("d29ya2VyMQ=="));
+
+        let replacement = Session::serve(committed, path.clone(), shared_lock);
+        replacement
+            .save(Save::token_for_test("d29ya2VyMg=="))
+            .unwrap();
+        assert!(
+            worker
+                .native
+                .as_ref()
+                .unwrap()
+                .session
+                .save(Save::token_for_test("c3RhbGU="))
+                .is_err()
+        );
+        let final_login = Login::load(&path).unwrap();
+        let _ = worker.child.lock().unwrap().wait();
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(final_login.files.token_for_test(), Some("d29ya2VyMg=="));
     }
 }

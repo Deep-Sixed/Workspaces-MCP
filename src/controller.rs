@@ -44,6 +44,13 @@ pub struct Account {
     pub provider: Provider,
 }
 
+#[cfg(test)]
+impl Account {
+    pub(crate) fn new_for_test(record: Workspace, provider: Provider) -> Self {
+        Self { record, provider }
+    }
+}
+
 pub struct Controller {
     pub config: Config,
     config_path: PathBuf,
@@ -216,6 +223,25 @@ impl Controller {
         let c = controller.clone();
         std::thread::spawn(move || c.supervise());
         controller
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_without_supervisor(config: Config, config_path: PathBuf) -> Arc<Self> {
+        Arc::new(Self {
+            config,
+            config_path,
+            reloading: Mutex::new(()),
+            reloading_waiters: std::sync::atomic::AtomicUsize::new(0),
+            state: Mutex::new(State {
+                slots: BTreeMap::new(),
+                next_slot: 0,
+                host: Host::default(),
+                workers: 0,
+                shutdown: false,
+                reload_epoch: 0,
+            }),
+            changed: Condvar::new(),
+        })
     }
 
     fn lock_reloading(&self) -> std::sync::MutexGuard<'_, ()> {

@@ -20,7 +20,8 @@ import sys
 import tempfile
 import time
 import urllib.parse
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
+from typing import NamedTuple
 
 from check_google_worker import VERSION
 from measure_idle import Client, FakeGoogle, output, output_or, rss
@@ -31,6 +32,83 @@ DUE = 6
 SCOPES = {"calendar": "https://www.googleapis.com/auth/calendar.readonly",
           "gmail": "https://www.googleapis.com/auth/gmail.readonly"}
 DAY = {"timeMin": "2030-01-01T09:00:00Z", "timeMax": "2030-01-01T18:00:00Z"}
+
+
+class CallOutcome(NamedTuple):
+    kind: str  # "ok", "app_error", "protocol_error", "malformed", "eof", "reset", "timeout", "os_error", "exception"
+    text: str
+
+
+def classify_line(line):
+    """Classify one JSON-RPC response line without conflating errors, malformed data, or tool output."""
+    if line == "":
+        return CallOutcome("eof", "")
+    try:
+        reply = json.loads(line)
+    except json.JSONDecodeError:
+        return CallOutcome("malformed", line)
+    if not isinstance(reply, dict):
+        return CallOutcome("malformed", line)
+    if "result" in reply and "error" not in reply:
+        result = reply["result"]
+        if not isinstance(result, dict):
+            return CallOutcome("malformed", line)
+        content = result.get("content")
+        if not isinstance(content, list) or not content or not isinstance(content[0], dict):
+            return CallOutcome("malformed", line)
+        text = content[0].get("text")
+        if not isinstance(text, str):
+            return CallOutcome("malformed", line)
+        if result.get("isError") is True:
+            return CallOutcome("app_error", text)
+        return CallOutcome("ok", text)
+    if "error" in reply and "result" not in reply:
+        error = reply["error"]
+        if (
+            isinstance(error, dict)
+            and isinstance(error.get("code"), int)
+            and not isinstance(error.get("code"), bool)
+            and isinstance(error.get("message"), str)
+        ):
+            return CallOutcome("protocol_error", error["message"])
+        return CallOutcome("malformed", line)
+    return CallOutcome("malformed", line)
+
+
+def classify_socket_exception(exc):
+    """Classify socket/transport errors while keeping timeouts distinct from OSError disconnects."""
+    detail = f"{type(exc).__name__}: {exc}"
+    if isinstance(exc, (TimeoutError, FuturesTimeoutError, socket.timeout)):
+        return CallOutcome("timeout", detail)
+    if isinstance(exc, (ConnectionResetError, BrokenPipeError)):
+        return CallOutcome("reset", detail)
+    if isinstance(exc, EOFError):
+        return CallOutcome("eof", detail)
+    if isinstance(exc, OSError):
+        return CallOutcome("os_error", detail)
+    return CallOutcome("exception", detail)
+
+
+def foreign_leaks(ws, all_accounts, text):
+    others = [n for n in all_accounts if n != ws]
+    return [
+        o for o in others
+        if re.search(rf"(?<![A-Za-z0-9_-]){re.escape(o)}(?![A-Za-z0-9_])", text)
+    ]
+
+
+def matches_positive_identity(ws, all_accounts, expected, outcome):
+    """Accept an expected identity match ONLY on a successful tool response with no foreign leaks."""
+    if outcome.kind != "ok":
+        return False, []
+    leaked = foreign_leaks(ws, all_accounts, outcome.text)
+    exact_present = bool(re.search(rf"(?<![A-Za-z0-9_.-]){re.escape(expected)}(?![A-Za-z0-9_.-])", outcome.text))
+    return exact_present and not leaked, leaked
+
+
+def is_permitted_crash_outcome(outcome):
+    """Only explicit EOF or connection reset/broken pipe count as controller-SIGKILL disconnects."""
+    return outcome.kind in ("eof", "reset")
 
 
 def sign_in(binary, config, ws, scopes):
@@ -125,81 +203,96 @@ def main():
             sys.exit("controller did not start:\n" + log.read_text())
         return process
 
-    def call(ws, name, **arguments):
-        """The tool's text, or the error of the call."""
-        client = Client(root / "run", ws)
-        message = {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": name, "arguments": arguments}}
-        client.socket.sendall((json.dumps(message) + "\n").encode())
-        reply = json.loads(client.reader.readline())
-        client.reader.close()
-        client.socket.close()
-        return reply["result"]["content"][0]["text"] if "result" in reply else reply["error"]["message"]
+    def call_detailed(ws, name, timeout=60, **arguments):
+        """Perform one tool call and return a distinct CallOutcome."""
+        client = None
+        try:
+            client = Client(root / "run", ws, timeout=timeout)
+            message = {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": name, "arguments": arguments}}
+            client.socket.sendall((json.dumps(message) + "\n").encode())
+            line = client.reader.readline()
+            return classify_line(line)
+        except Exception as exc:
+            return classify_socket_exception(exc)
+        finally:
+            if client is not None:
+                client.close()
 
     def refusal(ws):
         """What a client is told that asks for a workspace that does not exist."""
         with socket.socket(socket.AF_UNIX) as client:
+            client.settimeout(15)
             client.connect(str(root / "run" / "controller.sock"))
             client.sendall((json.dumps({"workspace": ws}) + "\n").encode())
-            return client.makefile("r").readline()
+            with client.makefile("r") as reader:
+                return reader.readline()
 
     failures = []
 
     def sanitize(text):
         return re.sub(r"(?:access|native)-[A-Za-z0-9_.-]+", "<redacted>", text)[:240]
 
-    def foreign_leaks(ws, text):
-        others = [n for n in services if n != ws]
-        return [
-            o for o in others
-            if re.search(rf"(?<![A-Za-z0-9_-]){re.escape(o)}(?![A-Za-z0-9_])", text)
-        ]
-
     def works(ws):
-        try:
-            text = call(ws, "calendar_list")
-        except Exception as exc:
-            failures.append({"ws": ws, "tool": "calendar_list", "kind": "exception", "response": sanitize(f"{type(exc).__name__}: {exc}")})
-            return False
-        own = f"{ws}@example.test"
-        leaked = foreign_leaks(ws, text)
-        if re.search(rf"(?<![A-Za-z0-9_.-]){re.escape(own)}(?![A-Za-z0-9_.-])", text) and not leaked:
+        outcome = call_detailed(ws, "calendar_list")
+        matched, leaked = matches_positive_identity(ws, services, f"{ws}@example.test", outcome)
+        if matched:
             return True
-        failures.append({"ws": ws, "tool": "calendar_list", "kind": "response", "response": sanitize(text), "leaked": leaked})
+        failures.append({
+            "ws": ws,
+            "tool": "calendar_list",
+            "kind": outcome.kind,
+            "response": sanitize(outcome.text),
+            "leaked": leaked,
+        })
         return False
 
     def everything(ws):
         """Overlapping calls, which must all see this account and no other."""
         own, event = f"{ws}@example.test", f"{ws}-event-1"
         cases = [
-            ("calendar_list", {}, own),
-            ("calendar_listEvents", {"calendarId": own, **DAY}, event),
-            ("calendar_getEvent", {"eventId": event}, event),
-            ("calendar_findFreeTime", {"attendees": ["me"], "duration": 30, **DAY}, "2030-01-01T10:00:00.000Z"),
+            ("calendar_list", {}, own, True),
+            ("calendar_listEvents", {"calendarId": own, **DAY}, event, True),
+            ("calendar_getEvent", {"eventId": event}, event, True),
+            ("calendar_findFreeTime", {"attendees": ["me"], "duration": 30, **DAY}, "2030-01-01T10:00:00.000Z", True),
         ]
         if len(scopes[ws]) > 1:
-            cases.append(("gmail_search", {"query": "is:unread"}, f"{ws}-message-1"))
-            cases.append(("gmail_listLabels", {}, f"{ws}-label-1"))
+            cases.append(("gmail_search", {"query": "is:unread"}, f"{ws}-message-1", True))
+            cases.append(("gmail_listLabels", {}, f"{ws}-label-1", True))
         else:
-            cases.append(("gmail_search", {"query": "is:unread"}, "unknown or unauthorized tool"))
+            cases.append(("gmail_search", {"query": "is:unread"}, "unknown or unauthorized tool", False))
         with ThreadPoolExecutor(4) as calls:
-            futures = [(c, calls.submit(call, ws, c[0], **c[1])) for c in cases]
+            futures = [(c, calls.submit(call_detailed, ws, c[0], **c[1])) for c in cases]
             outcomes = []
             for c, fut in futures:
                 try:
-                    outcomes.append((c, True, fut.result()))
+                    outcomes.append((c, fut.result()))
                 except Exception as exc:
-                    outcomes.append((c, False, f"{type(exc).__name__}: {exc}"))
+                    outcomes.append((c, classify_socket_exception(exc)))
         ok = True
-        for c, succeeded, payload in outcomes:
-            if not succeeded:
-                ok = False
-                failures.append({"ws": ws, "tool": c[0], "kind": "exception", "response": sanitize(payload)})
-                continue
-            leaked = foreign_leaks(ws, payload)
-            exact_present = bool(re.search(rf"(?<![A-Za-z0-9_.-]){re.escape(c[2])}(?![A-Za-z0-9_.-])", payload))
-            if not exact_present or leaked:
-                ok = False
-                failures.append({"ws": ws, "tool": c[0], "kind": "response", "response": sanitize(payload), "leaked": leaked})
+        for c, outcome in outcomes:
+            tool_name, _, expected, expect_ok = c
+            if expect_ok:
+                matched, leaked = matches_positive_identity(ws, services, expected, outcome)
+                if not matched:
+                    ok = False
+                    failures.append({
+                        "ws": ws,
+                        "tool": tool_name,
+                        "kind": outcome.kind,
+                        "response": sanitize(outcome.text),
+                        "leaked": leaked,
+                    })
+            else:
+                leaked = foreign_leaks(ws, services, outcome.text)
+                if outcome.kind != "protocol_error" or expected not in outcome.text or leaked:
+                    ok = False
+                    failures.append({
+                        "ws": ws,
+                        "tool": tool_name,
+                        "kind": outcome.kind,
+                        "response": sanitize(outcome.text),
+                        "leaked": leaked,
+                    })
         return ok
 
     def renewals(ws):
@@ -234,7 +327,7 @@ def main():
                     try:
                         results.append(bool(fut.result()))
                     except Exception as exc:
-                        failures.append({"ws": ws, "tool": run.__name__, "response": sanitize(f"exception: {exc}")})
+                        failures.append({"ws": ws, "tool": run.__name__, "kind": "exception", "response": sanitize(f"{type(exc).__name__}: {exc}")})
                         results.append(False)
                 return all(results)
 
@@ -268,11 +361,17 @@ def main():
             report["peak_worker_memory_bytes"] = [peak_memory(n) for n in running]
             report["controller_rss_bytes_with_all_active"] = rss(controller.pid)
 
-            checks["sign_in_tools_are_not_offered"] = "unknown or unauthorized tool" in call(first, "auth_refreshToken")
+            refresh_attempt = call_detailed(first, "auth_refreshToken")
+            checks["sign_in_tools_are_not_offered"] = (
+                refresh_attempt.kind == "protocol_error" and "unknown or unauthorized tool" in refresh_attempt.text
+            )
             command("set", second, "--enabled", "no")
+            second_stopped = wait_for(lambda: len(workers()) == a.accounts - 1)
+            disabled_reply = call_detailed(second, "calendar_list")
             disabled_ok = (
-                wait_for(lambda: len(workers()) == a.accounts - 1)
-                and "not authorized" in call(second, "calendar_list")
+                second_stopped
+                and disabled_reply.kind == "protocol_error"
+                and "not authorized" in disabled_reply.text
                 and works(first)
             )
             command("set", second, "--enabled", "yes")
@@ -286,9 +385,11 @@ def main():
                 joined[0] and everything(extra) and each(everything) and before < set(workers())
             )
             command("remove", extra)
+            extra_refusal = classify_line(refusal(extra))
             checks["an_account_can_leave_while_others_run"] = (
                 wait_for(lambda: set(workers()) == before)
-                and "not authorized" in refusal(extra)
+                and extra_refusal.kind == "protocol_error"
+                and "not authorized" in extra_refusal.text
                 and not list(accounts.glob(f"{extra}.*"))
                 and each(works)
             )
@@ -302,44 +403,49 @@ def main():
             # An outage of the extension's service must not cost anyone the login.
             (google.root / "down").touch()
             time.sleep(DUE)
-            outage = call(first, "calendar_list")
+            outage = call_detailed(first, "calendar_list")
             (google.root / "down").unlink()
-            checks["an_outage_keeps_the_login"] = "could not be renewed right now" in outage and works(first)
+            checks["an_outage_keeps_the_login"] = (
+                outage.kind == "protocol_error" and "could not be renewed right now" in outage.text and works(first)
+            )
 
             # A crash, with calls in progress. Hold both API requests at
             # fake_google until both have arrived and remain outstanding, then
-            # kill the controller and verify documented disconnect outcomes.
+            # kill the controller and verify strictly permitted disconnect outcomes.
             hold_flag = google.root / "hold"
             arrived_files = [google.root / f"arrived-{ws}" for ws in names[:2]]
             for marker in arrived_files:
                 marker.unlink(missing_ok=True)
             hold_flag.touch()
-            busy = [(ws, pool.submit(call, ws, "calendar_list")) for ws in names[:2]]
+            busy = [(ws, pool.submit(call_detailed, ws, "calendar_list", 12)) for ws in names[:2]]
             in_flight = wait_for(lambda: all(m.exists() for m in arrived_files), 15)
             still_outstanding = in_flight and all(not fut.done() for _, fut in busy)
             controller.kill()
             controller.wait(30)
             hold_flag.unlink(missing_ok=True)
             crash_outcomes_ok = still_outstanding
+            if not still_outstanding:
+                failures.append({
+                    "ws": ",".join(names[:2]),
+                    "tool": "crash_in_flight",
+                    "kind": "sync_failure",
+                    "response": f"in_flight={in_flight} still_outstanding={still_outstanding}",
+                })
             for ws, fut in busy:
                 try:
-                    answer = fut.result(timeout=15)
-                    crash_outcomes_ok = False
-                    failures.append({
-                        "ws": ws,
-                        "tool": "crash_in_flight",
-                        "kind": "unexpected_reply",
-                        "response": sanitize(answer),
-                    })
-                except (json.JSONDecodeError, ConnectionResetError, BrokenPipeError, EOFError, OSError):
-                    pass  # Documented client disconnect on SIGKILL of controller.
+                    outcome = fut.result(timeout=15)
+                except FuturesTimeoutError as exc:
+                    fut.cancel()
+                    outcome = classify_socket_exception(exc)
                 except Exception as exc:
+                    outcome = classify_socket_exception(exc)
+                if not is_permitted_crash_outcome(outcome):
                     crash_outcomes_ok = False
                     failures.append({
                         "ws": ws,
                         "tool": "crash_in_flight",
-                        "kind": "unexpected_exception",
-                        "response": sanitize(f"{type(exc).__name__}: {exc}"),
+                        "kind": outcome.kind,
+                        "response": sanitize(outcome.text),
                     })
             for marker in arrived_files:
                 marker.unlink(missing_ok=True)
@@ -350,11 +456,11 @@ def main():
             # Google refuses one account from now on.
             (google.root / f"revoked-{first}").touch()
             time.sleep(DUE)
-            refused, later = call(first, "calendar_list"), call(first, "calendar_list")
-            report["revoked_texts"] = [refused, later]
+            refused, later = call_detailed(first, "calendar_list"), call_detailed(first, "calendar_list")
+            report["revoked_texts"] = [refused.text, later.text]
             others = names[1:]
             checks["a_revoked_account_stops_alone"] = (
-                all("run the login command" in t for t in (refused, later))
+                all(o.kind == "protocol_error" and "run the login command" in o.text for o in (refused, later))
                 and each(works, others)
                 and wait_for(lambda: len(workers()) == a.accounts - 1)
             )

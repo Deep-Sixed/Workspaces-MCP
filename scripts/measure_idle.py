@@ -148,9 +148,9 @@ class Echo:
 
 
 class Client:
-    def __init__(self, runtime, ws):
+    def __init__(self, runtime, ws, timeout=60):
         self.socket = socket.socket(socket.AF_UNIX)
-        self.socket.settimeout(60)
+        self.socket.settimeout(timeout)
         self.socket.connect(str(runtime / "controller.sock"))
         self.socket.sendall((json.dumps({"workspace": ws}) + "\n").encode())
         self.reader = self.socket.makefile("r")
@@ -163,6 +163,12 @@ class Client:
         if "result" not in reply:
             sys.exit(f"{method} failed: {reply}")
         return reply["result"]
+
+    def close(self):
+        try:
+            self.reader.close()
+        finally:
+            self.socket.close()
 
 
 def main():
@@ -216,7 +222,7 @@ def main():
             if controller.poll() is not None or time.monotonic() > deadline:
                 sys.exit("controller did not start:\n" + (root / "log").read_text())
             time.sleep(0.05)
-        import hashlib, re as _re
+        import datetime, hashlib, re as _re
         size = os.path.getsize(a.binary)
         exe_sha256 = hashlib.sha256(pathlib.Path(a.binary).read_bytes()).hexdigest()
         workload = "native-mock-relay" if a.native else ("managed-mock-tls" if a.fake_google else "synthetic-mock")
@@ -225,6 +231,8 @@ def main():
             "uncommitted_changes": None if a.commit else bool(output_or("", "git", "status", "--porcelain")),
             "toolchain": a.toolchain or output_or("unknown", "rustc", "--version"),
             "platform": platform.platform(),
+            "kernel": platform.release(),
+            "machine": platform.machine(),
             "podman": a.podman,
             "runtime": a.runtime,
             "image": a.image,
@@ -232,14 +240,21 @@ def main():
             "instance": instance,
             "settle_seconds": a.settle,
             "sample_seconds": a.seconds,
+            "executable_path": str(pathlib.Path(a.binary).resolve()),
             "executable_bytes": size,
             "executable_sha256": exe_sha256,
             "executable_within_budget": size < LIMITS["size"],
             "cold": sample(controller.pid, a.settle, a.seconds),
         }
         clients = [Client(root / "run", ws) for ws in ("alpha", "beta")]
+        discovery_started_ns = time.time_ns()
         for client in clients:
             client.request("tools/list", {})
+        discovery_finished_ns = time.time_ns()
+        report["discovery_started_ns"] = discovery_started_ns
+        report["discovery_finished_ns"] = discovery_finished_ns
+        report["discovery_finished_utc"] = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+        report["workers_started_during_discovery"] = (root / "log").read_text().count(" started (")
         report["workers_after_discovery"] = workers()
         first_call = []
         calls = [("calendar_list_events", {}, {"status": 200})]
@@ -265,7 +280,7 @@ def main():
         start_ms = [int(m) for m in _re.findall(r" started \((\d+) ms\)", log_text)]
         started = len(start_ms)
         for client in clients:
-            client.socket.close()
+            client.close()
         report["cycles"] = a.cycles
         report["workers_started"] = started
         report["worker_start_ms_max"] = max(start_ms) if start_ms else None
@@ -273,21 +288,49 @@ def main():
         report["cold_call_ms_max"] = round(1000 * max(first_call), 1)
         report["after_cycles"] = sample(controller.pid, a.settle, a.seconds)
         report["workers_after_retirement"] = workers()
+
+        shutdown_began = time.monotonic()
+        controller.terminate()
+        try:
+            controller.wait(60)
+        except subprocess.TimeoutExpired:
+            controller.kill()
+            controller.wait(10)
+        report["controller_exit_code"] = controller.returncode
+        report["shutdown_duration_ms"] = round((time.monotonic() - shutdown_began) * 1000, 1)
+
+        cleanup_began = time.monotonic()
+        log.close()
+        if google:
+            google.stop()
+            google = None
+        report["workers_after_shutdown"] = workers()
+        report["cleanup_duration_ms"] = round((time.monotonic() - cleanup_began) * 1000, 1)
+
         print(json.dumps(report, indent=2))
         passed = (
             report["executable_within_budget"]
             and report["cold"]["within_budget"]
             and report["after_cycles"]["within_budget"]
+            and report["workers_started_during_discovery"] == 0
             and report["workers_after_discovery"] == 0
             and report["workers_after_retirement"] == 0
+            and report["workers_after_shutdown"] == 0
+            and report["controller_exit_code"] == 0
             and started >= 2 * a.cycles
-            and (google is None or report["provider_connections"] >= 2 * a.cycles)
+            and (not (a.native or a.fake_google) or report["provider_connections"] >= 2 * a.cycles)
         )
         sys.exit(0 if passed else "budget or lifecycle check failed")
     finally:
-        controller.terminate()
-        controller.wait(60)
-        log.close()
+        if controller.poll() is None:
+            controller.terminate()
+            try:
+                controller.wait(60)
+            except subprocess.TimeoutExpired:
+                controller.kill()
+                controller.wait(10)
+        if not log.closed:
+            log.close()
         if google:
             google.stop()
 

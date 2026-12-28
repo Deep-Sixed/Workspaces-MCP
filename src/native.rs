@@ -77,9 +77,32 @@ pub fn may_reach(operations: &[String], host: &str, port: u16) -> bool {
     port == 443 && known(operations).any(|op| op.host() == host || host == SERVICE)
 }
 
+impl Save {
+    #[cfg(test)]
+    pub(crate) fn token_for_test(data: &str) -> Self {
+        Self {
+            name: FileName::Token,
+            data: Some(data.to_owned()),
+        }
+    }
+}
+
 impl Files {
     pub fn signed_in(&self) -> bool {
         self.key.is_some() && self.token.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_for_test(key: &str, token: &str) -> Self {
+        Self {
+            key: Some(key.to_owned()),
+            token: Some(token.to_owned()),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn token_for_test(&self) -> Option<&str> {
+        self.token.as_deref()
     }
 
     fn set(&mut self, save: Save) {
@@ -148,6 +171,8 @@ pub struct Session {
     ///   Holders of `accounts/.lock` (`accounts::add/set/remove`, `login`) drop
     ///   it before contacting the controller and never acquire `Session::commit`.
     commit: Mutex<bool>,
+    #[cfg(test)]
+    pub(crate) close_waiters: std::sync::atomic::AtomicUsize,
 }
 
 enum Purpose {
@@ -171,6 +196,8 @@ impl Session {
             purpose: Purpose::Serve { path, lock },
             began: (Instant::now(), SystemTime::now()),
             commit: Mutex::new(false),
+            #[cfg(test)]
+            close_waiters: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
@@ -190,6 +217,8 @@ impl Session {
             },
             began: (Instant::now(), SystemTime::now()),
             commit: Mutex::new(false),
+            #[cfg(test)]
+            close_waiters: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
@@ -197,7 +226,14 @@ impl Session {
     /// subsequent commit from publishing to disk after the worker is closed.
     /// Idempotent across concurrent callers.
     pub fn close(&self) {
-        *self.commit.lock().unwrap() = true;
+        #[cfg(test)]
+        self.close_waiters
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let mut closed = self.commit.lock().unwrap();
+        #[cfg(test)]
+        self.close_waiters
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        *closed = true;
     }
 
     /// Whether the computer slept while this worker ran. The guest's clock stood
@@ -241,7 +277,27 @@ impl Session {
         self.save_with_hooks(save, before_lock, || {})
     }
 
+    #[cfg(test)]
+    pub(crate) fn save_with_hooks(
+        &self,
+        save: Save,
+        before_lock: impl FnOnce(),
+        before_write: impl FnOnce(),
+    ) -> Result<(), &'static str> {
+        self.save_with_hooks_inner(save, before_lock, before_write)
+    }
+
+    #[cfg(not(test))]
     fn save_with_hooks(
+        &self,
+        save: Save,
+        before_lock: impl FnOnce(),
+        before_write: impl FnOnce(),
+    ) -> Result<(), &'static str> {
+        self.save_with_hooks_inner(save, before_lock, before_write)
+    }
+
+    fn save_with_hooks_inner(
         &self,
         save: Save,
         before_lock: impl FnOnce(),
