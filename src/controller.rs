@@ -1005,22 +1005,36 @@ mod tests {
         });
 
         read_rx.recv().unwrap();
+        // Verify the reload mutex is held across the disk read and state update,
+        // preventing any concurrent reload from overtaking the stale snapshot.
+        assert!(
+            controller.reloading.try_lock().is_err(),
+            "reload must hold the reloading mutex across disk read and state update"
+        );
         // Mutate disk after the stale reload has already read it: remove alpha,
         // add beta as always-on, and trigger a newer reload concurrently.
         fs::remove_file(accounts.join("alpha.toml")).unwrap();
         write_account("beta", true);
         let newer = controller.clone();
-        let (started_tx, started_rx) = channel();
+        let ready = Arc::new(std::sync::Barrier::new(2));
+        let t2_ready = ready.clone();
+        let (done_tx, done_rx) = channel();
         let t2 = std::thread::spawn(move || {
-            started_tx.send(()).unwrap();
-            newer.reload()
+            t2_ready.wait();
+            let problems = newer.reload();
+            done_tx.send(()).unwrap();
+            problems
         });
-        started_rx.recv().unwrap();
-        std::thread::sleep(Duration::from_millis(50));
+        ready.wait();
+        assert!(
+            done_rx.try_recv().is_err(),
+            "newer reload completed while stale reload still held the lock"
+        );
         go_tx.send(()).unwrap();
 
         assert!(t1.join().unwrap().is_empty());
         assert!(t2.join().unwrap().is_empty());
+        done_rx.recv().unwrap();
 
         let state = controller.state.lock().unwrap();
         assert!(
@@ -1085,6 +1099,10 @@ mod tests {
         });
 
         read_rx.recv().unwrap();
+        assert!(
+            controller.reloading.try_lock().is_err(),
+            "reload must hold the reloading mutex while applying state"
+        );
         let beta = accounts.join("beta.toml");
         fs::write(
             &beta,
@@ -1094,13 +1112,20 @@ mod tests {
         fs::set_permissions(&beta, fs::Permissions::from_mode(0o600)).unwrap();
 
         let binder = controller.clone();
-        let (started_tx, started_rx) = channel();
+        let ready = Arc::new(std::sync::Barrier::new(2));
+        let t2_ready = ready.clone();
+        let (done_tx, done_rx) = channel();
         let t2 = std::thread::spawn(move || {
-            started_tx.send(()).unwrap();
-            binder.bind("beta")
+            t2_ready.wait();
+            let slot = binder.bind("beta");
+            done_tx.send(()).unwrap();
+            slot
         });
-        started_rx.recv().unwrap();
-        std::thread::sleep(Duration::from_millis(50));
+        ready.wait();
+        assert!(
+            done_rx.try_recv().is_err(),
+            "bind completed while stale reload still held the lock"
+        );
         go_tx.send(()).unwrap();
 
         assert!(t1.join().unwrap().is_empty());
@@ -1108,6 +1133,7 @@ mod tests {
             .join()
             .unwrap()
             .expect("bind of newly added beta should succeed");
+        done_rx.recv().unwrap();
         let state = controller.state.lock().unwrap();
         assert!(
             !state.slots[&slot].removed,
