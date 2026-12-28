@@ -34,10 +34,11 @@ def main():
     p.add_argument("--memory", type=int, default=512, help="worker memory limit in MiB")
     p.add_argument("--image", default=f"localhost/workspaces-mcp-google:{VERSION}")
     p.add_argument("--fake-google", help="fake_google binary, built from examples/")
+    p.add_argument("--instance", help="explicit controller instance name")
     a = p.parse_args()
 
     root = pathlib.Path(tempfile.mkdtemp(prefix="wsmcp-google-"))
-    instance = f"google-{os.getpid()}"
+    instance = a.instance or f"google-{os.getpid()}"
     config = root / "workspaces.toml"
     text = f"instance = '{instance}'\nruntime_dir = '{root}/run'\n"
     text += f"[limits]\nworker_memory_mib = {a.memory}\n"

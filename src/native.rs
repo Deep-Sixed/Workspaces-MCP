@@ -135,7 +135,19 @@ pub struct Session {
     files: Mutex<Files>,
     purpose: Purpose,
     began: (Instant, SystemTime),
-    closed: std::sync::atomic::AtomicBool,
+    /// Synchronizes credential disk commits with worker retirement (`close`).
+    ///
+    /// Invariant:
+    /// - Every `Serve` disk commit holds `commit` (confirming `*closed == false`)
+    ///   across the entire lock acquisition, generation check, and atomic write.
+    /// - `Session::close()` acquires `commit` and sets `*closed = true`, so it
+    ///   cannot return while any disk publication is in flight, and no commit
+    ///   can begin or publish after `close()` returns.
+    /// - Lock ordering is strictly acyclic:
+    ///   `Session::files` -> `Session::commit` -> `private::lock` (`accounts/.lock`).
+    ///   Holders of `accounts/.lock` (`accounts::add/set/remove`, `login`) drop
+    ///   it before contacting the controller and never acquire `Session::commit`.
+    commit: Mutex<bool>,
 }
 
 enum Purpose {
@@ -158,7 +170,7 @@ impl Session {
             files: Mutex::new(login.files),
             purpose: Purpose::Serve { path, lock },
             began: (Instant::now(), SystemTime::now()),
-            closed: std::sync::atomic::AtomicBool::new(false),
+            commit: Mutex::new(false),
         }
     }
 
@@ -177,14 +189,15 @@ impl Session {
                 address: Mutex::new(Some(address)),
             },
             began: (Instant::now(), SystemTime::now()),
-            closed: std::sync::atomic::AtomicBool::new(false),
+            commit: Mutex::new(false),
         }
     }
 
-    /// Prevent any in-flight or late renewal from writing after the worker is
-    /// closed or retired.
+    /// Wait for any in-flight credential commit to finish and prevent any
+    /// subsequent commit from publishing to disk after the worker is closed.
+    /// Idempotent across concurrent callers.
     pub fn close(&self) {
-        self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
+        *self.commit.lock().unwrap() = true;
     }
 
     /// Whether the computer slept while this worker ran. The guest's clock stood
@@ -220,10 +233,20 @@ impl Session {
     }
 
     pub fn save(&self, save: Save) -> Result<(), &'static str> {
-        self.save_with_hook(save, || {})
+        self.save_with_hooks(save, || {}, || {})
     }
 
+    #[cfg(test)]
     fn save_with_hook(&self, save: Save, before_lock: impl FnOnce()) -> Result<(), &'static str> {
+        self.save_with_hooks(save, before_lock, || {})
+    }
+
+    fn save_with_hooks(
+        &self,
+        save: Save,
+        before_lock: impl FnOnce(),
+        before_write: impl FnOnce(),
+    ) -> Result<(), &'static str> {
         if save.data.as_ref().is_some_and(|d| d.len() > MAX_STORED) {
             return Err("worker sent an oversized login");
         }
@@ -233,22 +256,28 @@ impl Session {
             return Ok(());
         };
         let store = || {
-            if self.closed.load(std::sync::atomic::Ordering::SeqCst) {
+            let closed = self.commit.lock().unwrap();
+            if *closed {
                 return Err("the worker was retired".into());
             }
             if !path.try_exists().map_err(|e| e.to_string())? {
                 return Err("the workspace login was removed".into());
             }
+            // Release `commit` across the test-only `before_lock` hook so tests
+            // can exercise closure before credential-lock acquisition.
+            drop(closed);
             before_lock();
-            let _lock = private::lock(lock)?;
-            if self.closed.load(std::sync::atomic::Ordering::SeqCst) {
+            let closed = self.commit.lock().unwrap();
+            if *closed {
                 return Err("the worker was retired".into());
             }
+            let _lock = private::lock(lock)?;
             let mut login = Login::load(path)?;
             if login.generation != self.generation {
                 return Err("the workspace signed in again".into());
             }
             login.files = files.clone();
+            before_write();
             private::write(path, &login).map_err(|e| e.to_string())
         };
         store().map_err(|e: String| {
@@ -567,5 +596,180 @@ mod tests {
             Some("bmV3ZXItZnJvbS13Mg=="),
             "retired worker 1 overwrote replacement worker 2's newer credentials"
         );
+    }
+
+    #[test]
+    fn close_synchronizes_with_in_flight_disk_publication_and_replacement_startup() {
+        let dir = std::env::temp_dir().join(format!(
+            "wsmcp-commit-sync-{}",
+            crate::worker::random_hex(12).unwrap()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("extra.json");
+        let shared_lock = dir.join(".lock");
+        let login = Login::new(
+            "gen-1".into(),
+            set(&["https://www.googleapis.com/auth/calendar.readonly"]),
+            Files {
+                key: Some("a2V5".into()),
+                token: Some("aW5pdA==".into()),
+            },
+        );
+        {
+            let _lock = private::lock(&shared_lock).unwrap();
+            login.write(&path).unwrap();
+        }
+
+        let worker1 = std::sync::Arc::new(Session::serve(login, path.clone(), shared_lock.clone()));
+        let (at_write_tx, at_write_rx) = std::sync::mpsc::channel();
+        let (finish_tx, finish_rx) = std::sync::mpsc::channel();
+        let w1 = worker1.clone();
+        let in_flight = std::thread::spawn(move || {
+            w1.save_with_hooks(
+                Save {
+                    name: FileName::Token,
+                    data: Some("d29ya2VyMQ==".into()),
+                },
+                || {},
+                move || {
+                    at_write_tx.send(()).unwrap();
+                    finish_rx.recv().unwrap();
+                },
+            )
+        });
+        at_write_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("worker 1 did not reach pre-write boundary");
+
+        // Trigger retirement and replacement startup while worker 1 is after its
+        // closed-state check and immediately before disk publication.
+        let (close_done_tx, close_done_rx) = std::sync::mpsc::channel();
+        let w1_close = worker1.clone();
+        let path_rep = path.clone();
+        let lock_rep = shared_lock.clone();
+        let retire_and_replace = std::thread::spawn(move || {
+            w1_close.close();
+            close_done_tx.send(()).unwrap();
+            let loaded = Login::load(&path_rep).unwrap();
+            let saw = loaded.files.token.clone();
+            let worker2 = Session::serve(loaded, path_rep, lock_rep);
+            worker2
+                .save(Save {
+                    name: FileName::Token,
+                    data: Some("d29ya2VyMg==".into()),
+                })
+                .unwrap();
+            saw
+        });
+
+        // `close()` must remain blocked while worker 1's commit is in flight.
+        assert!(worker1.commit.try_lock().is_err());
+        assert!(close_done_rx.try_recv().is_err());
+
+        // Release disk publication; retirement must then complete and replacement
+        // must observe worker 1's committed token before writing its own.
+        finish_tx.send(()).unwrap();
+        assert!(in_flight.join().unwrap().is_ok());
+        close_done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("close did not complete after commit finished");
+        let replacement_saw = retire_and_replace.join().unwrap();
+        assert_eq!(replacement_saw.as_deref(), Some("d29ya2VyMQ=="));
+
+        // Any subsequent write from retired worker 1 must be rejected and leave
+        // replacement worker 2's credentials untouched.
+        assert!(
+            worker1
+                .save(Save {
+                    name: FileName::Token,
+                    data: Some("c3RhbGU=".into()),
+                })
+                .is_err()
+        );
+        let final_login = Login::load(&path).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(final_login.files.token.as_deref(), Some("d29ya2VyMg=="));
+    }
+
+    #[test]
+    fn concurrent_duplicate_close_calls_both_wait_for_in_flight_commit() {
+        let dir = std::env::temp_dir().join(format!(
+            "wsmcp-dup-close-{}",
+            crate::worker::random_hex(12).unwrap()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("extra.json");
+        let shared_lock = dir.join(".lock");
+        let login = Login::new(
+            "gen-1".into(),
+            set(&["https://www.googleapis.com/auth/calendar.readonly"]),
+            Files {
+                key: Some("a2V5".into()),
+                token: Some("aW5pdA==".into()),
+            },
+        );
+        {
+            let _lock = private::lock(&shared_lock).unwrap();
+            login.write(&path).unwrap();
+        }
+
+        let worker1 = std::sync::Arc::new(Session::serve(login, path.clone(), shared_lock.clone()));
+        let (at_write_tx, at_write_rx) = std::sync::mpsc::channel();
+        let (finish_tx, finish_rx) = std::sync::mpsc::channel();
+        let w1 = worker1.clone();
+        let writer = std::thread::spawn(move || {
+            w1.save_with_hooks(
+                Save {
+                    name: FileName::Token,
+                    data: Some("Y29tbWl0".into()),
+                },
+                || {},
+                move || {
+                    at_write_tx.send(()).unwrap();
+                    finish_rx.recv().unwrap();
+                },
+            )
+        });
+        at_write_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("writer did not reach pre-write boundary");
+
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(3));
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let mut closers = Vec::new();
+        for id in 0..2 {
+            let b = barrier.clone();
+            let s = worker1.clone();
+            let tx = done_tx.clone();
+            closers.push(std::thread::spawn(move || {
+                b.wait();
+                s.close();
+                tx.send(id).unwrap();
+            }));
+        }
+        barrier.wait();
+        assert!(worker1.commit.try_lock().is_err());
+        assert!(done_rx.try_recv().is_err());
+
+        finish_tx.send(()).unwrap();
+        assert!(writer.join().unwrap().is_ok());
+        for c in closers {
+            c.join().unwrap();
+        }
+        let mut completed = vec![
+            done_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            done_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+        ];
+        completed.sort();
+        assert_eq!(completed, [0, 1]);
+        assert!(
+            worker1
+                .save(Save {
+                    name: FileName::Token,
+                    data: Some("bGF0ZQ==".into()),
+                })
+                .is_err()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

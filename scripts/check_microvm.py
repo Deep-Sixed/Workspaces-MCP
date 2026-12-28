@@ -23,10 +23,11 @@ def main():
     p.add_argument("--podman", default="podman")
     p.add_argument("--runtime", default="krun")
     p.add_argument("--image", required=True)
+    p.add_argument("--instance", help="explicit controller instance name")
     a = p.parse_args()
 
     root = pathlib.Path(tempfile.mkdtemp(prefix="wsmcp-check-"))
-    instance = f"check-{os.getpid()}"
+    instance = a.instance or f"check-{os.getpid()}"
     config = root / "workspaces.toml"
     text = f"instance = '{instance}'\nruntime_dir = '{root}/run'\n"
     text += f"[podman]\npath = '{a.podman}'\nruntime = '{a.runtime}'\n"

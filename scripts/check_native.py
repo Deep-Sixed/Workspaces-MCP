@@ -74,13 +74,14 @@ def main():
     p.add_argument("--image", default=f"localhost/workspaces-mcp-google:{VERSION}")
     p.add_argument("--fake-google", default="target/release/examples/fake_google")
     p.add_argument("--accounts", type=int, default=2)
+    p.add_argument("--instance", help="explicit controller instance name")
     a = p.parse_args()
 
     root = pathlib.Path(tempfile.mkdtemp(prefix="wsmcp-native-"))
     google = FakeGoogle(a.fake_google, root, ())
     names = [f"account-{n + 1}" for n in range(a.accounts)]
     first, second = names[:2]
-    instance = f"native-{os.getpid()}"
+    instance = a.instance or f"native-{os.getpid()}"
     config = root / "workspaces.toml"
     log = root / "log"
     accounts = root / "accounts"
@@ -146,11 +147,24 @@ def main():
     def sanitize(text):
         return re.sub(r"(?:access|native)-[A-Za-z0-9_.-]+", "<redacted>", text)[:240]
 
+    def foreign_leaks(ws, text):
+        others = [n for n in services if n != ws]
+        return [
+            o for o in others
+            if re.search(rf"(?<![A-Za-z0-9_-]){re.escape(o)}(?![A-Za-z0-9_])", text)
+        ]
+
     def works(ws):
-        text = call(ws, "calendar_list")
-        if f"{ws}@example.test" in text:
+        try:
+            text = call(ws, "calendar_list")
+        except Exception as exc:
+            failures.append({"ws": ws, "tool": "calendar_list", "kind": "exception", "response": sanitize(f"{type(exc).__name__}: {exc}")})
+            return False
+        own = f"{ws}@example.test"
+        leaked = foreign_leaks(ws, text)
+        if re.search(rf"(?<![A-Za-z0-9_.-]){re.escape(own)}(?![A-Za-z0-9_.-])", text) and not leaked:
             return True
-        failures.append({"ws": ws, "tool": "calendar_list", "response": sanitize(text)})
+        failures.append({"ws": ws, "tool": "calendar_list", "kind": "response", "response": sanitize(text), "leaked": leaked})
         return False
 
     def everything(ws):
@@ -168,20 +182,24 @@ def main():
         else:
             cases.append(("gmail_search", {"query": "is:unread"}, "unknown or unauthorized tool"))
         with ThreadPoolExecutor(4) as calls:
-            futures = [calls.submit(call, ws, c[0], **c[1]) for c in cases]
-            texts = []
-            for c, fut in zip(cases, futures):
+            futures = [(c, calls.submit(call, ws, c[0], **c[1])) for c in cases]
+            outcomes = []
+            for c, fut in futures:
                 try:
-                    texts.append(fut.result())
+                    outcomes.append((c, True, fut.result()))
                 except Exception as exc:
-                    texts.append(f"exception: {exc}")
-        others = [n for n in services if n != ws]
+                    outcomes.append((c, False, f"{type(exc).__name__}: {exc}"))
         ok = True
-        for c, t in zip(cases, texts):
-            leaked = [o for o in others if re.search(rf"(?<![A-Za-z0-9_-]){re.escape(o)}(?![A-Za-z0-9_-])", t)]
-            if c[2] not in t or leaked:
+        for c, succeeded, payload in outcomes:
+            if not succeeded:
                 ok = False
-                failures.append({"ws": ws, "tool": c[0], "response": sanitize(t), "leaked": leaked})
+                failures.append({"ws": ws, "tool": c[0], "kind": "exception", "response": sanitize(payload)})
+                continue
+            leaked = foreign_leaks(ws, payload)
+            exact_present = bool(re.search(rf"(?<![A-Za-z0-9_.-]){re.escape(c[2])}(?![A-Za-z0-9_.-])", payload))
+            if not exact_present or leaked:
+                ok = False
+                failures.append({"ws": ws, "tool": c[0], "kind": "response", "response": sanitize(payload), "leaked": leaked})
         return ok
 
     def renewals(ws):
@@ -288,35 +306,43 @@ def main():
             (google.root / "down").unlink()
             checks["an_outage_keeps_the_login"] = "could not be renewed right now" in outage and works(first)
 
-            # A crash, with calls in progress. Wait until fake_google observes
-            # both in-flight API requests before killing the controller.
-            requests_log = google.root / "requests"
-            before_crash_lines = len(requests_log.read_text().splitlines()) if requests_log.exists() else 0
-            (google.root / "slow").touch()
+            # A crash, with calls in progress. Hold both API requests at
+            # fake_google until both have arrived and remain outstanding, then
+            # kill the controller and verify documented disconnect outcomes.
+            hold_flag = google.root / "hold"
+            arrived_files = [google.root / f"arrived-{ws}" for ws in names[:2]]
+            for marker in arrived_files:
+                marker.unlink(missing_ok=True)
+            hold_flag.touch()
             busy = [(ws, pool.submit(call, ws, "calendar_list")) for ws in names[:2]]
-            in_flight = wait_for(
-                lambda: all(
-                    any(
-                        line.startswith("GET www.googleapis.com/calendar/v3/users/me/calendarList ")
-                        and line.endswith(f" {ws}")
-                        for line in requests_log.read_text().splitlines()[before_crash_lines:]
-                    )
-                    for ws in names[:2]
-                ),
-                15,
-            )
+            in_flight = wait_for(lambda: all(m.exists() for m in arrived_files), 15)
+            still_outstanding = in_flight and all(not fut.done() for _, fut in busy)
             controller.kill()
-            controller.wait()
-            crash_outcomes_ok = in_flight
+            controller.wait(30)
+            hold_flag.unlink(missing_ok=True)
+            crash_outcomes_ok = still_outstanding
             for ws, fut in busy:
                 try:
                     answer = fut.result(timeout=15)
-                    if f"{ws}@example.test" in answer:
-                        crash_outcomes_ok = False
-                        failures.append({"ws": ws, "tool": "crash_in_flight", "response": "succeeded despite SIGKILL"})
-                except Exception:
-                    pass  # Expected disconnect / EOF when controller is killed mid-call.
-            (google.root / "slow").unlink()
+                    crash_outcomes_ok = False
+                    failures.append({
+                        "ws": ws,
+                        "tool": "crash_in_flight",
+                        "kind": "unexpected_reply",
+                        "response": sanitize(answer),
+                    })
+                except (json.JSONDecodeError, ConnectionResetError, BrokenPipeError, EOFError, OSError):
+                    pass  # Documented client disconnect on SIGKILL of controller.
+                except Exception as exc:
+                    crash_outcomes_ok = False
+                    failures.append({
+                        "ws": ws,
+                        "tool": "crash_in_flight",
+                        "kind": "unexpected_exception",
+                        "response": sanitize(f"{type(exc).__name__}: {exc}"),
+                    })
+            for marker in arrived_files:
+                marker.unlink(missing_ok=True)
             controller = serve()
             checks["a_crash_leaves_no_workers"] = crash_outcomes_ok and workers() == []
             checks["logins_survive_a_crash"] = each(works)

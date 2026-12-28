@@ -226,6 +226,12 @@ impl Worker {
         let calls = {
             let mut state = self.state.lock().unwrap();
             if state.closed.is_some() {
+                drop(state);
+                if let Some(native) = &self.native {
+                    // Synchronize with any in-flight credential commit before returning,
+                    // even when another caller already transitioned `state.closed`.
+                    native.session.close();
+                }
                 return;
             }
             state.closed = Some(reason);

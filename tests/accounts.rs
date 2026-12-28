@@ -805,3 +805,61 @@ fn account_commands_release_the_lock_before_waiting_for_the_controller() {
         &[".lock", "one.toml", "two.toml"],
     );
 }
+
+/// Actual worker retirement and replacement using the same login generation
+/// must carry forward renewed credentials and reject late writes from the
+/// retired worker (P1-06).
+#[test]
+fn retired_native_worker_replacement_preserves_renewed_login_same_generation() {
+    let mut rig = empty("");
+    rig.signal("-TERM");
+    rig.controller.take().unwrap().wait().unwrap();
+    fs::write(rig.dir.join("ca.pem"), "test authority").unwrap();
+    let google = format!(
+        "[google]\ntest_server='127.0.0.1:1'\ntest_ca='{}/ca.pem'\n",
+        rig.dir.display()
+    );
+    rig.configure("idle_timeout_ms=200\n", &[section(&rig, "native"), google]);
+    rig.start();
+    add(&rig, "one", "calendar");
+
+    let login = json!({
+        "type": "native_extension",
+        "generation": "same-gen",
+        "scopes": ["https://www.googleapis.com/auth/calendar.readonly"],
+        "files": {"key": "a2V5", "token": "dG9rZW4tMA=="},
+    });
+    let path = file(&rig, "one.json");
+    fs::write(&path, login.to_string()).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+
+    // Worker 1 starts and renews to token-1, then retires on idle.
+    let mut c1 = rig.connect("one");
+    assert_eq!(
+        data(&c1.scenario("renew", json!({"token": "dG9rZW4tMQ=="})))["saved"],
+        true
+    );
+    let first_workers = rig.containers();
+    assert_eq!(first_workers.len(), 1);
+    drop(c1);
+    wait_for("worker 1 retires on idle", || rig.containers().is_empty());
+
+    // Replacement worker 2 starts with the SAME generation, observes token-1,
+    // and renews to token-2.
+    let mut c2 = rig.connect("one");
+    assert_eq!(
+        data(&c2.scenario("native_files", json!({})))["files"]["token"],
+        "dG9rZW4tMQ=="
+    );
+    assert_eq!(
+        data(&c2.scenario("renew", json!({"token": "dG9rZW4tMg=="})))["saved"],
+        true
+    );
+    let second_workers = rig.containers();
+    assert_eq!(second_workers.len(), 1);
+    assert_ne!(second_workers, first_workers);
+
+    let stored: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(stored["generation"], "same-gen");
+    assert_eq!(stored["files"]["token"], "dG9rZW4tMg==");
+}

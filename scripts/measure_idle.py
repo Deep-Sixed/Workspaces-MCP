@@ -178,10 +178,11 @@ def main():
     p.add_argument("--cycles", type=int, default=100)
     p.add_argument("--settle", type=int, default=30)
     p.add_argument("--seconds", type=int, default=180)
+    p.add_argument("--instance", help="explicit controller instance name")
     a = p.parse_args()
 
     root = pathlib.Path(tempfile.mkdtemp(prefix="wsmcp-idle-"))
-    instance = f"idle-{os.getpid()}"
+    instance = a.instance or f"idle-{os.getpid()}"
     config = root / "workspaces.toml"
     text = f"instance = '{instance}'\nruntime_dir = '{root}/run'\n"
     text += f"[limits]\nidle_timeout_ms = 100\n[podman]\npath = '{a.podman}'\nruntime = '{a.runtime}'\n"
@@ -215,16 +216,24 @@ def main():
             if controller.poll() is not None or time.monotonic() > deadline:
                 sys.exit("controller did not start:\n" + (root / "log").read_text())
             time.sleep(0.05)
+        import hashlib, re as _re
         size = os.path.getsize(a.binary)
+        exe_sha256 = hashlib.sha256(pathlib.Path(a.binary).read_bytes()).hexdigest()
+        workload = "native-mock-relay" if a.native else ("managed-mock-tls" if a.fake_google else "synthetic-mock")
         report = {
             "commit": a.commit or output_or("unknown", "git", "rev-parse", "HEAD"),
             "uncommitted_changes": None if a.commit else bool(output_or("", "git", "status", "--porcelain")),
             "toolchain": a.toolchain or output_or("unknown", "rustc", "--version"),
             "platform": platform.platform(),
             "podman": a.podman,
+            "runtime": a.runtime,
+            "image": a.image,
+            "workload": workload,
+            "instance": instance,
             "settle_seconds": a.settle,
             "sample_seconds": a.seconds,
             "executable_bytes": size,
+            "executable_sha256": exe_sha256,
             "executable_within_budget": size < LIMITS["size"],
             "cold": sample(controller.pid, a.settle, a.seconds),
         }
@@ -252,11 +261,14 @@ def main():
                 if time.monotonic() > deadline:
                     sys.exit("workers did not retire")
                 time.sleep(0.02)
-        started = (root / "log").read_text().count(" started (")
+        log_text = (root / "log").read_text()
+        start_ms = [int(m) for m in _re.findall(r" started \((\d+) ms\)", log_text)]
+        started = len(start_ms)
         for client in clients:
             client.socket.close()
         report["cycles"] = a.cycles
         report["workers_started"] = started
+        report["worker_start_ms_max"] = max(start_ms) if start_ms else None
         report["provider_connections"] = google.data_requests() if google else 0
         report["cold_call_ms_max"] = round(1000 * max(first_call), 1)
         report["after_cycles"] = sample(controller.pid, a.settle, a.seconds)
