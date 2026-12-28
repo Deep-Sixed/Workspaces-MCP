@@ -135,6 +135,7 @@ pub struct Session {
     files: Mutex<Files>,
     purpose: Purpose,
     began: (Instant, SystemTime),
+    closed: std::sync::atomic::AtomicBool,
 }
 
 enum Purpose {
@@ -157,6 +158,7 @@ impl Session {
             files: Mutex::new(login.files),
             purpose: Purpose::Serve { path, lock },
             began: (Instant::now(), SystemTime::now()),
+            closed: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -175,7 +177,14 @@ impl Session {
                 address: Mutex::new(Some(address)),
             },
             began: (Instant::now(), SystemTime::now()),
+            closed: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    /// Prevent any in-flight or late renewal from writing after the worker is
+    /// closed or retired.
+    pub fn close(&self) {
+        self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Whether the computer slept while this worker ran. The guest's clock stood
@@ -224,11 +233,17 @@ impl Session {
             return Ok(());
         };
         let store = || {
+            if self.closed.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err("the worker was retired".into());
+            }
             if !path.try_exists().map_err(|e| e.to_string())? {
                 return Err("the workspace login was removed".into());
             }
             before_lock();
             let _lock = private::lock(lock)?;
+            if self.closed.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err("the worker was retired".into());
+            }
             let mut login = Login::load(path)?;
             if login.generation != self.generation {
                 return Err("the workspace signed in again".into());
@@ -476,6 +491,81 @@ mod tests {
         assert!(
             leftovers.is_empty(),
             "renewal unblocked after removal left account files: {leftovers:?}"
+        );
+    }
+
+    #[test]
+    fn retired_worker_blocked_renewal_cannot_overwrite_replacement_worker_credentials() {
+        let dir = std::env::temp_dir().join(format!(
+            "wsmcp-retired-save-{}",
+            crate::worker::random_hex(12).unwrap()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("extra.json");
+        let shared_lock = dir.join(".lock");
+        let login = Login::new(
+            "gen-1".into(),
+            set(&["https://www.googleapis.com/auth/calendar.readonly"]),
+            Files {
+                key: Some("a2V5".into()),
+                token: Some("aW5pdA==".into()),
+            },
+        );
+        {
+            let _lock = private::lock(&shared_lock).unwrap();
+            login.write(&path).unwrap();
+        }
+
+        // Worker 1 starts a credential renewal and blocks before acquiring the lock.
+        let worker1 = std::sync::Arc::new(Session::serve(login, path.clone(), shared_lock.clone()));
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let w1 = worker1.clone();
+        let stale_writer = std::thread::spawn(move || {
+            w1.save_with_hook(
+                Save {
+                    name: FileName::Token,
+                    data: Some("c3RhbGUtZnJvbS13MQ==".into()),
+                },
+                move || {
+                    entered_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                },
+            )
+        });
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("worker 1 did not reach lock boundary");
+
+        // Worker 1 is retired (`Worker::close` closes its session) and a
+        // replacement worker starts with the same login generation and persists
+        // a newer renewed token.
+        worker1.close();
+        let worker2 = Session::serve(
+            Login::load(&path).unwrap(),
+            path.clone(),
+            shared_lock.clone(),
+        );
+        worker2
+            .save(Save {
+                name: FileName::Token,
+                data: Some("bmV3ZXItZnJvbS13Mg==".into()),
+            })
+            .unwrap();
+
+        // Release worker 1's blocked writer: it must not clobber worker 2's token.
+        release_tx.send(()).unwrap();
+        let stale_result = stale_writer.join().unwrap();
+        let stored = Login::load(&path).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            stale_result.is_err(),
+            "retired worker 1 save unexpectedly succeeded"
+        );
+        assert_eq!(
+            stored.files.token.as_deref(),
+            Some("bmV3ZXItZnJvbS13Mg=="),
+            "retired worker 1 overwrote replacement worker 2's newer credentials"
         );
     }
 }

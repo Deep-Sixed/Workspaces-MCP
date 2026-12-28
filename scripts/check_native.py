@@ -168,13 +168,20 @@ def main():
         else:
             cases.append(("gmail_search", {"query": "is:unread"}, "unknown or unauthorized tool"))
         with ThreadPoolExecutor(4) as calls:
-            texts = list(calls.map(lambda c: call(ws, c[0], **c[1]), cases))
-        others = [n for n in names if n != ws]
+            futures = [calls.submit(call, ws, c[0], **c[1]) for c in cases]
+            texts = []
+            for c, fut in zip(cases, futures):
+                try:
+                    texts.append(fut.result())
+                except Exception as exc:
+                    texts.append(f"exception: {exc}")
+        others = [n for n in services if n != ws]
         ok = True
         for c, t in zip(cases, texts):
-            if c[2] not in t or any(o in t for o in others):
+            leaked = [o for o in others if re.search(rf"(?<![A-Za-z0-9_-]){re.escape(o)}(?![A-Za-z0-9_-])", t)]
+            if c[2] not in t or leaked:
                 ok = False
-                failures.append({"ws": ws, "tool": c[0], "response": sanitize(t)})
+                failures.append({"ws": ws, "tool": c[0], "response": sanitize(t), "leaked": leaked})
         return ok
 
     def renewals(ws):
@@ -203,7 +210,15 @@ def main():
     try:
         with ThreadPoolExecutor(a.accounts) as pool:
             def each(run, among=names):
-                return all(pool.map(run, among))
+                futures = [(ws, pool.submit(run, ws)) for ws in among]
+                results = []
+                for ws, fut in futures:
+                    try:
+                        results.append(bool(fut.result()))
+                    except Exception as exc:
+                        failures.append({"ws": ws, "tool": run.__name__, "response": sanitize(f"exception: {exc}")})
+                        results.append(False)
+                return all(results)
 
             # Renewed tokens are soon due again.
             (google.root / "short").touch()
@@ -237,13 +252,13 @@ def main():
 
             checks["sign_in_tools_are_not_offered"] = "unknown or unauthorized tool" in call(first, "auth_refreshToken")
             command("set", second, "--enabled", "no")
-            checks["a_disabled_workspace_stops_alone"] = (
+            disabled_ok = (
                 wait_for(lambda: len(workers()) == a.accounts - 1)
                 and "not authorized" in call(second, "calendar_list")
                 and works(first)
             )
             command("set", second, "--enabled", "yes")
-            each(works)
+            checks["a_disabled_workspace_stops_alone"] = disabled_ok and each(works)
 
             # A new account joins and leaves while the others keep their workers.
             before = set(workers())
@@ -273,17 +288,37 @@ def main():
             (google.root / "down").unlink()
             checks["an_outage_keeps_the_login"] = "could not be renewed right now" in outage and works(first)
 
-            # A crash, with calls in progress.
+            # A crash, with calls in progress. Wait until fake_google observes
+            # both in-flight API requests before killing the controller.
+            requests_log = google.root / "requests"
+            before_crash_lines = len(requests_log.read_text().splitlines()) if requests_log.exists() else 0
             (google.root / "slow").touch()
-            busy = [pool.submit(lambda ws=ws: call(ws, "calendar_list")) for ws in names[:2]]
-            time.sleep(0.3)
+            busy = [(ws, pool.submit(call, ws, "calendar_list")) for ws in names[:2]]
+            in_flight = wait_for(
+                lambda: all(
+                    any(
+                        line.startswith("GET www.googleapis.com/calendar/v3/users/me/calendarList ")
+                        and line.endswith(f" {ws}")
+                        for line in requests_log.read_text().splitlines()[before_crash_lines:]
+                    )
+                    for ws in names[:2]
+                ),
+                15,
+            )
             controller.kill()
             controller.wait()
-            for b in busy:
-                b.exception()
+            crash_outcomes_ok = in_flight
+            for ws, fut in busy:
+                try:
+                    answer = fut.result(timeout=15)
+                    if f"{ws}@example.test" in answer:
+                        crash_outcomes_ok = False
+                        failures.append({"ws": ws, "tool": "crash_in_flight", "response": "succeeded despite SIGKILL"})
+                except Exception:
+                    pass  # Expected disconnect / EOF when controller is killed mid-call.
             (google.root / "slow").unlink()
             controller = serve()
-            checks["a_crash_leaves_no_workers"] = workers() == []
+            checks["a_crash_leaves_no_workers"] = crash_outcomes_ok and workers() == []
             checks["logins_survive_a_crash"] = each(works)
 
             # Google refuses one account from now on.
@@ -342,7 +377,7 @@ def main():
     if failures:
         report["failures"] = failures
     print(json.dumps(report, indent=2))
-    sys.exit(0 if all(checks.values()) else "some checks failed:\n" + log.read_text())
+    sys.exit(0 if all(checks.values()) and not failures else "some checks failed:\n" + log.read_text())
 
 
 if __name__ == "__main__":

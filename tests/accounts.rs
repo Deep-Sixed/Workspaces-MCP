@@ -375,11 +375,23 @@ fn removing_an_account_deletes_its_login() {
     );
     good(&rig, &["set", "one", "--services", "calendar"]);
     // A worker that is about to save a renewed login must not bring it back.
-    one.begin_scenario("renew", json!({"token": "late", "ms": 1000}));
-    std::thread::sleep(Duration::from_millis(200));
+    let kept: Vec<_> = rig
+        .containers()
+        .into_iter()
+        .filter(|name| name.contains("-two-"))
+        .collect();
+    assert_eq!(kept.len(), 1);
+    let started = rig.dir.join("renew-one-started");
+    let gate = rig.dir.join("renew-one-gate");
+    one.begin_scenario(
+        "renew",
+        json!({"token": "late", "started": started, "gate": gate}),
+    );
+    wait_for("one entered renew scenario", || started.exists());
     assert!(good(&rig, &["remove", "one"]).contains("at Google too"));
+    fs::write(&gate, "go").unwrap();
     assert!(one.read()["error"].is_object());
-    std::thread::sleep(Duration::from_millis(1200));
+    wait_for("only two's worker remains", || rig.containers() == kept);
     let mut left: Vec<_> = fs::read_dir(rig.dir.join("accounts"))
         .unwrap()
         .map(|e| e.unwrap().file_name().into_string().unwrap())
@@ -685,9 +697,15 @@ fn native_login_renewal_and_removal_leave_no_per_account_lock_files() {
 
     // Trigger an overlapping renewal while removing `one`; `two` keeps its worker
     // and no `one.*` file (including `one.json.lock`) can remain.
-    one.begin_scenario("renew", json!({"token": "renew-late", "ms": 300}));
-    std::thread::sleep(Duration::from_millis(50));
+    let started = rig.dir.join("renew-lock-started");
+    let gate = rig.dir.join("renew-lock-gate");
+    one.begin_scenario(
+        "renew",
+        json!({"token": "renew-late", "started": started, "gate": gate}),
+    );
+    wait_for("one entered renew scenario", || started.exists());
     good(&rig, &["remove", "one"]);
+    fs::write(&gate, "go").unwrap();
     assert!(one.read()["error"].is_object());
     wait_for("only two's worker remains", || rig.containers() == kept);
     assert_eq!(entries(), [".lock", "two.json", "two.toml"]);

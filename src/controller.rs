@@ -50,6 +50,8 @@ pub struct Controller {
     /// Serializes disk reads with slot updates in `reload` and `bind` so a
     /// stale snapshot can never overwrite newer account state.
     reloading: Mutex<()>,
+    #[cfg(test)]
+    reloading_waiters: std::sync::atomic::AtomicUsize,
     state: Mutex<State>,
     changed: Condvar,
 }
@@ -199,6 +201,8 @@ impl Controller {
             config,
             config_path,
             reloading: Mutex::new(()),
+            #[cfg(test)]
+            reloading_waiters: std::sync::atomic::AtomicUsize::new(0),
             state: Mutex::new(State {
                 slots: BTreeMap::new(),
                 next_slot: 0,
@@ -212,6 +216,20 @@ impl Controller {
         let c = controller.clone();
         std::thread::spawn(move || c.supervise());
         controller
+    }
+
+    fn lock_reloading(&self) -> std::sync::MutexGuard<'_, ()> {
+        #[cfg(test)]
+        {
+            self.reloading_waiters.fetch_add(1, Ordering::SeqCst);
+            let guard = self.reloading.lock().unwrap();
+            self.reloading_waiters.fetch_sub(1, Ordering::SeqCst);
+            guard
+        }
+        #[cfg(not(test))]
+        {
+            self.reloading.lock().unwrap()
+        }
     }
 
     pub fn wake(&self) {
@@ -241,7 +259,7 @@ impl Controller {
 
     /// Find or make the slot of a workspace. It need not be enabled yet.
     pub fn bind(&self, id: &str) -> Result<u64, CallError> {
-        let _reload = self.reloading.lock().unwrap();
+        let _reload = self.lock_reloading();
         let record = self.lookup(id)?;
         self.bind_record(record).map_err(|e| {
             crate::log(&format!("workspace {id} is unusable: {e}"));
@@ -809,7 +827,7 @@ impl Controller {
     }
 
     fn reload_with_hook(&self, after_read: impl FnOnce()) -> Vec<String> {
-        let _reload = self.reloading.lock().unwrap();
+        let _reload = self.lock_reloading();
         let mut problems = Vec::new();
         let loaded = self.policy().and_then(|config| config.all());
         after_read();
@@ -982,6 +1000,7 @@ mod tests {
             config,
             config_path: config_path.clone(),
             reloading: Mutex::new(()),
+            reloading_waiters: std::sync::atomic::AtomicUsize::new(0),
             state: Mutex::new(State {
                 slots: BTreeMap::new(),
                 next_slot: 0,
@@ -1026,6 +1045,14 @@ mod tests {
             problems
         });
         ready.wait();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while controller.reloading_waiters.load(Ordering::SeqCst) < 1 {
+            assert!(
+                Instant::now() < deadline,
+                "competing reload did not reach mutex-acquisition boundary"
+            );
+            std::thread::yield_now();
+        }
         assert!(
             done_rx.try_recv().is_err(),
             "newer reload completed while stale reload still held the lock"
@@ -1077,6 +1104,7 @@ mod tests {
             config,
             config_path: config_path.clone(),
             reloading: Mutex::new(()),
+            reloading_waiters: std::sync::atomic::AtomicUsize::new(0),
             state: Mutex::new(State {
                 slots: BTreeMap::new(),
                 next_slot: 0,
@@ -1122,6 +1150,14 @@ mod tests {
             slot
         });
         ready.wait();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while controller.reloading_waiters.load(Ordering::SeqCst) < 1 {
+            assert!(
+                Instant::now() < deadline,
+                "competing bind did not reach mutex-acquisition boundary"
+            );
+            std::thread::yield_now();
+        }
         assert!(
             done_rx.try_recv().is_err(),
             "bind completed while stale reload still held the lock"

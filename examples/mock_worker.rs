@@ -133,7 +133,19 @@ impl Guest {
             }
             "native_files" => json!({"files": self.native.lock().unwrap()["files"]}),
             "renew" => {
-                std::thread::sleep(Duration::from_millis(args["ms"].as_u64().unwrap_or(0)));
+                if let Some(started) = args["started"].as_str() {
+                    let _ = std::fs::write(started, "started");
+                }
+                if let Some(gate) = args["gate"].as_str() {
+                    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+                    while !std::path::Path::new(gate).exists()
+                        && std::time::Instant::now() < deadline
+                    {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                } else {
+                    std::thread::sleep(Duration::from_millis(args["ms"].as_u64().unwrap_or(0)));
+                }
                 self.save("token", args["token"].clone());
                 json!({"saved": true})
             }

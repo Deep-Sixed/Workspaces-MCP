@@ -236,6 +236,7 @@ impl Worker {
             let _ = call.events.send(Event::Gone(reason));
         }
         if let Some(native) = &self.native {
+            native.session.close();
             native.relay.close_all(reason);
         }
         controller.wake();
