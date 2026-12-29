@@ -148,16 +148,34 @@ WORKER_REGISTRY="$EVIDENCE_DIR/worker-registry.jsonl"
 PODMAN_EVENTS="$EVIDENCE_DIR/podman-events.jsonl"
 EVENTS_PID_FILE="$EVIDENCE_DIR/events-pid.txt"
 EXECUTION_ORDER="$EVIDENCE_DIR/execution-order.jsonl"
-: >"$OWNED_INSTANCES"
-: >"$AUX_INSTANCES"
-: >"$OWNED_CONTAINERS"
-: >"$ACTIVE_PROCS"
-: >"$WORKER_REGISTRY"
-: >"$PODMAN_EVENTS"
-: >"$EVENTS_PID_FILE"
-: >"$EXECUTION_ORDER"
-
 VALIDATOR_BIN="$INVOKED_VALIDATOR"
+write_ev_file() {
+  local name="$1"
+  python3 "$VALIDATOR_BIN" write-ev "$EVIDENCE_DIR" "$name"
+}
+
+append_ev_line() {
+  local name="$1"
+  local line="$2"
+  local mode="${3:-}"
+  if [ "$mode" = "--unique" ]; then
+    python3 "$VALIDATOR_BIN" append-ev --unique "$EVIDENCE_DIR" "$name" "$line"
+  else
+    python3 "$VALIDATOR_BIN" append-ev "$EVIDENCE_DIR" "$name" "$line"
+  fi
+}
+
+for _ev_init_file in \
+  owned-instances.txt \
+  auxiliary-instances.txt \
+  owned-containers.txt \
+  active-procs.jsonl \
+  worker-registry.jsonl \
+  podman-events.jsonl \
+  events-pid.txt \
+  execution-order.jsonl; do
+  write_ev_file "$_ev_init_file" </dev/null
+done
 verify_evidence_dir
 EVENTS_PID=""
 OBSERVER_STOP_ATTEMPTED=0
@@ -165,26 +183,21 @@ ORDER_SEQ=0
 CLEANUP_RAN=0
 
 register_instance() {
-  local inst="$1"
-  if ! grep -Fxq "$inst" "$OWNED_INSTANCES"; then
-    echo "$inst" >>"$OWNED_INSTANCES"
-  fi
+  append_ev_line "owned-instances.txt" "$1" --unique
 }
 
 register_aux_instance() {
-  local inst="$1"
-  if ! grep -Fxq "$inst" "$AUX_INSTANCES"; then
-    echo "$inst" >>"$AUX_INSTANCES"
-  fi
+  append_ev_line "auxiliary-instances.txt" "$1" --unique
 }
 
 record_order() {
   local gate="$1"
   local rc="$2"
   ORDER_SEQ=$((ORDER_SEQ + 1))
-  python3 - "$EXECUTION_ORDER" "$ORDER_SEQ" "$gate" "$rc" <<'PY'
+  local line
+  line="$(python3 - "$ORDER_SEQ" "$gate" "$rc" <<'PY'
 import datetime, json, sys, time
-out, seq, gate, rc = sys.argv[1:]
+seq, gate, rc = sys.argv[1:]
 rec = {
     "seq": int(seq),
     "gate": gate,
@@ -192,23 +205,18 @@ rec = {
     "ts_ns": time.time_ns(),
     "ts_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
 }
-with open(out, "a", encoding="utf-8") as fh:
-    fh.write(json.dumps(rec) + "\n")
+print(json.dumps(rec))
 PY
+)"
+  append_ev_line "execution-order.jsonl" "$line"
 }
 
-# Bounded inventory capture; NEVER treats podman failure as an empty inventory (P1-05).
+# Bounded strict-JSON inventory capture anchored to EVIDENCE_DIR; NEVER treats podman failure as empty (P1-05/S2/S4).
 capture_inventory() {
-  local out_file="$1"
-  local err_file="${out_file}.stderr.log"
-  local rc=0
-  timeout --signal=TERM --kill-after=10 30 "$REAL_PODMAN" ps --all --no-trunc \
-    --format '{{.ID}} {{.Names}} {{.Labels}}' >"$out_file" 2>"$err_file" || rc=$?
-  if [ "$rc" -ne 0 ]; then
-    echo "UNAVAILABLE (podman ps exit=$rc)" >"$out_file"
-    return 1
-  fi
-  return 0
+  local out_arg="$1"
+  local out_name
+  out_name="$(basename "$out_arg")"
+  python3 "$VALIDATOR_BIN" capture-inventory "$EVIDENCE_DIR" "$REAL_PODMAN" "$out_name"
 }
 
 ensure_cleanup_deadline_mono() {
@@ -231,18 +239,29 @@ stop_observer_bounded() {
   local stop_rc=0
   local confirmed="false"
   local reaped=0
-  local stop_limit="15"
+  local term_limit="13.0"
+  local kill_after="2.0"
   local poll_limit="2.0"
   if [ -n "${WSMCP_CLEANUP_DEADLINE_MONO:-}" ]; then
-    local rem_sec
-    rem_sec="$(python3 -c 'import os, time; rem = float(os.environ["WSMCP_CLEANUP_DEADLINE_MONO"]) - time.monotonic(); print(f"{rem:.3f}")' 2>/dev/null || echo "0")"
-    stop_limit="$(python3 -c 'import sys; r = float(sys.argv[1]); print(f"{max(0.2, min(15.0, r)):.3f}" if r > 0 else "0")' "$rem_sec" 2>/dev/null || echo "0")"
+    local limits
+    limits="$(python3 -c 'import os, time
+rem = float(os.environ["WSMCP_CLEANUP_DEADLINE_MONO"]) - time.monotonic()
+if rem <= 0.05:
+    print("0 0")
+else:
+    budget = min(15.0, rem)
+    ka = min(1.0, budget * 0.25)
+    tl = max(0.05, budget - ka)
+    print(f"{tl:.3f} {ka:.3f}")
+' 2>/dev/null || echo "0 0")"
+    term_limit="${limits%% *}"
+    kill_after="${limits#* }"
   fi
   OBSERVER_STOP_ATTEMPTED=1
-  if [ "$stop_limit" = "0" ]; then
+  if [ "$term_limit" = "0" ]; then
     stop_rc=124
   else
-    timeout --signal=TERM --kill-after=2 "$stop_limit" \
+    timeout --signal=TERM --kill-after="$kill_after" "$term_limit" \
       python3 "$VALIDATOR_BIN" stop-observer "$EVENTS_PID_FILE" "$stop_json" "$RUN_TOKEN" "$EVIDENCE_DIR" || stop_rc=$?
   fi
   if [ -s "$stop_json" ]; then
@@ -289,7 +308,9 @@ PY
   fi
   # Retain events-pid.txt whenever observer termination is not confirmed and reaped.
   if [ "$stop_rc" -eq 0 ] && [ "$confirmed" = "true" ] && [ "$reaped" -eq 1 ]; then
-    : >"$EVENTS_PID_FILE"
+    if ! python3 "$VALIDATOR_BIN" write-ev "$EVIDENCE_DIR" "$(basename "$EVENTS_PID_FILE")" </dev/null; then
+      stop_rc=1
+    fi
   fi
   STOP_OBSERVER_RC="$stop_rc"
   STOP_OBSERVER_EXIT="$obs_rc"
@@ -321,24 +342,30 @@ trap 'exit 143' TERM
 # ---------------------------------------------------------------------------
 # G0: Baseline inventory, storage, detached worktree, pin verification
 # ---------------------------------------------------------------------------
-if ! capture_inventory "$EVIDENCE_DIR/baseline-inventory.txt"; then
+if ! capture_inventory "baseline-inventory.txt"; then
   echo "FAIL: baseline container inventory unavailable" >&2
   exit 1
 fi
 
-df -BG "$EVIDENCE_DIR" >"$EVIDENCE_DIR/g0-storage.txt"
+df -BG "$EVIDENCE_DIR" | write_ev_file "g0-storage.txt"
 AVAIL_KB=$(df -Pk "$EVIDENCE_DIR" | awk 'NR==2 {print $4}')
 if [ "$AVAIL_KB" -lt 2097152 ]; then
-  echo "FAIL: insufficient free space in $EVIDENCE_DIR (${AVAIL_KB} KiB)" | tee "$EVIDENCE_DIR/g0-storage.validation.txt"
+  echo "FAIL: insufficient free space in $EVIDENCE_DIR (${AVAIL_KB} KiB)" | write_ev_file "g0-storage.validation.txt"
+  echo "FAIL: insufficient free space in $EVIDENCE_DIR (${AVAIL_KB} KiB)" >&2
   exit 1
 fi
-echo "PASS: available_kib=$AVAIL_KB" >"$EVIDENCE_DIR/g0-storage.validation.txt"
+echo "PASS: available_kib=$AVAIL_KB" | write_ev_file "g0-storage.validation.txt"
 
 # P1-08: Bounded clean detached worktree creation at exact TARGET_SHA (user tree untouched).
 verify_evidence_dir
-timeout --signal=TERM --kill-after=10 60 \
-  git -C "$REPO_ROOT" worktree add --detach "$WORKTREE" "$TARGET_SHA" \
-  >"$EVIDENCE_DIR/g0-worktree.stdout.log" 2>"$EVIDENCE_DIR/g0-worktree.stderr.log"
+python3 "$VALIDATOR_BIN" run-supervised "$EVIDENCE_DIR" 60 \
+  "g0-worktree.stdout.log" "g0-worktree.stderr.log" "g0-worktree.exitcode" "gate" -- \
+  git -C "$REPO_ROOT" worktree add --detach "$WORKTREE" "$TARGET_SHA"
+WT_RC="$(cat "$EVIDENCE_DIR/g0-worktree.exitcode")"
+if [ "$WT_RC" -ne 0 ]; then
+  echo "FAIL: git worktree add exited $WT_RC" >&2
+  exit "$WT_RC"
+fi
 cd "$WORKTREE"
 ACTUAL_SHA="$(git rev-parse HEAD)"
 if [ "$ACTUAL_SHA" != "$TARGET_SHA" ]; then
@@ -367,17 +394,15 @@ if [ "$WORKTREE_VALIDATOR_SHA256" != "$EXPECTED_VALIDATOR_SHA256" ]; then
   echo "FAIL: worktree qualify_validate.py SHA-256 $WORKTREE_VALIDATOR_SHA256 != expected $EXPECTED_VALIDATOR_SHA256" >&2
   exit 1
 fi
-cp "$WORKTREE/scripts/qualify_validate.py" "$EVIDENCE_DIR/bin/qualify_validate.py"
-chmod 0700 "$EVIDENCE_DIR/bin/qualify_validate.py"
+python3 "$VALIDATOR_BIN" retain-bin "$EVIDENCE_DIR" "$WORKTREE/scripts/qualify_validate.py" "qualify_validate.py"
 VALIDATOR_BIN="$EVIDENCE_DIR/bin/qualify_validate.py"
 
 # Thin podman-trace wrapper delegating to global-option-aware Python tracer (P1-04).
 PODMAN_TRACE="$EVIDENCE_DIR/bin/podman-trace"
-cat >"$PODMAN_TRACE" <<WRAPPER
+python3 "$VALIDATOR_BIN" write-ev --subdir bin --mode 0700 "$EVIDENCE_DIR" "podman-trace" <<WRAPPER
 #!/usr/bin/env bash
 exec python3 "$VALIDATOR_BIN" trace-podman "\$@"
 WRAPPER
-chmod 0700 "$PODMAN_TRACE"
 
 export WSMCP_REAL_PODMAN="$REAL_PODMAN"
 export WSMCP_WORKER_REGISTRY="$WORKER_REGISTRY"
@@ -385,54 +410,44 @@ export WSMCP_OWNED_CONTAINERS="$OWNED_CONTAINERS"
 export WSMCP_ALLOWED_INSTANCES="$OWNED_INSTANCES"
 
 record_args() {
-  local args_file="$1"; shift
-  printf '%q ' "$@" >"$args_file"
-  printf '\n' >>"$args_file"
+  local args_name="$1"; shift
+  local rendered
+  rendered="$(printf '%q ' "$@")"
+  printf '%s\n' "$rendered" | write_ev_file "$(basename "$args_name")"
 }
 
-# P1-05: Never invoke inside `|| rc=$?`; active-proc registration/deregistration
-# failures abort immediately rather than being masked.
+# P1-05/S3: Launch every gate via pidfd-supervised Python helper anchored to EVIDENCE_DIR.
+# Zero numeric kill/wait fallback paths; registration/deregistration failures exit 125.
 run_in_group() {
   local limit_sec="$1"; shift
-  local out="$1"; shift
-  local err="$1"; shift
-  local rc_file="$1"; shift
-  local rc=0
-  setsid timeout --signal=TERM --kill-after=30 "$limit_sec" "$@" >"$out" 2>"$err" &
-  local pid=$!
-  if ! python3 "$VALIDATOR_BIN" active-proc-add "$ACTIVE_PROCS" "$pid" "gate"; then
-    kill -TERM "$pid" 2>/dev/null || true
-    wait "$pid" 2>/dev/null || true
-    echo "FAIL: active-proc-add failed for pid $pid" >&2
-    exit 125
-  fi
-  wait "$pid" || rc=$?
-  if ! python3 "$VALIDATOR_BIN" active-proc-remove "$ACTIVE_PROCS" "$pid"; then
-    echo "FAIL: active-proc-remove failed for pid $pid" >&2
-    exit 125
-  fi
-  echo "$rc" >"$rc_file"
+  local out_name="$1"; shift
+  local err_name="$1"; shift
+  local rc_name="$1"; shift
+  python3 "$VALIDATOR_BIN" run-supervised "$EVIDENCE_DIR" "$limit_sec" \
+    "$(basename "$out_name")" "$(basename "$err_name")" "$(basename "$rc_name")" "gate" -- "$@"
 }
 
 run_cmd() {
   local name="$1"; shift
   local limit_sec="$1"; shift
   verify_evidence_dir
-  local args_file="$EVIDENCE_DIR/${name}.args.txt"
-  local out="$EVIDENCE_DIR/${name}.stdout.log"
-  local err="$EVIDENCE_DIR/${name}.stderr.log"
-  local rc_file="$EVIDENCE_DIR/${name}.exitcode"
-  local val_file="$EVIDENCE_DIR/${name}.validation.txt"
-  record_args "$args_file" "$@"
-  run_in_group "$limit_sec" "$out" "$err" "$rc_file" "$@"
+  local args_name="${name}.args.txt"
+  local out_name="${name}.stdout.log"
+  local err_name="${name}.stderr.log"
+  local rc_name="${name}.exitcode"
+  local val_name="${name}.validation.txt"
+  record_args "$args_name" "$@"
+  run_in_group "$limit_sec" "$out_name" "$err_name" "$rc_name" "$@"
   local rc
-  rc="$(cat "$rc_file")"
+  rc="$(cat "$EVIDENCE_DIR/$rc_name")"
   record_order "$name" "$rc"
   if [ "$rc" -ne 0 ]; then
-    echo "FAIL: command exited with code $rc (timeout=${limit_sec}s)" | tee "$val_file"
+    local msg="FAIL: command exited with code $rc (timeout=${limit_sec}s)"
+    echo "$msg" | write_ev_file "$val_name"
+    echo "$msg"
     exit "$rc"
   fi
-  echo "PASS: command exited 0 (timeout=${limit_sec}s)" >"$val_file"
+  echo "PASS: command exited 0 (timeout=${limit_sec}s)" | write_ev_file "$val_name"
   echo "[$name] PASS exit=0"
 }
 
@@ -455,34 +470,38 @@ run_json_gate() {
     validator_args+=("$1")
     shift
   done
-  local args_file="$EVIDENCE_DIR/${name}.args.txt"
-  local out="$EVIDENCE_DIR/${name}.json"
-  local err="$EVIDENCE_DIR/${name}.stderr.log"
-  local rc_file="$EVIDENCE_DIR/${name}.exitcode"
-  local val_file="$EVIDENCE_DIR/${name}.validation.txt"
-  record_args "$args_file" "$@"
+  local args_name="${name}.args.txt"
+  local out_name="${name}.json"
+  local out="$EVIDENCE_DIR/$out_name"
+  local err_name="${name}.stderr.log"
+  local rc_name="${name}.exitcode"
+  local val_name="${name}.validation.txt"
+  local val_file="$EVIDENCE_DIR/$val_name"
+  record_args "$args_name" "$@"
   export WSMCP_EXPECTED_RUNTIME="krun"
   export WSMCP_EXPECTED_IMAGE="$expected_image"
   export WSMCP_EXPECTED_INSTANCE="$expected_instance"
   export WSMCP_ALLOWED_WORKSPACES="$allowed_workspaces"
   export WSMCP_CURRENT_GATE="$gate_label"
   export WSMCP_CURRENT_REP="$rep_label"
-  run_in_group "$limit_sec" "$out" "$err" "$rc_file" "$@"
+  run_in_group "$limit_sec" "$out_name" "$err_name" "$rc_name" "$@"
   local rc
-  rc="$(cat "$rc_file")"
+  rc="$(cat "$EVIDENCE_DIR/$rc_name")"
   record_order "$name" "$rc"
 
   # P2-05: Validate partial reports even when producer fails, preserving original rc.
   local v_rc=0
   if [ -s "$out" ]; then
-    python3 "$VALIDATOR_BIN" "$validator_mode" "$out" "${validator_args[@]}" >"$val_file" 2>&1 || v_rc=$?
+    local val_text=""
+    val_text="$(python3 "$VALIDATOR_BIN" "$validator_mode" "$out" "${validator_args[@]}" 2>&1)" || v_rc=$?
+    printf '%s\n' "$val_text" | write_ev_file "$val_name"
   else
-    echo "FAIL: producer exited $rc with empty JSON output" >"$val_file"
+    echo "FAIL: producer exited $rc with empty JSON output" | write_ev_file "$val_name"
     v_rc=1
   fi
   cat "$val_file"
 
-  if ! capture_inventory "$EVIDENCE_DIR/${name}.post-inventory.txt"; then
+  if ! capture_inventory "${name}.post-inventory.txt"; then
     echo "FAIL: post-gate inventory unavailable after $name" >&2
     exit 1
   fi
@@ -501,15 +520,23 @@ run_barrier_container() {
   local image_id="$3"
   local prefix="$4"
   local out_cid_var="$5"
-  local create_out="$EVIDENCE_DIR/${prefix}-create.stdout.log"
-  local create_err="$EVIDENCE_DIR/${prefix}-create.stderr.log"
-  timeout --signal=TERM --kill-after=10 30 "$REAL_PODMAN" --runtime=krun create \
+  local create_out_name="${prefix}-create.stdout.log"
+  local create_err_name="${prefix}-create.stderr.log"
+  local create_rc_name="${prefix}-create.exitcode"
+  run_in_group 30 "$create_out_name" "$create_err_name" "$create_rc_name" \
+    "$REAL_PODMAN" --runtime=krun create \
     --name "$name" --network none --group-add=keep-groups \
     --label "io.workspaces-mcp.instance=$inst" \
     --label "io.workspaces-mcp.workspace=probe" \
-    "$image_id" >"$create_out" 2>"$create_err"
+    "$image_id"
+  local create_rc
+  create_rc="$(cat "$EVIDENCE_DIR/$create_rc_name")"
+  if [ "$create_rc" -ne 0 ]; then
+    echo "FAIL: barrier $prefix create exited $create_rc" >&2
+    exit "$create_rc"
+  fi
   local cid
-  cid="$(tr -d '[:space:]' <"$create_out")"
+  cid="$(tr -d '[:space:]' <"$EVIDENCE_DIR/$create_out_name")"
   if ! [[ "$cid" =~ ^[0-9a-f]{64}$ ]]; then
     echo "FAIL: barrier create returned invalid container ID '$cid'" >&2
     exit 1
@@ -546,15 +573,14 @@ PY
     exit 1
   fi
   # Register 3-tuple container ownership ONLY after inspect confirmed ownership.
-  echo "$cid $inst probe" >>"$OWNED_CONTAINERS"
+  append_ev_line "owned-containers.txt" "$cid $inst probe"
   if [ "$prefix" = "g0-probe" ]; then
-    echo "probe_oci_runtime=$rt" >"$EVIDENCE_DIR/g0-probe-runtime.txt"
-    echo "probe_container_id=$cid" >>"$EVIDENCE_DIR/g0-probe-runtime.txt"
+    printf 'probe_oci_runtime=%s\nprobe_container_id=%s\n' "$rt" "$cid" | write_ev_file "g0-probe-runtime.txt"
   fi
-  local run_rc=0
-  timeout --signal=TERM --kill-after=10 60 "$REAL_PODMAN" start --attach "$cid" </dev/null \
-    >"$EVIDENCE_DIR/${prefix}.stdout.log" 2>"$EVIDENCE_DIR/${prefix}.stderr.log" || run_rc=$?
-  echo "$run_rc" >"$EVIDENCE_DIR/${prefix}.exitcode"
+  run_in_group 60 "${prefix}.stdout.log" "${prefix}.stderr.log" "${prefix}.exitcode" \
+    "$REAL_PODMAN" start --attach "$cid" </dev/null
+  local run_rc
+  run_rc="$(cat "$EVIDENCE_DIR/${prefix}.exitcode")"
   if [ "$run_rc" -ne 0 ]; then
     echo "FAIL: barrier $prefix start exited $run_rc" >&2
     exit "$run_rc"
@@ -567,7 +593,7 @@ PY
   fi
   timeout --signal=TERM --kill-after=10 30 "$REAL_PODMAN" rm -f --time=0 "$cid" >/dev/null
   python3 "$VALIDATOR_BIN" wait-event "$PODMAN_EVENTS" "$cid" remove 15 \
-    >"$EVIDENCE_DIR/${prefix}-event.validation.txt"
+    | write_ev_file "${prefix}-event.validation.txt"
   printf -v "$out_cid_var" '%s' "$cid"
 }
 
@@ -578,41 +604,40 @@ if [ -z "$EVENT_LOGGER" ] || [ "$EVENT_LOGGER" = "none" ]; then
   exit 1
 fi
 EVENTS_START_TS="$(date +%s)"
-"$REAL_PODMAN" events --format json --filter type=container --since "$EVENTS_START_TS" \
-  >"$PODMAN_EVENTS" 2>"$EVIDENCE_DIR/podman-events.stderr.log" &
+python3 "$VALIDATOR_BIN" exec-in-ev "$EVIDENCE_DIR" "podman-events.jsonl" "podman-events.stderr.log" -- \
+  "$REAL_PODMAN" events --format json --filter type=container --since "$EVENTS_START_TS" &
 EVENTS_PID=$!
-EVENTS_STARTTIME="$(python3 "$VALIDATOR_BIN" proc-starttime "$EVENTS_PID")"
-echo "$EVENTS_PID $EVENTS_STARTTIME" >"$EVENTS_PID_FILE"
+python3 "$VALIDATOR_BIN" register-observer "$EVIDENCE_DIR" "$EVENTS_PID" "$RUN_TOKEN"
 
 # Functional KVM ioctl check.
-KVM_RC=0
-python3 - <<'PY' >"$EVIDENCE_DIR/g0-kvm.stdout.log" 2>"$EVIDENCE_DIR/g0-kvm.stderr.log" || KVM_RC=$?
-import fcntl, os, sys
+run_in_group 15 "g0-kvm.stdout.log" "g0-kvm.stderr.log" "g0-kvm.exitcode" \
+  python3 -c 'import fcntl, os, sys
 fd = os.open("/dev/kvm", os.O_RDWR)
 try:
-    ver = fcntl.ioctl(fd, 0xAE00)  # KVM_GET_API_VERSION
+    ver = fcntl.ioctl(fd, 0xAE00)
     if ver != 12:
         print(f"FAIL: unexpected KVM API version {ver}", file=sys.stderr)
         sys.exit(1)
     print(f"KVM functional: API version {ver}")
 finally:
     os.close(fd)
-PY
-echo "$KVM_RC" >"$EVIDENCE_DIR/g0-kvm.exitcode"
+'
+KVM_RC="$(cat "$EVIDENCE_DIR/g0-kvm.exitcode")"
 record_order "g0-kvm" "$KVM_RC"
 if [ "$KVM_RC" -ne 0 ]; then
-  echo "FAIL: KVM check exited $KVM_RC" | tee "$EVIDENCE_DIR/g0-kvm.validation.txt"
+  echo "FAIL: KVM check exited $KVM_RC" | write_ev_file "g0-kvm.validation.txt"
+  echo "FAIL: KVM check exited $KVM_RC" >&2
   exit "$KVM_RC"
 fi
-echo "PASS: KVM_GET_API_VERSION=12" >"$EVIDENCE_DIR/g0-kvm.validation.txt"
+echo "PASS: KVM_GET_API_VERSION=12" | write_ev_file "g0-kvm.validation.txt"
 
-command -v krun >"$EVIDENCE_DIR/g0-krun-path.txt"
-ldconfig -p | grep libkrun >"$EVIDENCE_DIR/g0-libkrun.txt"
+command -v krun | write_ev_file "g0-krun-path.txt"
+ldconfig -p | grep libkrun | write_ev_file "g0-libkrun.txt"
 
 # P1-08: Strict JSON provenance collection (fails immediately on any empty/failing command).
 python3 - "$EVIDENCE_DIR/g0-provenance.json" "$RUN_ID" "$ACTUAL_SHA" \
   "$SCRIPT_PATH" "$ACTUAL_SCRIPT_SHA256" "$INVOKED_VALIDATOR" "$ACTUAL_VALIDATOR_SHA256" \
-  "$REAL_PODMAN" "$CARGO_TARGET_DIR" "$EVENT_LOGGER" <<'PY'
+  "$REAL_PODMAN" "$CARGO_TARGET_DIR" "$EVENT_LOGGER" <<'PY' | write_ev_file "g0-provenance.json"
 import hashlib, json, os, pathlib, platform, re, shutil, subprocess, sys
 
 out, run_id, commit, script_path, script_sha, val_path, val_sha, podman, target_dir, event_logger = sys.argv[1:]
@@ -721,7 +746,7 @@ doc = {
         "CARGO_ENCODED_RUSTFLAGS": "<unset>" if "CARGO_ENCODED_RUSTFLAGS" not in os.environ else os.environ["CARGO_ENCODED_RUSTFLAGS"],
     },
 }
-open(out, "w", encoding="utf-8").write(json.dumps(doc, indent=2) + "\n")
+print(json.dumps(doc, indent=2))
 PY
 
 # ---------------------------------------------------------------------------
@@ -741,16 +766,15 @@ run_cmd g1-build 900 cargo build --release --locked --bins --examples
 RELEASE_BIN="$CARGO_TARGET_DIR/release/workspaces-mcp"
 FAKE_GOOGLE_BIN="$CARGO_TARGET_DIR/release/examples/fake_google"
 STRIPPED_BIN="$EVIDENCE_DIR/bin/workspaces-mcp"
-timeout --signal=TERM --kill-after=10 30 strip -o "$STRIPPED_BIN" "$RELEASE_BIN"
-chmod 0700 "$STRIPPED_BIN"
+python3 "$VALIDATOR_BIN" retain-bin --strip "$EVIDENCE_DIR" "$RELEASE_BIN" "workspaces-mcp"
 BIN_BYTES=$(stat -c '%s' "$STRIPPED_BIN")
 BIN_SHA256=$(sha256sum "$RELEASE_BIN" | awk '{print $1}')
 STRIPPED_SHA256=$(sha256sum "$STRIPPED_BIN" | awk '{print $1}')
 
-python3 - "$EVIDENCE_DIR/g1-binary-metadata.json" "$RELEASE_BIN" "$BIN_SHA256" \
-  "$STRIPPED_BIN" "$STRIPPED_SHA256" "$BIN_BYTES" <<'PY'
+python3 - "$RELEASE_BIN" "$BIN_SHA256" \
+  "$STRIPPED_BIN" "$STRIPPED_SHA256" "$BIN_BYTES" <<'PY' | write_ev_file "g1-binary-metadata.json"
 import json, sys
-out, rbin, rsha, sbin, ssha, sbytes = sys.argv[1:]
+rbin, rsha, sbin, ssha, sbytes = sys.argv[1:]
 doc = {
     "build_command": "cargo build --release --locked --bins --examples",
     "release_binary": rbin,
@@ -759,16 +783,17 @@ doc = {
     "stripped_binary_sha256": ssha,
     "stripped_binary_bytes": int(sbytes),
 }
-open(out, "w", encoding="utf-8").write(json.dumps(doc, indent=2) + "\n")
+print(json.dumps(doc, indent=2))
 PY
 
 if [ "$BIN_BYTES" -ge $((10 * 1024 * 1024)) ]; then
   record_order "g1-binary-size" 1
-  echo "FAIL: stripped binary ${BIN_BYTES} bytes >= 10 MiB" | tee "$EVIDENCE_DIR/g1-binary-size.validation.txt"
+  echo "FAIL: stripped binary ${BIN_BYTES} bytes >= 10 MiB" | write_ev_file "g1-binary-size.validation.txt"
+  echo "FAIL: stripped binary ${BIN_BYTES} bytes >= 10 MiB" >&2
   exit 1
 fi
 record_order "g1-binary-size" 0
-echo "PASS: stripped_binary_bytes=${BIN_BYTES} sha256=${STRIPPED_SHA256} (< 10 MiB)" >"$EVIDENCE_DIR/g1-binary-size.validation.txt"
+echo "PASS: stripped_binary_bytes=${BIN_BYTES} sha256=${STRIPPED_SHA256} (< 10 MiB)" | write_ev_file "g1-binary-size.validation.txt"
 
 # ---------------------------------------------------------------------------
 # G2 (README step 1): Static musl mock_worker + retained ELF -h/-d/-l check +
@@ -783,28 +808,31 @@ run_cmd g2-build-mock-worker 600 cargo build --release --locked \
 
 MUSL_MOCK_BIN="$CARGO_TARGET_DIR/x86_64-unknown-linux-musl/release/examples/mock_worker"
 RETAINED_MOCK_BIN="$EVIDENCE_DIR/bin/mock_worker"
-cp "$MUSL_MOCK_BIN" "$RETAINED_MOCK_BIN"
-chmod 0700 "$RETAINED_MOCK_BIN"
+python3 "$VALIDATOR_BIN" retain-bin "$EVIDENCE_DIR" "$MUSL_MOCK_BIN" "mock_worker"
 python3 "$VALIDATOR_BIN" verify-elf "$RETAINED_MOCK_BIN" \
   "$EVIDENCE_DIR/g2-mock-readelf-h.stdout.log" \
   "$EVIDENCE_DIR/g2-mock-readelf-d.stdout.log" \
   "$EVIDENCE_DIR/g2-mock-readelf-l.stdout.log" \
-  "$EVIDENCE_DIR/g2-mock-binary.json"
+  "$EVIDENCE_DIR/g2-mock-binary.json" \
+  "$EVIDENCE_DIR"
 
 mkdir -p "$WORKTREE/target/x86_64-unknown-linux-musl/release/examples"
 cp "$RETAINED_MOCK_BIN" "$WORKTREE/target/x86_64-unknown-linux-musl/release/examples/mock_worker"
 
 MOCK_IMAGE_TAG="localhost/workspaces-mcp-mock:${RUN_ID}"
+MOCK_IID_TMP="$WORKTREE/.mock-image.iid"
 MOCK_IID_FILE="$EVIDENCE_DIR/g2-mock-image.iid"
 run_cmd g2-build-mock-image 300 "$REAL_PODMAN" build --pull=never \
-  --iidfile "$MOCK_IID_FILE" \
+  --iidfile "$MOCK_IID_TMP" \
   --label "io.workspaces-mcp.commit=$ACTUAL_SHA" \
   --label "io.workspaces-mcp.run=$RUN_ID" \
   -t "$MOCK_IMAGE_TAG" -f examples/Containerfile .
+write_ev_file "g2-mock-image.iid" <"$MOCK_IID_TMP"
+rm -f "$MOCK_IID_TMP"
 rm -f "$WORKTREE/target/x86_64-unknown-linux-musl/release/examples/mock_worker"
 
 timeout --signal=TERM --kill-after=10 30 "$REAL_PODMAN" image inspect --format json "$MOCK_IMAGE_TAG" \
-  >"$EVIDENCE_DIR/g2-mock-image-inspect.json"
+  | write_ev_file "g2-mock-image-inspect.json"
 MOCK_IMAGE_ID="$(python3 - "$MOCK_IID_FILE" "$EVIDENCE_DIR/g2-mock-image-inspect.json" "$ACTUAL_SHA" "$RUN_ID" <<'PY'
 import json, pathlib, sys
 iid_raw = pathlib.Path(sys.argv[1]).read_text().strip().lower()
@@ -833,7 +861,7 @@ register_aux_instance "$PROBE_INST"
 PROBE_CID=""
 run_barrier_container "$PROBE_INST" "$PROBE_NAME" "$MOCK_IMAGE_ID" "g0-probe" PROBE_CID
 record_order "g0-probe" 0
-echo "PASS: krun probe OCIRuntime=krun cid=${PROBE_CID} observer_ready=true" >"$EVIDENCE_DIR/g0-probe.validation.txt"
+echo "PASS: krun probe OCIRuntime=krun cid=${PROBE_CID} observer_ready=true" | write_ev_file "g0-probe.validation.txt"
 
 G2_INST="${RUN_ID}-g2"
 register_instance "$G2_INST"
@@ -856,15 +884,18 @@ run_json_gate g3-idle-synthetic 1800 g3 1 "$MOCK_IMAGE_ID" "$G3_INST" "alpha,bet
 # G4 (README step 2): Build Google worker image + Managed Google worker
 # ---------------------------------------------------------------------------
 GOOGLE_IMAGE_TAG="localhost/workspaces-mcp-google:${RUN_ID}"
+GOOGLE_IID_TMP="$WORKTREE/.google-image.iid"
 GOOGLE_IID_FILE="$EVIDENCE_DIR/g4-google-image.iid"
 run_cmd g4-build-google-image 900 "$REAL_PODMAN" build \
-  --iidfile "$GOOGLE_IID_FILE" \
+  --iidfile "$GOOGLE_IID_TMP" \
   --label "io.workspaces-mcp.commit=$ACTUAL_SHA" \
   --label "io.workspaces-mcp.run=$RUN_ID" \
   -t "$GOOGLE_IMAGE_TAG" -f workers/google-workspace/Containerfile .
+write_ev_file "g4-google-image.iid" <"$GOOGLE_IID_TMP"
+rm -f "$GOOGLE_IID_TMP"
 
 timeout --signal=TERM --kill-after=10 30 "$REAL_PODMAN" image inspect --format json "$GOOGLE_IMAGE_TAG" \
-  >"$EVIDENCE_DIR/g4-google-image-inspect.json"
+  | write_ev_file "g4-google-image-inspect.json"
 GOOGLE_IMAGE_ID="$(python3 - "$GOOGLE_IID_FILE" "$EVIDENCE_DIR/g4-google-image-inspect.json" "$ACTUAL_SHA" "$RUN_ID" <<'PY'
 import json, pathlib, sys
 iid_raw = pathlib.Path(sys.argv[1]).read_text().strip().lower()
@@ -886,11 +917,11 @@ if labels.get("io.workspaces-mcp.commit") != want_sha or labels.get("io.workspac
 print(a)
 PY
 )"
-python3 - "$EVIDENCE_DIR/image-provenance.json" \
+python3 - \
   "$MOCK_IMAGE_TAG" "$MOCK_IMAGE_ID" "$ACTUAL_SHA" \
-  "$GOOGLE_IMAGE_TAG" "$GOOGLE_IMAGE_ID" "$ACTUAL_SHA" <<'PY'
+  "$GOOGLE_IMAGE_TAG" "$GOOGLE_IMAGE_ID" "$ACTUAL_SHA" <<'PY' | write_ev_file "image-provenance.json"
 import json, sys
-out, mt, mi, mc, gt, gi, gc = sys.argv[1:]
+mt, mi, mc, gt, gi, gc = sys.argv[1:]
 doc = {
     "mock_image_tag": mt,
     "mock_image_id": mi,
@@ -899,7 +930,7 @@ doc = {
     "google_image_id": gi,
     "google_image_commit": gc,
 }
-open(out, "w", encoding="utf-8").write(json.dumps(doc, indent=2) + "\n")
+print(json.dumps(doc, indent=2))
 PY
 
 G4_INST="${RUN_ID}-g4"
@@ -960,10 +991,10 @@ verify_evidence_dir
 ensure_cleanup_deadline_mono
 stop_observer_bounded "$EVIDENCE_DIR/observer-stop.json" || true
 
-python3 - "$EVIDENCE_DIR/observer-status.json" "$EVIDENCE_DIR/observer-stop.json" \
-  "$EVENT_LOGGER" "$PROBE_CID" "$BARRIER_CID" "$STOP_OBSERVER_EXIT" "$STOP_OBSERVER_RC" <<'PY'
+python3 - "$EVIDENCE_DIR/observer-stop.json" \
+  "$EVENT_LOGGER" "$PROBE_CID" "$BARRIER_CID" "$STOP_OBSERVER_EXIT" "$STOP_OBSERVER_RC" <<'PY' | write_ev_file "observer-status.json"
 import json, sys
-out, stop_path, logger, pcid, bcid, obs_rc_raw, stop_rc_raw = sys.argv[1:]
+stop_path, logger, pcid, bcid, obs_rc_raw, stop_rc_raw = sys.argv[1:]
 stop_doc = json.loads(open(stop_path, encoding="utf-8").read())
 obs_rc = int(obs_rc_raw)
 stop_rc = int(stop_rc_raw)
@@ -1003,7 +1034,7 @@ doc = {
     "observer_exit_code": obs_rc,
     "stop_verification": stop_doc.get("verification"),
 }
-open(out, "w", encoding="utf-8").write(json.dumps(doc, indent=2) + "\n")
+print(json.dumps(doc, indent=2))
 if not ok:
     sys.stderr.write(f"FAIL: observer status check failed: {doc}\n")
     sys.exit(1)
@@ -1012,21 +1043,27 @@ PY
 # ---------------------------------------------------------------------------
 # Gate 36: Write canonical gate expectations & run worker reconciliation
 # ---------------------------------------------------------------------------
-python3 - "$EVIDENCE_DIR/gate-expectations.json" "$VALIDATOR_BIN" "$RUN_ID" \
-  "$MOCK_IMAGE_ID" "$GOOGLE_IMAGE_ID" "$PROBE_CID" "$BARRIER_CID" <<'PY'
+python3 - "$VALIDATOR_BIN" "$RUN_ID" \
+  "$MOCK_IMAGE_ID" "$GOOGLE_IMAGE_ID" "$PROBE_CID" "$BARRIER_CID" <<'PY' | write_ev_file "gate-expectations.json"
 import importlib.util, json, sys
-out, mod_path, run_id, mock_img, google_img, probe_cid, barrier_cid = sys.argv[1:]
+mod_path, run_id, mock_img, google_img, probe_cid, barrier_cid = sys.argv[1:]
 spec = importlib.util.spec_from_file_location("qualify_validate", mod_path)
 mod = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(mod)
 doc = mod.build_canonical_plan(run_id, mock_img, google_img, probe_cid, barrier_cid)
-open(out, "w", encoding="utf-8").write(json.dumps(doc, indent=2) + "\n")
+print(json.dumps(doc, indent=2))
 PY
 
-python3 "$VALIDATOR_BIN" workers \
-  "$WORKER_REGISTRY" "$PODMAN_EVENTS" "$EVIDENCE_DIR/gate-expectations.json" "$EVIDENCE_DIR" \
-  >"$EVIDENCE_DIR/worker-runtime-reconciliation.validation.txt" 2>&1
-cat "$EVIDENCE_DIR/worker-runtime-reconciliation.validation.txt"
+W_REC_OUT=""
+W_REC_RC=0
+W_REC_OUT="$(python3 "$VALIDATOR_BIN" workers \
+  "$WORKER_REGISTRY" "$PODMAN_EVENTS" "$EVIDENCE_DIR/gate-expectations.json" "$EVIDENCE_DIR" 2>&1)" || W_REC_RC=$?
+printf '%s\n' "$W_REC_OUT" | write_ev_file "worker-runtime-reconciliation.validation.txt"
+printf '%s\n' "$W_REC_OUT"
+if [ "$W_REC_RC" -ne 0 ]; then
+  record_order "worker-runtime-reconciliation" "$W_REC_RC"
+  exit "$W_REC_RC"
+fi
 record_order "worker-runtime-reconciliation" 0
 
 # ---------------------------------------------------------------------------
@@ -1034,19 +1071,25 @@ record_order "worker-runtime-reconciliation" 0
 # ---------------------------------------------------------------------------
 CLEANUP_RAN=1
 if ! run_owned_cleanup; then
-  echo "FAIL: post-run cleanup verification failed. See $EVIDENCE_DIR/cleanup-status.json" \
-    | tee "$EVIDENCE_DIR/cleanup-verification.validation.txt" >&2
+  CL_MSG="FAIL: post-run cleanup verification failed. See $EVIDENCE_DIR/cleanup-status.json"
+  echo "$CL_MSG" | write_ev_file "cleanup-verification.validation.txt"
+  echo "$CL_MSG" >&2
   record_order "cleanup-verification" 1
   exit 1
 fi
 echo "PASS: cleanup verified (zero owned pids, zero owned containers, scratch & worktree removed)" \
-  >"$EVIDENCE_DIR/cleanup-verification.validation.txt"
+  | write_ev_file "cleanup-verification.validation.txt"
 record_order "cleanup-verification" 0
 
 verify_evidence_dir
-python3 "$VALIDATOR_BIN" manifest "$EVIDENCE_DIR" \
-  "$ACTUAL_SHA" "$EXPECTED_SCRIPT_SHA256" "$EXPECTED_VALIDATOR_SHA256" \
-  >"$EVIDENCE_DIR/manifest-reconciliation.validation.txt" 2>&1
-cat "$EVIDENCE_DIR/manifest-reconciliation.validation.txt"
+M_REC_OUT=""
+M_REC_RC=0
+M_REC_OUT="$(python3 "$VALIDATOR_BIN" manifest "$EVIDENCE_DIR" \
+  "$ACTUAL_SHA" "$EXPECTED_SCRIPT_SHA256" "$EXPECTED_VALIDATOR_SHA256" 2>&1)" || M_REC_RC=$?
+printf '%s\n' "$M_REC_OUT" | write_ev_file "manifest-reconciliation.validation.txt"
+printf '%s\n' "$M_REC_OUT"
+if [ "$M_REC_RC" -ne 0 ]; then
+  exit "$M_REC_RC"
+fi
 
 echo "FINAL_STATUS=PASS evidence_dir=$EVIDENCE_DIR run_id=$RUN_ID commit=$ACTUAL_SHA"

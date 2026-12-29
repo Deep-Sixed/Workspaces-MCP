@@ -178,7 +178,6 @@ MIN_MEMORY_TOTAL_BYTES = 256 * 1024 * 1024
 
 RFC3339_UTC_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?Z$")
 RUSTC_VER_RE = re.compile(r"\brustc\s+\d+\.\d+(?:\.\d+)?")
-INVENTORY_LINE_RE = re.compile(r"^([0-9a-f]{64})\s+(\S+)(?:\s+.*)?$")
 
 
 def utc_now():
@@ -337,15 +336,84 @@ DIR_OPEN_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_C
 _CLOEXEC = getattr(os, "O_CLOEXEC", 0)
 
 
-def _inventory_line_matches_instance(line_text, inst):
-    """Match exact instance label in both Go-map (':') and key=value ('=') formats."""
-    return (
-        re.search(
-            rf"io\.workspaces-mcp\.instance[=:]{re.escape(inst)}(?=$|[\s,\]])",
-            line_text,
+def _reject_nonfinite(token):
+    raise ValueError(f"non-finite JSON constant: {token!r}")
+
+
+def parse_inventory_strict(text, label):
+    """Strictly parse `podman ps --all --no-trunc --format json` output."""
+    if text is None:
+        return 2, f"PARTIAL: missing {label}", None
+    stripped = text.strip()
+    if stripped.startswith("UNAVAILABLE"):
+        return 1, f"FAIL: {label} unavailable: {stripped}", None
+    if not stripped:
+        return 1, f"FAIL: truncated or empty {label} (expected JSON array)", None
+    try:
+        data = json.loads(text, parse_constant=_reject_nonfinite)
+    except Exception as exc:
+        return 1, f"FAIL: malformed or truncated {label}: {exc}", None
+    if not isinstance(data, list):
+        return 1, f"FAIL: {label} must be a JSON array, got {type(data).__name__}", None
+    records = []
+    for idx, item in enumerate(data):
+        if not isinstance(item, dict):
+            return 1, f"FAIL: {label}[{idx}] must be a JSON object", None
+        cid = item.get("Id")
+        if not is_hex(cid, 64):
+            return 1, f"FAIL: {label}[{idx}] missing valid 64-hex Id: {cid!r}", None
+        if "Names" not in item:
+            return 1, f"FAIL: {label}[{idx}] missing required Names field", None
+        raw_names = item["Names"]
+        if isinstance(raw_names, str):
+            if not raw_names or any(ch.isspace() for ch in raw_names):
+                return 1, f"FAIL: {label}[{idx}] invalid Names string: {raw_names!r}", None
+            names = [raw_names]
+        elif isinstance(raw_names, list) and raw_names:
+            names = []
+            for nm in raw_names:
+                if not isinstance(nm, str) or not nm or any(ch.isspace() for ch in nm):
+                    return 1, f"FAIL: {label}[{idx}] invalid Names entry: {nm!r}", None
+                names.append(nm)
+        else:
+            return 1, f"FAIL: {label}[{idx}] invalid Names field: {raw_names!r}", None
+        if "Labels" not in item:
+            return 1, f"FAIL: {label}[{idx}] missing required Labels field", None
+        raw_labels = item["Labels"]
+        if raw_labels is None:
+            labels = {}
+        elif isinstance(raw_labels, dict):
+            labels = {}
+            for k, v in raw_labels.items():
+                if not isinstance(k, str) or not k or not isinstance(v, str):
+                    return 1, f"FAIL: {label}[{idx}] invalid Labels entry: {k!r}={v!r}", None
+                labels[k] = v
+        else:
+            return 1, f"FAIL: {label}[{idx}] Labels must be object or null, got {type(raw_labels).__name__}", None
+        records.append({"id": cid, "names": names, "labels": labels})
+    return 0, "", records
+
+
+def reconcile_inventory_strict(text, label, forbidden_instances=None, forbidden_cids=None):
+    """Validate structured inventory and report any matched forbidden container IDs or instances."""
+    rc, msg, records = parse_inventory_strict(text, label)
+    if rc != 0:
+        return rc, msg, None
+    matched_cids = set()
+    for rec in records:
+        cid = rec["id"]
+        inst = rec["labels"].get("io.workspaces-mcp.instance")
+        if forbidden_cids and cid in forbidden_cids:
+            matched_cids.add(cid)
+        elif forbidden_instances and isinstance(inst, str) and inst in forbidden_instances:
+            matched_cids.add(cid)
+    if matched_cids:
+        return (
+            1,
+            f"FAIL: {label} still lists run-owned container IDs: {sorted(matched_cids)}",
+            matched_cids,
         )
-        is not None
-    )
+    return 0, "", set()
 
 
 def _validate_single_entry_name(name):
@@ -450,6 +518,7 @@ def write_file_at(dir_fd, name, text, mode=0o600, expected_canonical_path=None):
             tmp_fd = None
             fh.write(text)
             fh.flush()
+            os.fchmod(fh.fileno(), mode)
             os.fsync(fh.fileno())
         if expected_canonical_path is not None:
             actual = os.readlink(f"/proc/self/fd/{dir_fd}")
@@ -1070,16 +1139,27 @@ def ancestor_pids(seed_pids):
     return skip
 
 
-def _rewrite_active_procs(path, transform):
-    lock_path = f"{path}.lock"
-    tmp_path = f"{path}.tmp.{os.getpid()}"
-    cloexec = getattr(os, "O_CLOEXEC", 0)
-    lock_fd = os.open(lock_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | cloexec, 0o600)
-    with os.fdopen(lock_fd, "a", encoding="utf-8") as lock_fh:
-        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+def _rewrite_active_procs_at(ev_fd, transform, expected_canonical_path=None):
+    lock_name = "active-procs.jsonl.lock"
+    name = "active-procs.jsonl"
+    if expected_canonical_path is not None:
+        actual = os.readlink(f"/proc/self/fd/{ev_fd}")
+        if actual != expected_canonical_path:
+            raise OSError(errno.ESTALE, f"evidence dir moved: {actual!r} != {expected_canonical_path!r}")
+    lock_fd = os.open(
+        lock_name,
+        os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | _CLOEXEC,
+        0o600,
+        dir_fd=ev_fd,
+    )
+    try:
+        lst = os.fstat(lock_fd)
+        if not stat.S_ISREG(lst.st_mode):
+            raise OSError(errno.EINVAL, "active-procs lock file is not regular")
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
         try:
             items = []
-            text = _read_text_nofollow_path(path)
+            text = read_text_at(ev_fd, name)
             if text:
                 for line in text.splitlines():
                     if not line.strip():
@@ -1091,20 +1171,501 @@ def _rewrite_active_procs(path, transform):
                     except Exception:
                         continue
             updated = transform(items)
-            tmp_fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | cloexec, 0o600)
-            with os.fdopen(tmp_fd, "w", encoding="utf-8") as out_fh:
-                for item in updated:
-                    out_fh.write(json.dumps(item) + "\n")
-                out_fh.flush()
-                os.fsync(out_fh.fileno())
-            os.replace(tmp_path, path)
+            payload = "".join(json.dumps(item) + "\n" for item in updated)
+            write_file_at(ev_fd, name, payload, expected_canonical_path=expected_canonical_path)
         finally:
-            if os.path.lexists(tmp_path):
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+    finally:
+        os.close(lock_fd)
+
+
+def _pidfd_dead(pidfd, pid, expected_start, my_uid):
+    return _pidfd_state(pidfd, pid, expected_start, my_uid) == "dead"
+
+
+def _terminate_via_pidfd(pidfd, proc, expected_start, overall_dl):
+    """Terminate a child strictly via pidfd within overall_dl; never numeric kill or unbounded wait."""
+    my_uid = os.getuid()
+    now = time.monotonic()
+    rem_total = max(0.0, overall_dl - now)
+    if _pidfd_state(pidfd, proc.pid, expected_start, my_uid) == "dead":
+        try:
+            proc.wait(timeout=0)
+        except subprocess.TimeoutExpired:
+            pass
+        return True
+    if rem_total <= 0:
+        return False
+    term_grace = min(3.0, rem_total * 0.5)
+    try:
+        signal.pidfd_send_signal(pidfd, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    except OSError:
+        return False
+    term_dl = min(overall_dl, time.monotonic() + term_grace)
+    while time.monotonic() < term_dl:
+        if _pidfd_dead(pidfd, proc.pid, expected_start, my_uid):
+            try:
+                proc.wait(timeout=0)
+            except subprocess.TimeoutExpired:
+                pass
+            return True
+        slice_sec = min(0.05, max(0.0, term_dl - time.monotonic()))
+        if slice_sec > 0:
+            try:
+                r, _, _ = select.select([pidfd], [], [], slice_sec)
+                if r:
+                    break
+            except OSError:
+                break
+    state_after = _pidfd_state(pidfd, proc.pid, expected_start, my_uid)
+    if state_after == "alive" and time.monotonic() < overall_dl:
+        try:
+            signal.pidfd_send_signal(pidfd, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        except OSError:
+            return False
+    while time.monotonic() < overall_dl:
+        if _pidfd_dead(pidfd, proc.pid, expected_start, my_uid):
+            break
+        slice_sec = min(0.05, max(0.0, overall_dl - time.monotonic()))
+        if slice_sec > 0:
+            try:
+                r, _, _ = select.select([pidfd], [], [], slice_sec)
+                if r:
+                    break
+            except OSError:
+                break
+    if _pidfd_dead(pidfd, proc.pid, expected_start, my_uid):
+        try:
+            proc.wait(timeout=0)
+        except subprocess.TimeoutExpired:
+            pass
+        return True
+    return False
+
+
+def cmd_write_ev(evidence_dir, name, subdir=None, mode=0o600):
+    if subdir is not None and subdir != "bin":
+        sys.stderr.write(f"FAIL: unsupported write-ev subdir {subdir!r}\n")
+        return 1
+    ev_fd, ident, err = open_verified_evidence_dir(evidence_dir, verify_subdirs=(subdir is not None))
+    if err:
+        sys.stderr.write(f"FAIL: {err}\n")
+        return 1
+    sub_fd = None
+    try:
+        _validate_single_entry_name(name)
+        canonical_ev = ident["canonical_path"]
+        target_fd = ev_fd
+        expected_path = canonical_ev
+        if subdir is not None:
+            sub_meta = (ident.get("subdirs") or {}).get(subdir)
+            if not isinstance(sub_meta, dict):
+                sys.stderr.write(f"FAIL: evidence-identity.json missing {subdir} metadata\n")
+                return 1
+            sub_fd = os.open(subdir, DIR_OPEN_FLAGS, dir_fd=ev_fd)
+            sst = os.fstat(sub_fd)
+            if sst.st_dev != sub_meta.get("dev") or sst.st_ino != sub_meta.get("ino"):
+                sys.stderr.write(f"FAIL: evidence {subdir} dir identity mismatch\n")
+                return 1
+            if os.readlink(f"/proc/self/fd/{ev_fd}") != canonical_ev:
+                sys.stderr.write(f"FAIL: evidence dir moved before write-ev {subdir}/{name}\n")
+                return 1
+            target_fd = sub_fd
+            expected_path = os.path.join(canonical_ev, subdir)
+        text = sys.stdin.read()
+        write_file_at(target_fd, name, text, mode=mode, expected_canonical_path=expected_path)
+        return 0
+    except (OSError, ValueError) as exc:
+        sys.stderr.write(f"FAIL: anchored write-ev failed for {name!r}: {exc}\n")
+        return 1
+    finally:
+        if sub_fd is not None:
+            os.close(sub_fd)
+        os.close(ev_fd)
+
+
+def cmd_append_ev(evidence_dir, name, line, unique=False):
+    ev_fd, ident, err = open_verified_evidence_dir(evidence_dir)
+    if err:
+        sys.stderr.write(f"FAIL: {err}\n")
+        return 1
+    try:
+        canonical_ev = ident["canonical_path"]
+        actual = os.readlink(f"/proc/self/fd/{ev_fd}")
+        if actual != canonical_ev:
+            raise OSError(errno.ESTALE, f"evidence dir moved: {actual!r} != {canonical_ev!r}")
+        if unique:
+            existing = read_text_at(ev_fd, name)
+            if existing and line in existing.splitlines():
+                return 0
+        flock_append_at(ev_fd, name, line + "\n")
+        return 0
+    except (OSError, ValueError) as exc:
+        sys.stderr.write(f"FAIL: anchored append-ev failed for {name!r}: {exc}\n")
+        return 1
+    finally:
+        os.close(ev_fd)
+
+
+def cmd_retain_bin(evidence_dir, src_path, dest_name, do_strip=False):
+    try:
+        _validate_single_entry_name(dest_name)
+    except ValueError as exc:
+        sys.stderr.write(f"FAIL: {exc}\n")
+        return 1
+    ev_fd, ident, err = open_verified_evidence_dir(evidence_dir, verify_subdirs=True)
+    if err:
+        sys.stderr.write(f"FAIL: {err}\n")
+        return 1
+    bin_fd = None
+    tmp_name = f".{dest_name}.tmp.{os.getpid()}.{time.time_ns()}"
+    stripped_tmp = f".{dest_name}.stripped.{os.getpid()}.{time.time_ns()}"
+    try:
+        canonical_ev = ident["canonical_path"]
+        bin_meta = (ident.get("subdirs") or {}).get("bin")
+        if not isinstance(bin_meta, dict):
+            sys.stderr.write("FAIL: evidence-identity.json missing bin metadata\n")
+            return 1
+        bin_fd = os.open("bin", DIR_OPEN_FLAGS, dir_fd=ev_fd)
+        bst = os.fstat(bin_fd)
+        if bst.st_dev != bin_meta.get("dev") or bst.st_ino != bin_meta.get("ino"):
+            sys.stderr.write("FAIL: evidence bin dir identity mismatch\n")
+            return 1
+        if os.readlink(f"/proc/self/fd/{ev_fd}") != canonical_ev:
+            sys.stderr.write("FAIL: evidence dir moved before retain-bin\n")
+            return 1
+        try:
+            existing = os.lstat(dest_name, dir_fd=bin_fd)
+        except FileNotFoundError:
+            existing = None
+        if existing is not None and not stat.S_ISREG(existing.st_mode):
+            sys.stderr.write(f"FAIL: refusing to overwrite non-regular entry in bin/: {dest_name}\n")
+            return 1
+        tmp_fd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | _CLOEXEC, 0o700, dir_fd=bin_fd)
+        try:
+            with open(src_path, "rb") as src_fh, os.fdopen(tmp_fd, "wb") as dst_fh:
+                tmp_fd = None
+                while True:
+                    chunk = src_fh.read(65536)
+                    if not chunk:
+                        break
+                    dst_fh.write(chunk)
+                dst_fh.flush()
+                os.fsync(dst_fh.fileno())
+                os.fchmod(dst_fh.fileno(), 0o700)
+            final_tmp = tmp_name
+            if do_strip:
+                orig_cwd = os.open(".", os.O_RDONLY | os.O_DIRECTORY | _CLOEXEC)
                 try:
-                    os.unlink(tmp_path)
+                    os.fchdir(bin_fd)
+                    rc, _, err_txt, timed = run_bounded(["strip", "-o", stripped_tmp, tmp_name], timeout=30)
+                finally:
+                    try:
+                        os.fchdir(orig_cwd)
+                    finally:
+                        os.close(orig_cwd)
+                try:
+                    os.unlink(tmp_name, dir_fd=bin_fd)
                 except OSError:
                     pass
-            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+                if timed or rc != 0:
+                    try:
+                        os.unlink(stripped_tmp, dir_fd=bin_fd)
+                    except OSError:
+                        pass
+                    sys.stderr.write(f"FAIL: strip failed (exit={rc}, timed_out={timed}): {err_txt}\n")
+                    return 1
+                sst = os.lstat(stripped_tmp, dir_fd=bin_fd)
+                if not stat.S_ISREG(sst.st_mode):
+                    try:
+                        os.unlink(stripped_tmp, dir_fd=bin_fd)
+                    except OSError:
+                        pass
+                    sys.stderr.write("FAIL: strip output is not a regular file\n")
+                    return 1
+                chk_fd = os.open(stripped_tmp, os.O_RDONLY | os.O_NOFOLLOW | _CLOEXEC, dir_fd=bin_fd)
+                try:
+                    os.fchmod(chk_fd, 0o700)
+                    os.fsync(chk_fd)
+                finally:
+                    os.close(chk_fd)
+                final_tmp = stripped_tmp
+            if os.readlink(f"/proc/self/fd/{ev_fd}") != canonical_ev:
+                raise OSError(errno.ESTALE, "evidence dir moved during retain-bin")
+            os.replace(final_tmp, dest_name, src_dir_fd=bin_fd, dst_dir_fd=bin_fd)
+            return 0
+        except Exception:
+            if tmp_fd is not None:
+                os.close(tmp_fd)
+            for candidate in (tmp_name, stripped_tmp):
+                try:
+                    os.unlink(candidate, dir_fd=bin_fd)
+                except OSError:
+                    pass
+            raise
+    except (OSError, ValueError) as exc:
+        sys.stderr.write(f"FAIL: retain-bin failed: {exc}\n")
+        return 1
+    finally:
+        if bin_fd is not None:
+            os.close(bin_fd)
+        os.close(ev_fd)
+
+
+def cmd_capture_inventory(evidence_dir, real_podman, out_name):
+    ev_fd, ident, err = open_verified_evidence_dir(evidence_dir)
+    if err:
+        sys.stderr.write(f"FAIL: {err}\n")
+        return 1
+    try:
+        canonical_ev = ident["canonical_path"]
+        _validate_single_entry_name(out_name)
+        rc, out, err_txt, timed_out = run_bounded(
+            [real_podman, "ps", "--all", "--no-trunc", "--format", "json"],
+            timeout=30,
+        )
+        if timed_out or rc != 0:
+            body = f"UNAVAILABLE (podman ps exit={rc} timed_out={timed_out})\n"
+            write_file_at(ev_fd, f"{out_name}.stderr.log", err_txt, expected_canonical_path=canonical_ev)
+            write_file_at(ev_fd, out_name, body, expected_canonical_path=canonical_ev)
+            sys.stderr.write(f"FAIL: inventory capture failed (exit={rc} timed_out={timed_out})\n")
+            return 1
+        write_file_at(ev_fd, f"{out_name}.stderr.log", err_txt, expected_canonical_path=canonical_ev)
+        write_file_at(ev_fd, out_name, out, expected_canonical_path=canonical_ev)
+        p_rc, p_msg, _ = parse_inventory_strict(out, out_name)
+        if p_rc != 0:
+            sys.stderr.write(f"{p_msg}\n")
+            return 1
+        return 0
+    except (OSError, ValueError) as exc:
+        sys.stderr.write(f"FAIL: anchored capture-inventory failed: {exc}\n")
+        return 1
+    finally:
+        os.close(ev_fd)
+
+
+def cmd_exec_in_ev(args):
+    if "--" not in args:
+        sys.stderr.write("FAIL: exec-in-ev requires '--' before command\n")
+        return 1
+    sep = args.index("--")
+    header, cmd = args[:sep], args[sep + 1:]
+    if len(header) != 3 or not cmd:
+        sys.stderr.write("FAIL: usage: exec-in-ev <ev_dir> <stdout_name> <stderr_name> -- <cmd...>\n")
+        return 1
+    ev_dir, out_name, err_name = header
+    ev_fd, ident, err = open_verified_evidence_dir(ev_dir)
+    if err:
+        sys.stderr.write(f"FAIL: {err}\n")
+        return 1
+    out_fd = None
+    err_fd = None
+    try:
+        _validate_single_entry_name(out_name)
+        _validate_single_entry_name(err_name)
+        out_fd = os.open(out_name, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW | _CLOEXEC, 0o600, dir_fd=ev_fd)
+        err_fd = os.open(err_name, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW | _CLOEXEC, 0o600, dir_fd=ev_fd)
+        if os.readlink(f"/proc/self/fd/{ev_fd}") != ident["canonical_path"]:
+            sys.stderr.write("FAIL: evidence dir moved before exec-in-ev\n")
+            return 1
+        os.dup2(out_fd, 1)
+        os.dup2(err_fd, 2)
+        os.close(out_fd)
+        os.close(err_fd)
+        os.close(ev_fd)
+        out_fd = err_fd = ev_fd = None
+        os.execvp(cmd[0], cmd)
+    except (OSError, ValueError) as exc:
+        sys.stderr.write(f"FAIL: exec-in-ev failed: {exc}\n")
+        return 127
+    finally:
+        for fd in (out_fd, err_fd, ev_fd):
+            if fd is not None:
+                os.close(fd)
+
+
+def cmd_register_observer(evidence_dir, pid_str, run_token):
+    if not pid_str.isdigit():
+        sys.stderr.write(f"FAIL: invalid observer pid {pid_str!r}\n")
+        return 1
+    pid = int(pid_str)
+    ev_fd, ident, err = open_verified_evidence_dir(evidence_dir)
+    if err:
+        sys.stderr.write(f"FAIL: {err}\n")
+        return 1
+    try:
+        skip_pids = ancestor_pids([os.getpid()])
+        kind, handle = _pidfd_check_target(pid, "", os.getuid(), run_token.encode("utf-8"), skip_pids)
+        if kind != "ok":
+            sys.stderr.write(f"FAIL: observer pid {pid} verification failed: {kind}\n")
+            return 1
+        fd, cur_start = handle
+        os.close(fd)
+        write_file_at(ev_fd, "events-pid.txt", f"{pid} {cur_start}\n", expected_canonical_path=ident["canonical_path"])
+        return 0
+    except OSError as exc:
+        sys.stderr.write(f"FAIL: anchored register-observer failed: {exc}\n")
+        return 1
+    finally:
+        os.close(ev_fd)
+
+
+def cmd_run_supervised(args):
+    if "--" not in args:
+        sys.stderr.write("FAIL: run-supervised requires '--' before command\n")
+        return 1
+    sep = args.index("--")
+    header, cmd = args[:sep], args[sep + 1:]
+    if len(header) != 6 or not cmd:
+        sys.stderr.write(
+            "FAIL: usage: run-supervised <ev_dir> <limit_sec> <out_name> <err_name> <rc_name> <role> -- <cmd...>\n"
+        )
+        return 1
+    ev_dir, limit_raw, out_name, err_name, rc_name, role = header
+    try:
+        limit_sec = float(limit_raw)
+    except ValueError:
+        sys.stderr.write(f"FAIL: invalid limit_sec {limit_raw!r}\n")
+        return 1
+    if not math.isfinite(limit_sec) or limit_sec <= 0:
+        sys.stderr.write(f"FAIL: limit_sec must be positive finite: {limit_raw!r}\n")
+        return 1
+    ev_fd, ident, err = open_verified_evidence_dir(ev_dir)
+    if err:
+        sys.stderr.write(f"FAIL: {err}\n")
+        return 1
+    canonical_ev = ident["canonical_path"]
+    out_fd = None
+    err_fd = None
+    pidfd = None
+    proc = None
+    registered = False
+    cur_start = ""
+    began = time.monotonic()
+    interrupted = {"sig": None}
+    old_handlers = {}
+    try:
+        _validate_single_entry_name(out_name)
+        _validate_single_entry_name(err_name)
+        _validate_single_entry_name(rc_name)
+        out_fd = os.open(out_name, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW | _CLOEXEC, 0o600, dir_fd=ev_fd)
+        err_fd = os.open(err_name, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW | _CLOEXEC, 0o600, dir_fd=ev_fd)
+        if os.readlink(f"/proc/self/fd/{ev_fd}") != canonical_ev:
+            raise OSError(errno.ESTALE, "evidence dir moved before run-supervised spawn")
+        if not hasattr(os, "pidfd_open") or not hasattr(signal, "pidfd_send_signal"):
+            sys.stderr.write("FAIL: pidfd supervision unavailable on this host\n")
+            return 125
+
+        proc = subprocess.Popen(cmd, stdout=out_fd, stderr=err_fd, start_new_session=True)
+        os.close(out_fd)
+        os.close(err_fd)
+        out_fd = err_fd = None
+
+        def _term_deadline():
+            dl, ok = _resolve_shared_deadline(time.monotonic(), 4.0)
+            return dl if ok else time.monotonic() + 2.0
+
+        try:
+            pidfd = os.pidfd_open(proc.pid, 0)
+        except OSError as exc:
+            polled = proc.poll()
+            if polled is not None:
+                if os.environ.get("WSMCP_TEST_FAIL_ACTIVE_PROC_ADD") == "1":
+                    sys.stderr.write("FAIL: injected active-proc-add failure (child already exited)\n")
+                    return 125
+                write_file_at(ev_fd, rc_name, f"{polled}\n", expected_canonical_path=canonical_ev)
+                return 0
+            try:
+                proc.kill()
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                pass
+            sys.stderr.write(f"FAIL: cannot open pidfd for supervised pid {proc.pid}: {exc}\n")
+            return 125
+
+        def _on_sig(signum, _frame):
+            interrupted["sig"] = signum
+
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            old_handlers[sig] = signal.signal(sig, _on_sig)
+
+        try:
+            fdinfo = pathlib.Path(f"/proc/self/fdinfo/{pidfd}").read_text()
+            pid_lines = [ln.split(":", 1)[1].strip() for ln in fdinfo.splitlines() if ln.startswith("Pid:")]
+            if not pid_lines or pid_lines[0] != str(proc.pid):
+                raise OSError(errno.ESRCH, "pidfd target mismatch immediately after launch")
+            st_kind, st_val = _read_proc_stat_strict(proc.pid)
+            if st_kind == "ok":
+                cur_start = st_val[1]
+            elif st_kind == "gone":
+                cur_start = ""
+            else:
+                raise OSError(errno.EIO, "cannot read starttime for supervised child")
+            if os.environ.get("WSMCP_TEST_FAIL_ACTIVE_PROC_ADD") == "1":
+                raise OSError(errno.EIO, "injected active-proc-add failure")
+            if cur_start:
+                entry = {"pid": proc.pid, "starttime": cur_start, "role": role}
+                _rewrite_active_procs_at(ev_fd, lambda items: [*items, entry], expected_canonical_path=canonical_ev)
+                registered = True
+        except Exception as exc:
+            sys.stderr.write(f"FAIL: active-proc registration failed for pid {proc.pid}: {exc}\n")
+            _terminate_via_pidfd(pidfd, proc, cur_start, _term_deadline())
+            return 125
+
+        deadline = began + limit_sec
+        rc = None
+        while interrupted["sig"] is None:
+            now = time.monotonic()
+            if now >= deadline:
+                _terminate_via_pidfd(pidfd, proc, cur_start, _term_deadline())
+                rc = 124
+                break
+            slice_sec = min(0.1, deadline - now)
+            try:
+                r, _, _ = select.select([pidfd], [], [], slice_sec)
+            except InterruptedError:
+                continue
+            if r:
+                rc = proc.wait(timeout=0)
+                break
+        if interrupted["sig"] is not None:
+            _terminate_via_pidfd(pidfd, proc, cur_start, _term_deadline())
+            rc = 128 + interrupted["sig"]
+
+        if registered:
+            try:
+                _rewrite_active_procs_at(
+                    ev_fd,
+                    lambda items: [it for it in items if not (it.get("pid") == proc.pid and it.get("starttime") == cur_start)],
+                    expected_canonical_path=canonical_ev,
+                )
+                registered = False
+            except Exception as exc:
+                sys.stderr.write(f"FAIL: active-proc deregistration failed for pid {proc.pid}: {exc}\n")
+                return 125
+        write_file_at(ev_fd, rc_name, f"{rc}\n", expected_canonical_path=canonical_ev)
+        return 128 + interrupted["sig"] if interrupted["sig"] is not None else 0
+    except (OSError, ValueError) as exc:
+        sys.stderr.write(f"FAIL: run-supervised error: {exc}\n")
+        if pidfd is not None and proc is not None:
+            dl, ok = _resolve_shared_deadline(time.monotonic(), 4.0)
+            _terminate_via_pidfd(pidfd, proc, cur_start, dl if ok else time.monotonic() + 2.0)
+        return 125
+    finally:
+        for sig, prev in old_handlers.items():
+            signal.signal(sig, prev)
+        if pidfd is not None:
+            os.close(pidfd)
+        for fd in (out_fd, err_fd, ev_fd):
+            if fd is not None:
+                os.close(fd)
 
 
 def cmd_active_proc_add(path, pid_str, role):
@@ -1114,13 +1675,49 @@ def cmd_active_proc_add(path, pid_str, role):
         sys.stderr.write(f"FAIL: cannot capture starttime for pid {pid}\n")
         return 1
     entry = {"pid": pid, "starttime": starttime, "role": role}
-    _rewrite_active_procs(path, lambda items: [*items, entry])
+    abs_p = os.path.abspath(path)
+    dfd, _ = open_dir_nofollow_walk(os.path.dirname(abs_p))
+    try:
+        name = os.path.basename(abs_p)
+        if name != "active-procs.jsonl":
+            lock_name = f"{name}.lock"
+            lock_fd = os.open(lock_name, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | _CLOEXEC, 0o600, dir_fd=dfd)
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_EX)
+                text = read_text_at(dfd, name)
+                items = [json.loads(ln) for ln in (text or "").splitlines() if ln.strip()]
+                items.append(entry)
+                write_file_at(dfd, name, "".join(json.dumps(x) + "\n" for x in items), expected_canonical_path=os.path.dirname(abs_p))
+            finally:
+                os.close(lock_fd)
+        else:
+            _rewrite_active_procs_at(dfd, lambda items: [*items, entry], expected_canonical_path=os.path.dirname(abs_p))
+    finally:
+        os.close(dfd)
     return 0
 
 
 def cmd_active_proc_remove(path, pid_str):
     pid = int(pid_str)
-    _rewrite_active_procs(path, lambda items: [it for it in items if it.get("pid") != pid])
+    abs_p = os.path.abspath(path)
+    dfd, _ = open_dir_nofollow_walk(os.path.dirname(abs_p))
+    try:
+        name = os.path.basename(abs_p)
+        if name != "active-procs.jsonl":
+            lock_name = f"{name}.lock"
+            lock_fd = os.open(lock_name, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | _CLOEXEC, 0o600, dir_fd=dfd)
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_EX)
+                text = read_text_at(dfd, name)
+                items = [json.loads(ln) for ln in (text or "").splitlines() if ln.strip()]
+                items = [it for it in items if isinstance(it, dict) and it.get("pid") != pid]
+                write_file_at(dfd, name, "".join(json.dumps(x) + "\n" for x in items), expected_canonical_path=os.path.dirname(abs_p))
+            finally:
+                os.close(lock_fd)
+        else:
+            _rewrite_active_procs_at(dfd, lambda items: [it for it in items if it.get("pid") != pid], expected_canonical_path=os.path.dirname(abs_p))
+    finally:
+        os.close(dfd)
     return 0
 
 
@@ -1156,9 +1753,9 @@ def cmd_stop_observer(events_pid_file, out_json_path, run_token, evidence_dir=No
         else:
             out_dir = os.path.dirname(abs_out)
             out_name = os.path.basename(abs_out)
-            dfd = os.open(out_dir, DIR_OPEN_FLAGS)
+            dfd, _ = open_dir_nofollow_walk(out_dir)
             try:
-                write_file_at(dfd, out_name, text)
+                write_file_at(dfd, out_name, text, expected_canonical_path=out_dir)
             finally:
                 os.close(dfd)
 
@@ -1192,7 +1789,7 @@ def cmd_stop_observer(events_pid_file, out_json_path, run_token, evidence_dir=No
             write_out(doc)
             return 1
         effective_budget = max(0.0, overall_deadline - began)
-        term_budget = min(5.0, effective_budget * 0.6)
+        term_budget = min(3.0, effective_budget * 0.5)
 
         try:
             raw = read_pid_file()
@@ -1464,8 +2061,12 @@ def cmd_cleanup(evidence_dir, real_podman, repo_root, worktree, run_id, run_toke
         proc_root = pathlib.Path("/proc")
 
         def scan_token_handles():
-            nonlocal unreadable_proc_metadata, cleanup_rc
+            nonlocal unreadable_proc_metadata, cleanup_timed_out, cleanup_rc
             found = {}
+            if time.monotonic() >= overall_deadline:
+                cleanup_timed_out = True
+                cleanup_rc = 1
+                return found
             if not proc_root.exists():
                 unreadable_proc_metadata += 1
                 cleanup_rc = 1
@@ -1477,6 +2078,10 @@ def cmd_cleanup(evidence_dir, real_podman, repo_root, worktree, run_id, run_toke
                 cleanup_rc = 1
                 return found
             for entry in entries:
+                if time.monotonic() >= overall_deadline:
+                    cleanup_timed_out = True
+                    cleanup_rc = 1
+                    break
                 if not entry.name.isdigit():
                     continue
                 pid = int(entry.name)
@@ -1522,8 +2127,8 @@ def cmd_cleanup(evidence_dir, real_podman, repo_root, worktree, run_id, run_toke
                 unreadable_proc_metadata += 1
                 cleanup_rc = 1
 
-        term_wait = min(5.0, max(0.0, overall_deadline - time.monotonic()))
-        term_deadline = time.monotonic() + term_wait
+        term_wait = min(3.0, max(0.0, (overall_deadline - time.monotonic()) * 0.35))
+        term_deadline = min(overall_deadline, time.monotonic() + term_wait)
         while time.monotonic() < term_deadline:
             if not any(_pidfd_state(fd, p, s, my_uid) != "dead" for p, (fd, s) in verified_handles.items()):
                 break
@@ -1548,8 +2153,8 @@ def cmd_cleanup(evidence_dir, real_podman, repo_root, worktree, run_id, run_toke
                     stale_or_recycled_pids += 1
                     cleanup_rc = 1
 
-        kill_wait = min(2.0, max(0.0, overall_deadline - time.monotonic()))
-        kill_deadline = time.monotonic() + kill_wait
+        kill_wait = min(2.0, max(0.0, (overall_deadline - time.monotonic()) * 0.5))
+        kill_deadline = min(overall_deadline, time.monotonic() + kill_wait)
         while time.monotonic() < kill_deadline:
             if not any(_pidfd_state(fd, p, s, my_uid) != "dead" for p, (fd, s) in verified_handles.items()):
                 break
@@ -1728,13 +2333,13 @@ def cmd_cleanup(evidence_dir, real_podman, repo_root, worktree, run_id, run_toke
             sweep3 = sweep_owned()
             remaining_containers = max(remaining_containers, len(sweep3))
 
-        # Capture final raw inventory anchored to ev_fd and fail closed if any registered
-        # container ID or run-owned instance appears (Go-map or equals format).
+        # Capture final raw inventory strictly as JSON anchored to ev_fd and fail closed on
+        # any malformed/truncated output, registered container ID, or run-owned instance.
         final_inv_matched_cids = set()
         inv_to = rem(30)
         if inv_to > 0:
             fi_rc, fi_out, fi_err, fi_timed = run_bounded(
-                [real_podman, "ps", "--all", "--no-trunc", "--format", "{{.ID}} {{.Names}} {{.Labels}}"],
+                [real_podman, "ps", "--all", "--no-trunc", "--format", "json"],
                 timeout=inv_to,
             )
             final_err_text = fi_err
@@ -1744,21 +2349,19 @@ def cmd_cleanup(evidence_dir, real_podman, repo_root, worktree, run_id, run_toke
                 cleanup_rc = 1
             else:
                 final_inv_text = fi_out
-                for line in fi_out.splitlines():
-                    s = line.strip()
-                    if not s:
-                        continue
-                    if not INVENTORY_LINE_RE.match(s):
+                fi_v_rc, _, matched = reconcile_inventory_strict(
+                    fi_out,
+                    "final-inventory",
+                    forbidden_instances=all_owned_instances,
+                    forbidden_cids=registered_cids,
+                )
+                if fi_v_rc != 0:
+                    cleanup_rc = 1
+                    if matched is None:
                         inventory_status = "UNAVAILABLE"
-                        cleanup_rc = 1
-                        break
-                    line_cid = s.split(None, 1)[0]
-                    if line_cid in registered_cids or any(
-                        _inventory_line_matches_instance(s, inst) for inst in all_owned_instances
-                    ):
-                        final_inventory_owned_containers += 1
-                        final_inv_matched_cids.add(line_cid)
-                        cleanup_rc = 1
+                    else:
+                        final_inv_matched_cids = matched
+                        final_inventory_owned_containers = len(matched)
         else:
             final_err_text = "overall cleanup deadline exceeded\n"
             final_inv_text = "UNAVAILABLE (overall cleanup deadline exceeded)\n"
@@ -1807,7 +2410,7 @@ def cmd_cleanup(evidence_dir, real_podman, repo_root, worktree, run_id, run_toke
             finally:
                 os.close(scratch_fd)
 
-        # 4. Bounded detached worktree removal anchored to ev_fd.
+        # 4. Bounded detached worktree removal strictly anchored to ev_fd/wt_fd (no pathname rm).
         if worktree:
             abs_wt = os.path.abspath(worktree)
             if os.path.dirname(abs_wt) != canonical_ev:
@@ -1826,31 +2429,143 @@ def cmd_cleanup(evidence_dir, real_podman, repo_root, worktree, run_id, run_toke
                     cleanup_rc = 1
                 else:
                     try:
+                        actual_ev = os.readlink(f"/proc/self/fd/{ev_fd}")
                         actual_wt = os.readlink(f"/proc/self/fd/{wt_fd}")
-                    except OSError as exc:
-                        os.close(wt_fd)
-                        sys.stderr.write(f"FAIL: cannot verify worktree fd path: {exc}\n")
-                        worktree_removed = False
-                        cleanup_rc = 1
-                    else:
-                        os.close(wt_fd)
-                        if actual_wt != abs_wt:
+                        if actual_ev != canonical_ev or actual_wt != abs_wt:
                             sys.stderr.write(f"FAIL: worktree resolved path mismatch: {actual_wt!r} != {abs_wt!r}\n")
                             worktree_removed = False
                             cleanup_rc = 1
                         else:
-                            wt_to = rem(30)
-                            if wt_to <= 0:
+                            # Reject symlinked .git pointer inside worktree.
+                            git_ok = True
+                            try:
+                                gst = os.lstat(".git", dir_fd=wt_fd)
+                                if not stat.S_ISREG(gst.st_mode):
+                                    git_ok = False
+                                else:
+                                    git_ptr = read_text_at(wt_fd, ".git") or ""
+                                    if "/worktrees/" not in git_ptr and "worktrees/" not in git_ptr:
+                                        git_ok = False
+                            except FileNotFoundError:
+                                if wt_name != "worktree":
+                                    git_ok = False
+                            except OSError:
+                                git_ok = False
+                            if not git_ok:
+                                sys.stderr.write("FAIL: refusing anchored removal of unexpected worktree .git entry\n")
+                                worktree_removed = False
+                                cleanup_rc = 1
+                            elif not clear_dir_at(wt_fd, lambda: rem(1.0) > 0):
+                                worktree_removed = False
+                                cleanup_rc = 1
+                            elif os.listdir(wt_fd):
                                 worktree_removed = False
                                 cleanup_rc = 1
                             else:
-                                wt_rc, _, _, wt_timed = run_bounded(
-                                    ["git", "-C", repo_root, "worktree", "remove", "--force", abs_wt],
-                                    timeout=wt_to,
-                                )
-                                if wt_timed or wt_rc != 0:
+                                os.close(wt_fd)
+                                wt_fd = None
+                                if os.readlink(f"/proc/self/fd/{ev_fd}") != canonical_ev:
+                                    sys.stderr.write("FAIL: evidence dir moved before worktree rmdir\n")
                                     worktree_removed = False
                                     cleanup_rc = 1
+                                else:
+                                    os.rmdir(wt_name, dir_fd=ev_fd)
+                                    prune_to = rem(15)
+                                    if prune_to <= 0:
+                                        worktree_removed = False
+                                        cleanup_rc = 1
+                                    else:
+                                        pr_rc, _, _, pr_timed = run_bounded(
+                                            ["git", "-C", repo_root, "worktree", "prune"],
+                                            timeout=prune_to,
+                                        )
+                                        if pr_timed or pr_rc != 0:
+                                            worktree_removed = False
+                                            cleanup_rc = 1
+                    except OSError as exc:
+                        sys.stderr.write(f"FAIL: anchored worktree removal failed: {exc}\n")
+                        worktree_removed = False
+                        cleanup_rc = 1
+                    finally:
+                        if wt_fd is not None:
+                            os.close(wt_fd)
+
+        # 5. Final creator-quiescence verification AFTER container, scratch, and worktree cleanup.
+        final_quiescence_remaining_pids = 0
+        final_quiescence_ok = True
+        try:
+            fq_active = read_text_at(ev_fd, "active-procs.jsonl")
+            if fq_active:
+                for line in fq_active.splitlines():
+                    if not line.strip():
+                        continue
+                    try:
+                        rec = json.loads(line)
+                    except Exception:
+                        final_quiescence_ok = False
+                        continue
+                    if not isinstance(rec, dict):
+                        final_quiescence_ok = False
+                        continue
+                    fq_pid = rec.get("pid")
+                    if not is_valid_int(fq_pid, 2) or fq_pid in skip_pids:
+                        continue
+                    kind, handle = _pidfd_check_target(
+                        fq_pid, str(rec.get("starttime") or ""), my_uid, token_bytes, skip_pids
+                    )
+                    if kind == "ok":
+                        os.close(handle[0])
+                        final_quiescence_ok = False
+                        final_quiescence_remaining_pids += 1
+                    elif kind == "unreadable":
+                        final_quiescence_ok = False
+                        unreadable_proc_metadata += 1
+        except OSError:
+            final_quiescence_ok = False
+            unreadable_proc_metadata += 1
+        try:
+            abs_ev_pid = os.path.abspath(events_pid_file) if events_pid_file else ""
+            if abs_ev_pid and os.path.dirname(abs_ev_pid) == canonical_ev:
+                fq_obs = read_text_at(ev_fd, os.path.basename(abs_ev_pid))
+            elif abs_ev_pid:
+                fq_obs = _read_text_nofollow_path(abs_ev_pid)
+            else:
+                fq_obs = None
+            if fq_obs and fq_obs.strip():
+                parts = fq_obs.strip().split()
+                if len(parts) != 2 or not parts[0].isdigit():
+                    final_quiescence_ok = False
+                    unresolved_observer_records += 1
+                else:
+                    kind, handle = _pidfd_check_target(
+                        int(parts[0]), parts[1], my_uid, token_bytes, skip_pids
+                    )
+                    if kind == "gone":
+                        pass
+                    elif kind == "ok":
+                        os.close(handle[0])
+                        final_quiescence_ok = False
+                        final_quiescence_remaining_pids += 1
+                    else:
+                        final_quiescence_ok = False
+                        unresolved_observer_records += 1
+        except OSError:
+            final_quiescence_ok = False
+            unresolved_observer_records += 1
+        unreadable_before_fq = unreadable_proc_metadata
+        if time.monotonic() >= overall_deadline:
+            cleanup_timed_out = True
+            final_quiescence_ok = False
+        else:
+            fq_handles = scan_token_handles()
+            fq_live = len(fq_handles)
+            for fd, _ in fq_handles.values():
+                os.close(fd)
+            final_quiescence_remaining_pids = max(final_quiescence_remaining_pids, fq_live)
+            if fq_live > 0 or unreadable_proc_metadata > unreadable_before_fq or cleanup_timed_out:
+                final_quiescence_ok = False
+        if not final_quiescence_ok:
+            cleanup_rc = 1
 
         status = (
             "PASS"
@@ -1868,6 +2583,8 @@ def cmd_cleanup(evidence_dir, real_podman, repo_root, worktree, run_id, run_toke
                 and scratch_dirs_remaining == 0
                 and cleanup_timed_out is False
                 and worktree_removed is True
+                and final_quiescence_ok is True
+                and final_quiescence_remaining_pids == 0
             )
             else "FAIL"
         )
@@ -1886,6 +2603,8 @@ def cmd_cleanup(evidence_dir, real_podman, repo_root, worktree, run_id, run_toke
             "unreadable_proc_metadata_count": unreadable_proc_metadata,
             "terminated_owned_pids_count": terminated_pids,
             "remaining_owned_pids_count": remaining_pids,
+            "final_quiescence_verified": final_quiescence_ok,
+            "final_quiescence_remaining_pids": final_quiescence_remaining_pids,
             "scratch_dirs_remaining_count": scratch_dirs_remaining,
             "cleanup_timed_out": cleanup_timed_out,
             "worktree_removed": worktree_removed,
@@ -2104,62 +2823,150 @@ def parse_and_check_elf_transcripts(h_text, d_text, l_text):
     }
 
 
-def cmd_verify_elf(binary_path, out_h_path, out_d_path, out_l_path, out_json_path):
+def cmd_verify_elf(binary_path, out_h_path, out_d_path, out_l_path, out_json_path, evidence_dir=None):
     """Mandatory ELF static-linking verification (residual P1-07 hardening)."""
-    readelf = shutil.which("readelf")
-    result = {
-        "binary_path": str(binary_path),
-        "binary_target": "x86_64-unknown-linux-musl",
-        "binary_sha256": None,
-        "readelf_path": readelf,
-        "readelf_h_exit_code": None,
-        "readelf_d_exit_code": None,
-        "readelf_l_exit_code": None,
-        "needed_count": None,
-        "interp_present": None,
-        "status": "FAIL",
-        "error": None,
-    }
-    if not readelf:
-        result["error"] = "readelf executable not found"
-        pathlib.Path(out_json_path).write_text(json.dumps(result, indent=2) + "\n")
-        print(f"FAIL: {result['error']}")
-        return 1
-    if not pathlib.Path(binary_path).is_file():
-        result["error"] = f"binary not found: {binary_path}"
-        pathlib.Path(out_json_path).write_text(json.dumps(result, indent=2) + "\n")
-        print(f"FAIL: {result['error']}")
-        return 1
+    ev_fd = None
+    bin_fd = None
+    canonical_ev = None
+    ev_ident = None
+    if evidence_dir:
+        ev_fd, ev_ident, ev_err = open_verified_evidence_dir(evidence_dir, verify_subdirs=True)
+        if ev_err:
+            sys.stderr.write(f"FAIL: evidence directory identity check failed: {ev_err}\n")
+            return 1
+        canonical_ev = ev_ident["canonical_path"]
 
-    result["binary_sha256"] = sha256_file(binary_path)
-    transcripts = {}
-    for flag, out_path, key in (
-        ("-h", out_h_path, "readelf_h_exit_code"),
-        ("-d", out_d_path, "readelf_d_exit_code"),
-        ("-l", out_l_path, "readelf_l_exit_code"),
-    ):
-        rc, out, err, timed_out = run_bounded([readelf, flag, binary_path], timeout=30)
-        pathlib.Path(out_path).write_text(out + (f"\n[stderr]\n{err}" if err else ""))
-        result[key] = rc
-        if timed_out or rc != 0:
-            result["error"] = f"readelf {flag} failed (exit={rc}, timed_out={timed_out})"
-            pathlib.Path(out_json_path).write_text(json.dumps(result, indent=2) + "\n")
+    def write_elf_out(out_path, text):
+        abs_out = os.path.abspath(out_path)
+        if ev_fd is not None and os.path.dirname(abs_out) == canonical_ev:
+            write_file_at(ev_fd, os.path.basename(abs_out), text, expected_canonical_path=canonical_ev)
+            return
+        out_dir = os.path.dirname(abs_out)
+        out_name = os.path.basename(abs_out)
+        dfd, _ = open_dir_nofollow_walk(out_dir)
+        try:
+            write_file_at(dfd, out_name, text, expected_canonical_path=out_dir)
+        finally:
+            os.close(dfd)
+
+    try:
+        readelf = shutil.which("readelf")
+        result = {
+            "binary_path": str(binary_path),
+            "binary_target": "x86_64-unknown-linux-musl",
+            "binary_sha256": None,
+            "readelf_path": readelf,
+            "readelf_h_exit_code": None,
+            "readelf_d_exit_code": None,
+            "readelf_l_exit_code": None,
+            "needed_count": None,
+            "interp_present": None,
+            "status": "FAIL",
+            "error": None,
+        }
+        if not readelf:
+            result["error"] = "readelf executable not found"
+            write_elf_out(out_json_path, json.dumps(result, indent=2) + "\n")
             print(f"FAIL: {result['error']}")
             return 1
-        transcripts[flag] = out
 
-    ok, err_msg, meta = parse_and_check_elf_transcripts(transcripts["-h"], transcripts["-d"], transcripts["-l"])
-    result.update(meta)
-    if not ok:
-        result["error"] = err_msg
-    else:
-        result["status"] = "PASS"
-    pathlib.Path(out_json_path).write_text(json.dumps(result, indent=2) + "\n")
-    if result["status"] != "PASS":
-        print(f"FAIL: {result['error']}")
+        abs_bin = os.path.abspath(binary_path)
+        bin_target_arg = str(binary_path)
+        readelf_cwd = None
+        if ev_fd is not None and os.path.dirname(abs_bin) == os.path.join(canonical_ev, "bin"):
+            bin_meta = (ev_ident.get("subdirs") or {}).get("bin")
+            if not isinstance(bin_meta, dict):
+                result["error"] = "evidence-identity.json missing bin metadata"
+                write_elf_out(out_json_path, json.dumps(result, indent=2) + "\n")
+                print(f"FAIL: {result['error']}")
+                return 1
+            bin_fd = os.open("bin", DIR_OPEN_FLAGS, dir_fd=ev_fd)
+            bst = os.fstat(bin_fd)
+            if bst.st_dev != bin_meta.get("dev") or bst.st_ino != bin_meta.get("ino"):
+                result["error"] = "evidence bin dir identity mismatch"
+                write_elf_out(out_json_path, json.dumps(result, indent=2) + "\n")
+                print(f"FAIL: {result['error']}")
+                return 1
+            bin_name = os.path.basename(abs_bin)
+            _validate_single_entry_name(bin_name)
+            try:
+                bf_fd = os.open(bin_name, os.O_RDONLY | os.O_NOFOLLOW | _CLOEXEC, dir_fd=bin_fd)
+            except OSError as exc:
+                result["error"] = f"binary not found or invalid in bin/: {exc}"
+                write_elf_out(out_json_path, json.dumps(result, indent=2) + "\n")
+                print(f"FAIL: {result['error']}")
+                return 1
+            try:
+                h = hashlib.sha256()
+                with os.fdopen(bf_fd, "rb") as fh:
+                    bf_fd = None
+                    while True:
+                        chunk = fh.read(65536)
+                        if not chunk:
+                            break
+                        h.update(chunk)
+                result["binary_sha256"] = h.hexdigest()
+            finally:
+                if bf_fd is not None:
+                    os.close(bf_fd)
+            bin_target_arg = bin_name
+            readelf_cwd = bin_fd
+        else:
+            if not pathlib.Path(binary_path).is_file():
+                result["error"] = f"binary not found: {binary_path}"
+                write_elf_out(out_json_path, json.dumps(result, indent=2) + "\n")
+                print(f"FAIL: {result['error']}")
+                return 1
+            result["binary_sha256"] = sha256_file(binary_path)
+
+        transcripts = {}
+        orig_cwd = None
+        if readelf_cwd is not None:
+            orig_cwd = os.open(".", os.O_RDONLY | os.O_DIRECTORY | _CLOEXEC)
+        try:
+            if readelf_cwd is not None:
+                os.fchdir(readelf_cwd)
+            for flag, out_path, key in (
+                ("-h", out_h_path, "readelf_h_exit_code"),
+                ("-d", out_d_path, "readelf_d_exit_code"),
+                ("-l", out_l_path, "readelf_l_exit_code"),
+            ):
+                rc, out, err, timed_out = run_bounded([readelf, flag, bin_target_arg], timeout=30)
+                write_elf_out(out_path, out + (f"\n[stderr]\n{err}" if err else ""))
+                result[key] = rc
+                if timed_out or rc != 0:
+                    result["error"] = f"readelf {flag} failed (exit={rc}, timed_out={timed_out})"
+                    write_elf_out(out_json_path, json.dumps(result, indent=2) + "\n")
+                    print(f"FAIL: {result['error']}")
+                    return 1
+                transcripts[flag] = out
+        finally:
+            if orig_cwd is not None:
+                try:
+                    os.fchdir(orig_cwd)
+                finally:
+                    os.close(orig_cwd)
+
+        ok, err_msg, meta = parse_and_check_elf_transcripts(transcripts["-h"], transcripts["-d"], transcripts["-l"])
+        result.update(meta)
+        if not ok:
+            result["error"] = err_msg
+        else:
+            result["status"] = "PASS"
+        write_elf_out(out_json_path, json.dumps(result, indent=2) + "\n")
+        if result["status"] != "PASS":
+            print(f"FAIL: {result['error']}")
+            return 1
+        print(f"PASS: static musl ELF verified (ELF64 x86-64 {meta['elf_type']}, needed_count=0, interp_present=False, sha256={result['binary_sha256']})")
+        return 0
+    except (OSError, ValueError) as exc:
+        sys.stderr.write(f"FAIL: verify-elf anchored I/O failed: {exc}\n")
         return 1
-    print(f"PASS: static musl ELF verified (ELF64 x86-64 {meta['elf_type']}, needed_count=0, interp_present=False, sha256={result['binary_sha256']})")
-    return 0
+    finally:
+        if bin_fd is not None:
+            os.close(bin_fd)
+        if ev_fd is not None:
+            os.close(ev_fd)
 
 
 def parse_event_cid_and_attrs(ev):
@@ -2856,22 +3663,13 @@ def _check_inventory(path, label, forbidden_instances=None, forbidden_cids=None,
         if not p.exists():
             return 2, f"PARTIAL: missing {label} ({path})"
         text = p.read_text()
-    if text.strip().startswith("UNAVAILABLE"):
-        return 1, f"FAIL: {label} unavailable: {text.strip()}"
-    for lineno, line in enumerate(text.splitlines(), 1):
-        s = line.strip()
-        if not s:
-            continue
-        if not INVENTORY_LINE_RE.match(s):
-            return 1, f"FAIL: malformed {label} line {lineno}: {s!r}"
-        line_cid = s.split(None, 1)[0]
-        if forbidden_cids and line_cid in forbidden_cids:
-            return 1, f"FAIL: {label} still lists registered container ID {line_cid}: {s!r}"
-        if forbidden_instances:
-            for inst in forbidden_instances:
-                if _inventory_line_matches_instance(s, inst):
-                    return 1, f"FAIL: {label} still lists run-owned container for instance {inst}: {s!r}"
-    return 0, ""
+    rc, msg, _ = reconcile_inventory_strict(
+        text,
+        label,
+        forbidden_instances=forbidden_instances,
+        forbidden_cids=forbidden_cids,
+    )
+    return rc, msg
 
 
 def _check_pass_marker(path, label):
@@ -2966,9 +3764,10 @@ def check_manifest(evidence_dir, target_sha, expected_script_sha256, expected_va
         return 1, f"FAIL: {ev_err}"
     try:
         try:
+            baseline_inv_text = read_text_at(ev_fd, "baseline-inventory.txt")
             final_inv_text = read_text_at(ev_fd, "final-inventory.txt")
         except OSError as exc:
-            return 1, f"FAIL: cannot safely read final-inventory.txt: {exc}"
+            return 1, f"FAIL: cannot safely read inventory file: {exc}"
         try:
             scratch_fd = os.open("scratch", DIR_OPEN_FLAGS, dir_fd=ev_fd)
         except FileNotFoundError:
@@ -2984,7 +3783,13 @@ def check_manifest(evidence_dir, target_sha, expected_script_sha256, expected_va
         os.close(ev_fd)
 
     # 1. Baseline inventory, storage, provenance, retained binaries, ELF, images, observer, cleanup.
-    rc, msg = _check_inventory(root / "baseline-inventory.txt", "baseline-inventory")
+    if baseline_inv_text is None:
+        return 2, f"PARTIAL: missing baseline-inventory ({root / 'baseline-inventory.txt'})"
+    rc, msg = _check_inventory(
+        root / "baseline-inventory.txt",
+        "baseline-inventory",
+        text_override=baseline_inv_text,
+    )
     if rc:
         return rc, msg
     if not (root / "baseline-inventory.txt.stderr.log").exists():
@@ -3170,6 +3975,8 @@ def check_manifest(evidence_dir, target_sha, expected_script_sha256, expected_va
         or cleanup.get("scratch_dirs_remaining_count") != 0
         or cleanup.get("cleanup_timed_out") is not False
         or cleanup.get("worktree_removed") is not True
+        or cleanup.get("final_quiescence_verified") is not True
+        or cleanup.get("final_quiescence_remaining_pids") != 0
     ):
         return 1, f"FAIL: cleanup verification did not PASS: {cleanup}"
 
@@ -3361,13 +4168,58 @@ def check_manifest(evidence_dir, target_sha, expected_script_sha256, expected_va
 def main():
     if len(sys.argv) < 2:
         print(
-            "usage: qualify_validate.py <microvm|google-worker|native|resource|workers|manifest|trace-podman|cleanup|stop-observer|prepare-evidence-dir|verify-evidence-dir|verify-elf|wait-event|active-proc-add|active-proc-remove|proc-starttime> ...",
+            "usage: qualify_validate.py <microvm|google-worker|native|resource|workers|manifest|trace-podman|cleanup|stop-observer|prepare-evidence-dir|verify-evidence-dir|verify-elf|wait-event|active-proc-add|active-proc-remove|proc-starttime|write-ev|append-ev|retain-bin|capture-inventory|exec-in-ev|register-observer|run-supervised> ...",
             file=sys.stderr,
         )
         sys.exit(1)
     mode = sys.argv[1]
     if mode == "trace-podman":
         sys.exit(cmd_trace_podman(sys.argv[2:]))
+    elif mode == "write-ev":
+        rest = sys.argv[2:]
+        subdir = None
+        fmode = 0o600
+        while rest and rest[0].startswith("--"):
+            opt = rest.pop(0)
+            if opt == "--subdir" and rest:
+                subdir = rest.pop(0)
+            elif opt == "--mode" and rest:
+                fmode = int(rest.pop(0), 8)
+            else:
+                print(f"FAIL: invalid write-ev option {opt!r}", file=sys.stderr)
+                sys.exit(1)
+        if len(rest) != 2:
+            print("FAIL: usage: write-ev [--subdir bin] [--mode 0600] <ev_dir> <name>", file=sys.stderr)
+            sys.exit(1)
+        sys.exit(cmd_write_ev(rest[0], rest[1], subdir=subdir, mode=fmode))
+    elif mode == "append-ev":
+        rest = sys.argv[2:]
+        unique = False
+        if rest and rest[0] == "--unique":
+            unique = True
+            rest = rest[1:]
+        if len(rest) != 3:
+            print("FAIL: usage: append-ev [--unique] <ev_dir> <name> <line>", file=sys.stderr)
+            sys.exit(1)
+        sys.exit(cmd_append_ev(rest[0], rest[1], rest[2], unique=unique))
+    elif mode == "retain-bin":
+        rest = sys.argv[2:]
+        do_strip = False
+        if rest and rest[0] == "--strip":
+            do_strip = True
+            rest = rest[1:]
+        if len(rest) != 3:
+            print("FAIL: usage: retain-bin [--strip] <ev_dir> <src_path> <dest_name>", file=sys.stderr)
+            sys.exit(1)
+        sys.exit(cmd_retain_bin(rest[0], rest[1], rest[2], do_strip=do_strip))
+    elif mode == "capture-inventory" and len(sys.argv) == 5:
+        sys.exit(cmd_capture_inventory(sys.argv[2], sys.argv[3], sys.argv[4]))
+    elif mode == "exec-in-ev":
+        sys.exit(cmd_exec_in_ev(sys.argv[2:]))
+    elif mode == "register-observer" and len(sys.argv) == 5:
+        sys.exit(cmd_register_observer(sys.argv[2], sys.argv[3], sys.argv[4]))
+    elif mode == "run-supervised":
+        sys.exit(cmd_run_supervised(sys.argv[2:]))
     elif mode == "active-proc-add" and len(sys.argv) >= 5:
         sys.exit(cmd_active_proc_add(sys.argv[2], sys.argv[3], sys.argv[4]))
     elif mode == "active-proc-remove" and len(sys.argv) >= 4:
@@ -3384,7 +4236,8 @@ def main():
     elif mode == "cleanup" and len(sys.argv) >= 10:
         sys.exit(cmd_cleanup(*sys.argv[2:10]))
     elif mode == "verify-elf" and len(sys.argv) >= 7:
-        sys.exit(cmd_verify_elf(*sys.argv[2:7]))
+        ev_dir = sys.argv[7] if len(sys.argv) >= 8 else None
+        sys.exit(cmd_verify_elf(*sys.argv[2:7], evidence_dir=ev_dir))
     elif mode == "wait-event" and len(sys.argv) >= 6:
         sys.exit(cmd_wait_event(*sys.argv[2:6]))
     elif mode == "microvm" and len(sys.argv) >= 3:

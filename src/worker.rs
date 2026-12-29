@@ -50,10 +50,15 @@ pub struct Worker {
     native: Option<Native>,
     container_id: Mutex<Option<String>>,
     child: Mutex<Child>,
+    creator_exited: AtomicBool,
     state: Mutex<State>,
     began: Instant,
     #[cfg(test)]
     duplicate_close_entries: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    defer_kill: AtomicBool,
+    #[cfg(test)]
+    kill_wait_ms: std::sync::atomic::AtomicU64,
 }
 
 struct Native {
@@ -81,7 +86,7 @@ pub struct StartError {
     pub message: String,
     /// Whether the container is confirmed gone.
     pub clean: bool,
-    pub container_id: Option<String>,
+    pub worker: Option<Arc<Worker>>,
 }
 
 #[derive(Deserialize)]
@@ -136,7 +141,7 @@ impl Worker {
         let failed = |message: String| StartError {
             message,
             clean: true,
-            container_id: None,
+            worker: None,
         };
         let lease = random_hex(32).map_err(|e| failed(format!("no random source: {e}")))?;
         let outbox = Arc::new(Outbox::default());
@@ -184,6 +189,7 @@ impl Worker {
             native,
             container_id: Mutex::new(None),
             child: Mutex::new(child),
+            creator_exited: AtomicBool::new(false),
             state: Mutex::new(State {
                 ready: Some(ready_tx),
                 ..State::default()
@@ -191,6 +197,10 @@ impl Worker {
             began: Instant::now(),
             #[cfg(test)]
             duplicate_close_entries: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            defer_kill: AtomicBool::new(false),
+            #[cfg(test)]
+            kill_wait_ms: std::sync::atomic::AtomicU64::new(5000),
         });
 
         std::thread::spawn(move || outbox.write_to(stdin));
@@ -223,7 +233,7 @@ impl Worker {
         Err(StartError {
             message: format!("{reason}: {text}"),
             clean,
-            container_id: worker.container_id(),
+            worker: (!clean).then_some(worker),
         })
     }
 
@@ -552,6 +562,72 @@ impl Worker {
                 .is_some_and(|c| c.live && c.tool.operations.iter().any(|op| op == operation))
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_defer_kill_for_test(&self, defer: bool, kill_wait_ms: u64) {
+        self.defer_kill.store(defer, Ordering::SeqCst);
+        self.kill_wait_ms.store(kill_wait_ms, Ordering::SeqCst);
+    }
+
+    fn effective_wait(&self, default_wait: Duration) -> Duration {
+        #[cfg(test)]
+        {
+            if self.defer_kill.load(Ordering::SeqCst) {
+                return Duration::from_millis(self.kill_wait_ms.load(Ordering::SeqCst));
+            }
+        }
+        default_wait
+    }
+
+    fn confirm_creator_exited(&self, child: &mut Child, wait_dur: Duration) -> bool {
+        if self.creator_exited.load(Ordering::SeqCst) {
+            return true;
+        }
+        match child.try_wait() {
+            Ok(Some(_)) => {
+                self.creator_exited.store(true, Ordering::SeqCst);
+                return true;
+            }
+            Ok(None) => {}
+            Err(_) => return false,
+        }
+        #[cfg(test)]
+        let defer = self.defer_kill.load(Ordering::SeqCst);
+        #[cfg(not(test))]
+        let defer = false;
+        if !defer {
+            let _ = child.kill();
+        }
+        let wait = self.effective_wait(wait_dur);
+        if podman::wait_until(child, Instant::now() + wait).is_some() {
+            self.creator_exited.store(true, Ordering::SeqCst);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Retry cleanup for a `DirtyWorker`, confirming creator termination before
+    /// inspecting or trusting Podman container inventory.
+    pub fn cleanup_retry(&self, config: &crate::config::Config) -> bool {
+        let mut child = self.child.lock().unwrap();
+        if !self.confirm_creator_exited(&mut child, Duration::from_secs(5)) {
+            crate::log(&format!(
+                "worker {} cleanup failed: creator process did not terminate",
+                self.name
+            ));
+            return false;
+        }
+        self.record_container_id(config);
+        let cid = self.container_id();
+        match podman::remove_worker(config, &self.workspace.id, &self.name, cid.as_deref()) {
+            Ok(()) => true,
+            Err(e) => {
+                crate::log(&format!("worker {} cleanup failed: {e}", self.name));
+                false
+            }
+        }
+    }
+
     /// Revoke, ask the guest to exit, then force removal. Returns whether the
     /// container is confirmed gone.
     pub fn stop(&self, controller: &Controller) -> bool {
@@ -564,17 +640,19 @@ impl Worker {
         let mut child = self.child.lock().unwrap();
         let graceful = podman::wait_until(&mut child, began + config.limits.stop_grace()).is_some();
         let creator_exited = if graceful {
+            self.creator_exited.store(true, Ordering::SeqCst);
             true
         } else {
             // Best-effort removal so an attached `podman run` can exit promptly.
             self.record_container_id(config);
             let cid = self.container_id();
             let _ = podman::remove_worker(config, &self.workspace.id, &self.name, cid.as_deref());
-            if podman::wait_until(&mut child, Instant::now() + Duration::from_secs(5)).is_some() {
+            let post_rm_wait = self.effective_wait(Duration::from_secs(5));
+            if podman::wait_until(&mut child, Instant::now() + post_rm_wait).is_some() {
+                self.creator_exited.store(true, Ordering::SeqCst);
                 true
             } else {
-                let _ = child.kill();
-                podman::wait_until(&mut child, Instant::now() + Duration::from_secs(5)).is_some()
+                self.confirm_creator_exited(&mut child, Duration::from_secs(5))
             }
         };
         let result = if !creator_exited {
@@ -689,9 +767,12 @@ mod tests {
             native: Some(Native { session, relay }),
             container_id: Mutex::new(None),
             child: Mutex::new(child),
+            creator_exited: AtomicBool::new(false),
             state: Mutex::new(State::default()),
             began: Instant::now(),
             duplicate_close_entries: std::sync::atomic::AtomicUsize::new(0),
+            defer_kill: AtomicBool::new(false),
+            kill_wait_ms: std::sync::atomic::AtomicU64::new(5000),
         });
 
         let (at_write_tx, at_write_rx) = channel();

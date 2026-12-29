@@ -11,6 +11,7 @@ const LABEL: &str = "io.workspaces-mcp.instance";
 const WORKSPACE_LABEL: &str = "io.workspaces-mcp.workspace";
 const WORKER_LABEL: &str = "io.workspaces-mcp.worker";
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
+const KILL_WAIT: Duration = Duration::from_secs(5);
 const MAX_OUTPUT: u64 = 256 * 1024;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -51,7 +52,15 @@ pub fn wait_until(child: &mut Child, deadline: Instant) -> Option<std::process::
 }
 
 /// Run a management command and return its exit code and standard output.
-fn run(mut command: Command) -> Result<(i32, String), String> {
+fn run(command: Command) -> Result<(i32, String), String> {
+    run_with_timeouts(command, COMMAND_TIMEOUT, KILL_WAIT)
+}
+
+fn run_with_timeouts(
+    mut command: Command,
+    command_timeout: Duration,
+    kill_wait: Duration,
+) -> Result<(i32, String), String> {
     let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -65,10 +74,12 @@ fn run(mut command: Command) -> Result<(i32, String), String> {
         let result = stdout.take(MAX_OUTPUT + 1).read_to_string(&mut text);
         let _ = tx.send(result.map(|_| text));
     });
-    let deadline = Instant::now() + COMMAND_TIMEOUT;
+    let deadline = Instant::now() + command_timeout;
     let Some(status) = wait_until(&mut child, deadline) else {
         let _ = child.kill();
-        let _ = child.wait();
+        if wait_until(&mut child, Instant::now() + kill_wait).is_none() {
+            return Err("podman command timed out and process did not terminate".into());
+        }
         return Err("podman command timed out".into());
     };
     let text = rx
@@ -530,5 +541,36 @@ sys.exit(2)
         assert_eq!(remaining_after_late[0]["id"], cid_2);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn run_with_timeouts_is_bounded() {
+        let mut cmd = Command::new("sleep");
+        cmd.arg("30");
+        let began = Instant::now();
+        let res = run_with_timeouts(cmd, Duration::from_millis(50), Duration::from_secs(2));
+        let elapsed = began.elapsed();
+        assert!(
+            matches!(res, Err(ref msg) if msg.starts_with("podman command timed out")),
+            "unexpected result: {res:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "timed-out management command wait was not bounded: {elapsed:?}"
+        );
+
+        let mut cmd2 = Command::new("sleep");
+        cmd2.arg("30");
+        let began2 = Instant::now();
+        let res2 = run_with_timeouts(cmd2, Duration::from_millis(30), Duration::ZERO);
+        let elapsed2 = began2.elapsed();
+        assert!(
+            matches!(res2, Err(ref msg) if msg.starts_with("podman command timed out")),
+            "unexpected result with zero kill_wait: {res2:?}"
+        );
+        assert!(
+            elapsed2 < Duration::from_secs(1),
+            "zero kill_wait exceeded bound: {elapsed2:?}"
+        );
     }
 }

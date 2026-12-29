@@ -7,16 +7,19 @@ need Python. Results are host-specific, so keep them under /evidence/.
 """
 
 import argparse
+import atexit
 import datetime
+import errno
 import hashlib
 import json
 import os
 import pathlib
 import platform
 import re as _re
-import shutil
+import secrets
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -98,27 +101,208 @@ def sample(pid, settle, seconds):
     }
 
 
+_DIR_OPEN_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+_SCRATCH_REGISTRY = {}
+
+
+def _close_scratch_fds():
+    for rec in _SCRATCH_REGISTRY.values():
+        for key in ("dir_fd", "parent_fd"):
+            fd = rec.get(key)
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+                rec[key] = None
+
+
+atexit.register(_close_scratch_fds)
+
+
+def _open_dir_nofollow_walk(path):
+    abs_path = os.path.abspath(str(path))
+    parts = [p for p in abs_path.split("/") if p]
+    fd = os.open("/", _DIR_OPEN_FLAGS)
+    try:
+        for part in parts:
+            next_fd = os.open(part, _DIR_OPEN_FLAGS, dir_fd=fd)
+            os.close(fd)
+            fd = next_fd
+        return fd
+    except Exception:
+        os.close(fd)
+        raise
+
+
+def _clear_dir_at(dir_fd):
+    """Recursively remove entries inside dir_fd without following symlinks."""
+    ok = True
+    try:
+        names = list(os.listdir(dir_fd))
+    except OSError:
+        return False
+    for name in names:
+        if name in (".", ".."):
+            continue
+        try:
+            st = os.lstat(name, dir_fd=dir_fd)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            ok = False
+            continue
+        if stat.S_ISDIR(st.st_mode):
+            try:
+                child_fd = os.open(name, _DIR_OPEN_FLAGS, dir_fd=dir_fd)
+            except OSError:
+                ok = False
+                continue
+            try:
+                cst = os.fstat(child_fd)
+                if cst.st_dev != st.st_dev or cst.st_ino != st.st_ino:
+                    ok = False
+                    continue
+                if not _clear_dir_at(child_fd):
+                    ok = False
+                    continue
+            finally:
+                os.close(child_fd)
+            try:
+                os.rmdir(name, dir_fd=dir_fd)
+            except OSError:
+                ok = False
+        else:
+            try:
+                os.unlink(name, dir_fd=dir_fd)
+            except FileNotFoundError:
+                pass
+            except OSError:
+                ok = False
+    return ok
+
+
 def _make_scratch(base, prefix):
-    if base is not None:
-        base_path = pathlib.Path(base)
-        base_path.mkdir(parents=True, exist_ok=True)
-        os.chmod(base_path, 0o700)
-        root = pathlib.Path(tempfile.mkdtemp(prefix=prefix, dir=str(base_path)))
-    else:
-        root = pathlib.Path(tempfile.mkdtemp(prefix=prefix))
-    os.chmod(root, 0o700)
-    return root
+    my_uid = os.getuid()
+    parent_fd = None
+    dir_fd = None
+    try:
+        if base is not None:
+            abs_base = os.path.abspath(str(base))
+            base_parent = os.path.dirname(abs_base)
+            base_leaf = os.path.basename(abs_base)
+            if not base_leaf or base_leaf in (".", ".."):
+                raise OSError(errno.EINVAL, f"invalid scratch base directory: {base}")
+            gp_fd = _open_dir_nofollow_walk(base_parent)
+            try:
+                try:
+                    os.mkdir(base_leaf, 0o700, dir_fd=gp_fd)
+                except FileExistsError:
+                    pass
+                parent_fd = os.open(base_leaf, _DIR_OPEN_FLAGS, dir_fd=gp_fd)
+            finally:
+                os.close(gp_fd)
+            pst = os.fstat(parent_fd)
+            if pst.st_uid != my_uid or (pst.st_mode & 0o077) != 0:
+                raise OSError(errno.EPERM, f"scratch base directory ownership/mode invalid: {abs_base}")
+            actual_parent = os.readlink(f"/proc/self/fd/{parent_fd}")
+            if actual_parent != abs_base:
+                raise OSError(errno.ESTALE, f"scratch base directory path mismatch: {actual_parent!r} != {abs_base!r}")
+        else:
+            parent_fd = _open_dir_nofollow_walk(tempfile.gettempdir())
+            pst = os.fstat(parent_fd)
+            private_ok = pst.st_uid == my_uid and (pst.st_mode & 0o077) == 0
+            sticky_ok = bool(pst.st_mode & stat.S_ISVTX)
+            if not (private_ok or sticky_ok):
+                raise OSError(errno.EPERM, "default temp directory lacks private ownership or sticky bit")
+            actual_parent = os.readlink(f"/proc/self/fd/{parent_fd}")
+
+        leaf = None
+        for _ in range(16):
+            candidate = f"{prefix}{secrets.token_hex(8)}"
+            try:
+                os.mkdir(candidate, 0o700, dir_fd=parent_fd)
+                leaf = candidate
+                break
+            except FileExistsError:
+                continue
+        if leaf is None:
+            raise OSError(errno.EEXIST, "could not allocate unique scratch directory")
+        dir_fd = os.open(leaf, _DIR_OPEN_FLAGS, dir_fd=parent_fd)
+        os.fchmod(dir_fd, 0o700)
+        dst = os.fstat(dir_fd)
+        if dst.st_uid != my_uid or (dst.st_mode & 0o077) != 0:
+            raise OSError(errno.EPERM, "created scratch directory failed ownership/mode verification")
+        actual_dir = os.readlink(f"/proc/self/fd/{dir_fd}")
+        if actual_dir != os.path.join(actual_parent, leaf):
+            raise OSError(errno.ESTALE, f"created scratch directory path mismatch: {actual_dir!r}")
+        _SCRATCH_REGISTRY[actual_dir] = {
+            "parent_fd": parent_fd,
+            "parent_dev": pst.st_dev,
+            "parent_ino": pst.st_ino,
+            "parent_path": actual_parent,
+            "leaf": leaf,
+            "dir_fd": dir_fd,
+            "dev": dst.st_dev,
+            "ino": dst.st_ino,
+            "canonical_path": actual_dir,
+            "removed": False,
+        }
+        parent_fd = None
+        dir_fd = None
+        return pathlib.Path(actual_dir)
+    finally:
+        if dir_fd is not None:
+            os.close(dir_fd)
+        if parent_fd is not None:
+            os.close(parent_fd)
 
 
 def _remove_scratch(root):
     if root is None:
         return True
+    key = os.path.abspath(str(root))
+    rec = _SCRATCH_REGISTRY.get(key)
+    if rec is None:
+        return False
+    if rec["removed"]:
+        return True
+    parent_fd = rec["parent_fd"]
+    dir_fd = rec["dir_fd"]
+    if parent_fd is None or dir_fd is None:
+        return False
+    my_uid = os.getuid()
     try:
-        if root.exists():
-            shutil.rmtree(root)
+        if os.readlink(f"/proc/self/fd/{parent_fd}") != rec["parent_path"]:
+            return False
+        if os.readlink(f"/proc/self/fd/{dir_fd}") != rec["canonical_path"]:
+            return False
+        pst = os.fstat(parent_fd)
+        dst = os.fstat(dir_fd)
+        if pst.st_dev != rec["parent_dev"] or pst.st_ino != rec["parent_ino"]:
+            return False
+        if dst.st_dev != rec["dev"] or dst.st_ino != rec["ino"] or dst.st_uid != my_uid:
+            return False
+        lst = os.lstat(rec["leaf"], dir_fd=parent_fd)
+        if not stat.S_ISDIR(lst.st_mode) or lst.st_dev != rec["dev"] or lst.st_ino != rec["ino"]:
+            return False
+        if not _clear_dir_at(dir_fd):
+            return False
+        if os.readlink(f"/proc/self/fd/{parent_fd}") != rec["parent_path"]:
+            return False
+        lst2 = os.lstat(rec["leaf"], dir_fd=parent_fd)
+        if not stat.S_ISDIR(lst2.st_mode) or lst2.st_dev != rec["dev"] or lst2.st_ino != rec["ino"]:
+            return False
+        os.close(dir_fd)
+        rec["dir_fd"] = None
+        dir_fd = None
+        os.rmdir(rec["leaf"], dir_fd=parent_fd)
+        os.close(parent_fd)
+        rec["parent_fd"] = None
+        rec["removed"] = True
+        return True
     except OSError:
         return False
-    return not root.exists()
 
 
 class FakeGoogle:

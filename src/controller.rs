@@ -13,7 +13,6 @@ use crate::config::{Config, Found, ProviderKind, Workspace};
 use crate::host::{self, Host, Room};
 use crate::manifest::{self, Manifest, Tool};
 use crate::native::{self, Login, Session};
-use crate::podman;
 use crate::provider::Provider;
 use crate::worker::{Event, Worker, random_hex};
 use serde_json::{Map, Value};
@@ -92,9 +91,7 @@ struct Slot {
 }
 
 struct DirtyWorker {
-    name: String,
-    workspace: String,
-    container_id: Option<String>,
+    worker: Arc<Worker>,
 }
 
 enum Phase {
@@ -660,13 +657,7 @@ impl Controller {
         };
         slot.start_at = None;
         drop(state);
-        let removed = podman::remove_worker(
-            &self.config,
-            &dirty.workspace,
-            &dirty.name,
-            dirty.container_id.as_deref(),
-        )
-        .is_ok();
+        let removed = dirty.worker.cleanup_retry(&self.config);
         let mut state = self.state.lock().unwrap();
         self.changed.notify_all();
         let slot = state.slot(index);
@@ -705,7 +696,6 @@ impl Controller {
             Some(slot) => slot.account.clone(),
             None => return Err(None),
         };
-        let workspace_id = ws.id.clone();
         let suffix = random_hex(6).map_err(|_| None)?;
         let name = format!("wsmcp-{}-{}-{suffix}", self.config.instance, ws.id);
         let began = Instant::now();
@@ -725,10 +715,8 @@ impl Controller {
             }
             Err(e) => {
                 crate::log(&format!("worker {name} failed to start: {}", e.message));
-                Err((!e.clean).then_some(DirtyWorker {
-                    name,
-                    workspace: workspace_id,
-                    container_id: e.container_id,
+                Err((!e.clean).then(|| DirtyWorker {
+                    worker: e.worker.expect("dirty start error retains worker"),
                 }))
             }
         }
@@ -837,7 +825,7 @@ impl Controller {
         }
     }
 
-    fn retire(&self, index: u64, worker: &Worker) {
+    fn retire(&self, index: u64, worker: &Arc<Worker>) {
         let steady = worker.age() >= STEADY;
         let clean = worker.stop(self);
         let mut state = self.state.lock().unwrap();
@@ -856,9 +844,7 @@ impl Controller {
             state.workers -= 1;
         } else {
             slot.phase = Phase::Dirty(DirtyWorker {
-                name: worker.name.clone(),
-                workspace: worker.workspace.id.clone(),
-                container_id: worker.container_id(),
+                worker: worker.clone(),
             });
             slot.retry();
         }
@@ -1563,7 +1549,7 @@ sys.exit(2)
             );
             match &st.slots[&alpha_index].phase {
                 Phase::Dirty(dirty) => {
-                    assert_eq!(dirty.container_id.as_deref(), Some(cid_b.as_str()))
+                    assert_eq!(dirty.worker.container_id().as_deref(), Some(cid_b.as_str()))
                 }
                 _ => panic!("alpha slot must remain Dirty until late container is confirmed gone"),
             }
@@ -1644,6 +1630,236 @@ sys.exit(2)
             serde_json::from_str(&fs::read_to_string(&state_path).unwrap()).unwrap();
         assert_eq!(state_final.as_array().unwrap().len(), 2);
         assert_bystanders_intact("sub-scenario C retry clean");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unconfirmed_creator_blocks_clean_even_with_empty_inventory_until_exit_and_late_container_removal()
+     {
+        let dir = std::env::temp_dir().join(format!(
+            "wsmcp-unconfirmed-creator-{}",
+            random_hex(8).unwrap()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let state_path = dir.join("state.json");
+        let rm_log = dir.join("rm.log");
+        let run_log = dir.join("run.log");
+        let release_flag = dir.join("release-creator");
+        let creator_exited_flag = dir.join("creator-exited");
+        let ps_calls_path = dir.join("ps-calls");
+        let mock = dir.join("mock-podman");
+
+        let cid_late = "a".repeat(64);
+        let cid_unrel = "9".repeat(64);
+        fs::write(
+            &state_path,
+            serde_json::json!([
+                {
+                    "id": cid_unrel,
+                    "name": "unrelated-app",
+                    "instance": "foreign-owner",
+                    "workspace": "other",
+                    "worker": "other-worker"
+                }
+            ])
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(&rm_log, "").unwrap();
+        fs::write(&run_log, "").unwrap();
+        fs::write(&ps_calls_path, "0").unwrap();
+
+        let script = format!(
+            r#"#!/usr/bin/env python3
+import json, pathlib, sys, time
+state_file = pathlib.Path({state:?})
+rm_log = pathlib.Path({rm_log:?})
+run_log = pathlib.Path({run_log:?})
+release_flag = pathlib.Path({release_flag:?})
+creator_exited_flag = pathlib.Path({creator_exited_flag:?})
+ps_calls_file = pathlib.Path({ps_calls:?})
+cid_late = {cid_late:?}
+raw = sys.argv[1:]
+args = list(raw)
+while args and args[0].startswith("--"):
+    args.pop(0)
+if args[0] == "run":
+    ws = next(a.split("=", 2)[2] for a in args if a.startswith("--label=io.workspaces-mcp.workspace="))
+    worker_name = next(a.split("=", 2)[2] for a in args if a.startswith("--label=io.workspaces-mcp.worker="))
+    inst = next(a.split("=", 2)[2] for a in args if a.startswith("--label=io.workspaces-mcp.instance="))
+    with open(run_log, "a") as fh:
+        fh.write(ws + "\n")
+    line = sys.stdin.readline()
+    sys.stdout.write(json.dumps({{"channel": "control", "id": 0, "payload": {{"ready": 1}}}}) + "\n")
+    sys.stdout.flush()
+    while not release_flag.exists():
+        time.sleep(0.02)
+    items = json.loads(state_file.read_text())
+    items.append({{
+        "id": cid_late,
+        "name": worker_name,
+        "instance": inst,
+        "workspace": ws,
+        "worker": worker_name,
+    }})
+    state_file.write_text(json.dumps(items))
+    creator_exited_flag.write_text("1")
+    sys.exit(0)
+items = json.loads(state_file.read_text())
+if args[0] == "ps":
+    n = int(ps_calls_file.read_text()) + 1
+    ps_calls_file.write_text(str(n))
+    filters = [a.split("=", 1)[1] for a in args if a.startswith("--filter=")]
+    for c in items:
+        ok = True
+        for f in filters:
+            _, kv = f.split("=", 1)
+            k, v = kv.split("=", 1)
+            if k == "io.workspaces-mcp.instance" and c["instance"] != v: ok = False
+            if k == "io.workspaces-mcp.workspace" and c["workspace"] != v: ok = False
+            if k == "io.workspaces-mcp.worker" and c["worker"] != v: ok = False
+        if ok:
+            print(c["id"])
+    sys.exit(0)
+if args[0] == "container" and args[1] == "exists":
+    t = args[2]
+    sys.exit(0 if any(c["id"] == t for c in items) else 1)
+if args[0] == "inspect":
+    t = args[-1]
+    for c in items:
+        if c["id"] == t:
+            print(json.dumps([{{
+                "Id": c["id"],
+                "Name": "/" + c["name"],
+                "Config": {{"Labels": {{
+                    "io.workspaces-mcp.instance": c["instance"],
+                    "io.workspaces-mcp.workspace": c["workspace"],
+                    "io.workspaces-mcp.worker": c["worker"],
+                }}}}
+            }}]))
+            sys.exit(0)
+    sys.exit(1)
+if args[0] == "rm":
+    t = args[-1]
+    with open(rm_log, "a") as fh:
+        fh.write(t + "\n")
+    new_items = [c for c in items if c["id"] != t]
+    state_file.write_text(json.dumps(new_items))
+    sys.exit(0 if len(new_items) < len(items) else 1)
+sys.exit(2)
+"#,
+            state = state_path.display().to_string(),
+            rm_log = rm_log.display().to_string(),
+            run_log = run_log.display().to_string(),
+            release_flag = release_flag.display().to_string(),
+            creator_exited_flag = creator_exited_flag.display().to_string(),
+            ps_calls = ps_calls_path.display().to_string(),
+            cid_late = cid_late,
+        );
+        fs::write(&mock, script).unwrap();
+        fs::set_permissions(&mock, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let accounts = dir.join("accounts");
+        fs::create_dir_all(&accounts).unwrap();
+        fs::set_permissions(&accounts, fs::Permissions::from_mode(0o700)).unwrap();
+        for name in ["alpha", "beta"] {
+            let p = accounts.join(format!("{name}.toml"));
+            fs::write(
+                &p,
+                "enabled = true\nalways_on = false\nservices = [\"calendar\"]\n",
+            )
+            .unwrap();
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let cfg_path = dir.join("workspaces.toml");
+        fs::write(
+            &cfg_path,
+            format!(
+                "instance = 'unconf-test'\nruntime_dir = '{0}/run'\n\
+                 [limits]\nmax_workers = 1\nmemory_reserve_mib = 0\ncpu_reserve_percent = 0\n\
+                 start_timeout_ms = 5000\nstop_grace_ms = 50\n\
+                 [podman]\npath = '{1}'\n\
+                 [accounts]\ndirectory = '{2}'\nprovider = 'synthetic'\n\
+                 adapter = 'mock'\nadapter_version = '1'\nimage = 'mock:1'\n",
+                dir.display(),
+                mock.display(),
+                accounts.display(),
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&cfg_path, fs::Permissions::from_mode(0o600)).unwrap();
+        let cfg = Config::load(&cfg_path).unwrap();
+        let controller = Controller::new_without_supervisor(cfg, cfg_path);
+        let alpha_index = controller.bind("alpha").unwrap();
+        let beta_index = controller.bind("beta").unwrap();
+
+        let worker = controller
+            .acquire(
+                alpha_index,
+                Instant::now() + Duration::from_secs(5),
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+        // Keep creator alive while Podman inventory has zero owned containers.
+        worker.set_defer_kill_for_test(true, 50);
+        {
+            let mut st = controller.state.lock().unwrap();
+            st.slot(alpha_index).active = 0;
+            st.slot(alpha_index).phase = Phase::Stopping;
+        }
+        controller.retire(alpha_index, &worker);
+        {
+            let st = controller.state.lock().unwrap();
+            assert_eq!(st.workers, 1);
+            assert!(matches!(st.slots[&alpha_index].phase, Phase::Dirty(_)));
+        }
+        assert!(!creator_exited_flag.exists());
+
+        // Retry clean() while inventory is empty for alpha/unconf-test and creator is still alive:
+        // clean() MUST refuse to release capacity and MUST NOT touch Podman inventory.
+        let ps_before = fs::read_to_string(&ps_calls_path).unwrap();
+        let st = controller.state.lock().unwrap();
+        let (st, cleaned_early) = controller.clean(st, alpha_index);
+        assert!(!cleaned_early);
+        assert_eq!(st.workers, 1);
+        assert!(matches!(st.slots[&alpha_index].phase, Phase::Dirty(_)));
+        drop(st);
+        assert_eq!(fs::read_to_string(&ps_calls_path).unwrap(), ps_before);
+
+        // Beta remains blocked because max_workers=1 capacity is still held.
+        let beta_res = controller.acquire(
+            beta_index,
+            Instant::now() + Duration::from_millis(150),
+            &AtomicBool::new(false),
+        );
+        assert!(matches!(beta_res, Err(CallError::Timeout)));
+        assert_eq!(fs::read_to_string(&run_log).unwrap(), "alpha\n");
+
+        // Now allow the creator to write cid_late and exit, restore normal cleanup, and retry.
+        fs::write(&release_flag, "1").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !creator_exited_flag.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(creator_exited_flag.exists());
+        worker.set_defer_kill_for_test(false, 5000);
+        let st = controller.state.lock().unwrap();
+        let (st, cleaned_final) = controller.clean(st, alpha_index);
+        assert!(cleaned_final);
+        assert_eq!(st.workers, 0);
+        assert!(matches!(st.slots[&alpha_index].phase, Phase::Empty));
+        drop(st);
+
+        assert_eq!(
+            fs::read_to_string(&rm_log).unwrap(),
+            format!("{cid_late}\n")
+        );
+        let remaining: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&state_path).unwrap()).unwrap();
+        assert_eq!(remaining.as_array().unwrap().len(), 1);
+        assert_eq!(remaining[0]["id"], cid_unrel);
 
         let _ = fs::remove_dir_all(&dir);
     }

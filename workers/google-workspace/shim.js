@@ -48,6 +48,7 @@ const stdin = process.stdin;
 const stdout = process.stdout;
 const currentCall = new AsyncLocalStorage();
 const openCalls = new Set();
+const waitingFlush = new Set();
 const pending = new Map();
 let nextRequest = 0;
 let lease;
@@ -61,18 +62,44 @@ function send(channel, id, payload) {
   return true;
 }
 
+function deliverReply(id, outcome) {
+  const reason = native?.explain(outcome.error?.message ?? outcome.result?.content?.[0]?.text);
+  const reply = reason ? { error: { code: -32001, message: reason } } : outcome;
+  if (!send('mcp', id, { jsonrpc: '2.0', id, ...reply })) {
+    send('mcp', id, { jsonrpc: '2.0', id, error: { code: -32603, message: 'result is too large' } });
+  }
+}
+
 function answer(id, outcome, immediate = false) {
-  if (!openCalls.delete(id)) return; // Cancelled, and already answered.
-  const deliverReply = () => {
-    const reason = native?.explain(outcome.error?.message ?? outcome.result?.content?.[0]?.text);
-    const reply = reason ? { error: { code: -32001, message: reason } } : outcome;
-    if (!send('mcp', id, { jsonrpc: '2.0', id, ...reply })) {
-      send('mcp', id, { jsonrpc: '2.0', id, error: { code: -32603, message: 'result is too large' } });
+  if (immediate) {
+    if (!openCalls.delete(id)) return;
+    waitingFlush.delete(id);
+    native?.cancelWait?.(id);
+    deliverReply(id, outcome);
+    return;
+  }
+  if (!openCalls.has(id) || waitingFlush.has(id)) return;
+  const waitSave = native?.flush?.(id) ?? null;
+  if (!waitSave) {
+    if (!openCalls.delete(id)) return;
+    deliverReply(id, outcome);
+    return;
+  }
+  waitingFlush.add(id);
+  waitSave.then((res) => {
+    waitingFlush.delete(id);
+    if (!openCalls.delete(id)) return;
+    if (res && res.ok === false) {
+      deliverReply(id, {
+        error: {
+          code: res.reason === 'cancelled' ? -32800 : -32001,
+          message: res.reason === 'cancelled' ? 'cancelled' : 'the renewed login could not be saved; try again later',
+        },
+      });
+      return;
     }
-  };
-  const pending = !immediate ? native?.flush?.() : null;
-  if (pending) pending.then(deliverReply);
-  else deliverReply();
+    deliverReply(id, outcome);
+  });
 }
 
 /** Translate a Google URL into an operation name and parameters. */
@@ -232,6 +259,7 @@ function deliver(message) {
 
 function cancel(id) {
   if (!openCalls.has(id)) return;
+  native?.cancelWait?.(id);
   answer(id, { error: { code: -32800, message: 'cancelled' } }, true);
   for (const request of [...pending.values()]) {
     if (request.call === id) request.destroy(new Error('the MCP call was cancelled'));
@@ -248,7 +276,8 @@ function start(init) {
       const ids = id === undefined ? [...openCalls] : [id];
       for (const each of ids) answer(each, { error: { code: -32001, message } }, true);
     };
-    native = prepare(ADAPTER, init, { send, failCall, context: () => currentCall.getStore() });
+    const isCallOpen = (id) => openCalls.has(id) && !waitingFlush.has(id);
+    native = prepare(ADAPTER, init, { send, failCall, context: () => currentCall.getStore(), isCallOpen });
     load();
     return;
   }

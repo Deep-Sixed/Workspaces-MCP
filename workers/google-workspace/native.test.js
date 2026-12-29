@@ -30,10 +30,12 @@ function makeTempDir() {
 }
 
 class Guest {
-  constructor(native, onOpen = () => 'refused by the test', { extraRequires = [], env = {} } = {}) {
+  constructor(native, onOpen = () => 'refused by the test', { extraRequires = [], env = {}, onSave = null } = {}) {
     this.files = { ...native.files };
     this.opened = [];
     this.replies = new Map();
+    this.replyLog = new Map();
+    this.onSave = onSave;
     this.next = 0;
     const requireArgs = [
       '--require', path.join(__dirname, 'offline.js'),
@@ -63,14 +65,23 @@ class Guest {
 
   receive({ channel, id, payload }, onOpen) {
     if (channel === 'mcp') {
-      this.replies.get(id)(payload);
+      const list = this.replyLog.get(id) || [];
+      list.push(payload);
+      this.replyLog.set(id, list);
+      const resolve = this.replies.get(id);
+      if (resolve) {
+        this.replies.delete(id);
+        resolve(payload);
+      }
     } else if (payload.ready) {
       this.isReady();
     } else if (payload.login_url) {
       this.offer(payload.login_url);
     } else if (payload.save) {
       this.files[payload.save.name] = payload.save.data;
-      this.write('control', id, { type: 'saved' });
+      const ack = () => this.write('control', id, { type: 'saved' });
+      if (this.onSave) this.onSave(payload.save, id, ack);
+      else ack();
     } else if (payload.open) {
       this.opened.push(`${payload.open.host}:${payload.open.port}`);
       this.write('relay', id, { closed: onOpen(payload.open) });
@@ -81,16 +92,29 @@ class Guest {
     this.process.stdin.write(JSON.stringify({ channel, id, payload }) + '\n');
   }
 
-  async request(method, params) {
+  async startRequest(method, params) {
     await this.ready;
     const id = ++this.next;
     const reply = new Promise((resolve) => this.replies.set(id, resolve));
     this.write('mcp', id, { jsonrpc: '2.0', id, method, params });
+    return { id, reply };
+  }
+
+  async request(method, params) {
+    const { reply } = await this.startRequest(method, params);
     return reply;
+  }
+
+  startCall(name, args = {}) {
+    return this.startRequest('tools/call', { name, arguments: args });
   }
 
   call(name, args = {}) {
     return this.request('tools/call', { name, arguments: args });
+  }
+
+  cancel(id) {
+    this.write('mcp', 0, { jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: id } });
   }
 
   stop() {
@@ -234,6 +258,12 @@ globalThis.fetch = async (input, init) => {
       headers: { 'content-type': 'application/json' },
     });
   }
+  if (mode === '400-invalid-request') {
+    return new Response(JSON.stringify({ error: 'invalid_request' }), {
+      status: 400,
+      headers: { 'content-type': 'application/json' },
+    });
+  }
   return new Response('temporary outage', { status: 500 });
 };
 `;
@@ -297,3 +327,76 @@ test('boundary race 500 renewal fails once without retries and preserves login',
   await guest.stop();
 });
 
+test('boundary race non-invalid_grant 400 preserves login and returns temporary renewal error', async () => {
+  const dir = makeTempDir();
+  const shift = writeBoundaryShiftPreload(dir);
+  const stub = writeFetchStubPreload(dir, '400-invalid-request');
+  const { guest: first } = await signIn([CALENDAR], 3_600_000);
+  const guest = new Guest({ scopes: [CALENDAR], files: first.files }, undefined, { extraRequires: [shift, stub.file] });
+  const reply = await guest.call('calendar_list');
+  assert.equal(reply.error?.code, -32001);
+  assert.match(reply.error.message, /could not be renewed right now \(400\)/);
+  assert.equal(guest.files.token, first.files.token);
+  assert.equal(Number(fs.readFileSync(stub.counterFile, 'utf8')), 1);
+  await guest.stop();
+});
+
+test('boundary race 200 renewal with missing saved ack fails closed with -32001', async () => {
+  const dir = makeTempDir();
+  const shift = writeBoundaryShiftPreload(dir);
+  const stub = writeFetchStubPreload(dir, '200');
+  const { guest: first } = await signIn([CALENDAR], 3_600_000);
+  const guest = new Guest(
+    { scopes: [CALENDAR], files: first.files },
+    undefined,
+    {
+      extraRequires: [shift, stub.file],
+      env: { WSMCP_TOKEN_SAVE_TIMEOUT_MS: '150' },
+      onSave(save, _id, ack) {
+        if (save.name === 'token') return; // Intentionally withhold saved acknowledgment.
+        ack();
+      },
+    },
+  );
+  const reply = await guest.call('calendar_list');
+  assert.equal(reply.error?.code, -32001);
+  assert.match(reply.error.message, /the renewed login could not be saved; try again later/);
+  assert.equal(reply.result, undefined);
+  await guest.stop();
+});
+
+test('cancellation while 200 renewal waits on saved ack replies -32800 and drops delayed reply', async () => {
+  const dir = makeTempDir();
+  const shift = writeBoundaryShiftPreload(dir);
+  const stub = writeFetchStubPreload(dir, '200');
+  const { guest: first } = await signIn([CALENDAR], 3_600_000);
+  let releaseAck = null;
+  let tokenSaveSeen;
+  const saveArrived = new Promise((resolve) => { tokenSaveSeen = resolve; });
+  const guest = new Guest(
+    { scopes: [CALENDAR], files: first.files },
+    undefined,
+    {
+      extraRequires: [shift, stub.file],
+      env: { WSMCP_TOKEN_SAVE_TIMEOUT_MS: '4000' },
+      onSave(save, _id, ack) {
+        if (save.name === 'token') {
+          releaseAck = ack;
+          tokenSaveSeen();
+          return;
+        }
+        ack();
+      },
+    },
+  );
+  const { id, reply } = await guest.startCall('calendar_list');
+  await saveArrived;
+  guest.cancel(id);
+  const cancelledReply = await reply;
+  assert.equal(cancelledReply.error?.code, -32800);
+  assert.match(cancelledReply.error.message, /cancelled/);
+  releaseAck();
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.equal(guest.replyLog.get(id)?.length, 1);
+  await guest.stop();
+});
