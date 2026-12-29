@@ -1239,14 +1239,34 @@ mod tests {
         let state_path = dir.join("state.json");
         let rm_log = dir.join("rm.log");
         let run_log = dir.join("run.log");
+        let event_log = dir.join("event.log");
         let ps_count_path = dir.join("ps.count");
         let cid_path = dir.join("next.cid");
         let creator_exited_path = dir.join("creator-exited-cleanly");
         let block_rm_path = dir.join("block-rm");
+        let corrupt_inspect_path = dir.join("corrupt-inspect");
         let lock_path = dir.join("mock.lock");
         let mock = dir.join("mock-podman");
 
-        fs::write(&state_path, "[]").unwrap();
+        let cid_unrel = "9".repeat(64);
+        let cid_collide = "8".repeat(64);
+        let initial_bystanders = serde_json::json!([
+            {
+                "id": cid_unrel,
+                "name": "other-app",
+                "instance": "unrelated-inst",
+                "workspace": "other",
+                "worker": "other-worker"
+            },
+            {
+                "id": cid_collide,
+                "name": "wsmcp-late-test-alpha-replaced",
+                "instance": "foreign-inst",
+                "workspace": "alpha",
+                "worker": "foreign-worker"
+            }
+        ]);
+        fs::write(&state_path, initial_bystanders.to_string()).unwrap();
         fs::write(&ps_count_path, "0").unwrap();
 
         let script = format!(
@@ -1256,10 +1276,12 @@ import fcntl, json, pathlib, sys, time
 state_file = pathlib.Path({state:?})
 rm_log = pathlib.Path({rm_log:?})
 run_log = pathlib.Path({run_log:?})
+event_log = pathlib.Path({event_log:?})
 ps_count_file = pathlib.Path({ps_count:?})
 cid_file = pathlib.Path({cid_file:?})
 creator_exited = pathlib.Path({creator_exited:?})
 block_rm = pathlib.Path({block_rm:?})
+corrupt_inspect = pathlib.Path({corrupt_inspect:?})
 lock_file = pathlib.Path({lock_file:?})
 
 def with_lock(fn):
@@ -1269,6 +1291,9 @@ def with_lock(fn):
             return fn()
         finally:
             fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+def log_event_locked(line):
+    event_log.write_text((event_log.read_text() if event_log.exists() else "") + line + "\n")
 
 args = sys.argv[1:]
 while args and args[0].startswith("--"):
@@ -1293,7 +1318,7 @@ if cmd == "run":
         time.sleep(0.01)
     else:
         sys.exit(2)
-    def add_late():
+    def add_late_and_exit():
         cid = cid_file.read_text().strip()
         items = json.loads(state_file.read_text())
         items.append({{
@@ -1304,8 +1329,10 @@ if cmd == "run":
             "worker": worker,
         }})
         state_file.write_text(json.dumps(items))
-    with_lock(add_late)
-    creator_exited.write_text("1")
+        log_event_locked(f"creator_added_late:{{cid}}")
+        creator_exited.write_text("1")
+        log_event_locked("creator_exiting")
+    with_lock(add_late_and_exit)
     sys.exit(0)
 
 if cmd == "ps":
@@ -1313,6 +1340,7 @@ if cmd == "ps":
     def list_matching():
         cnt = int(ps_count_file.read_text().strip() or "0") + 1
         ps_count_file.write_text(str(cnt))
+        log_event_locked(f"ps:{{cnt}}")
         items = json.loads(state_file.read_text())
         out = []
         for c in items:
@@ -1337,24 +1365,31 @@ if cmd == "container" and args[1] == "exists":
 
 if cmd == "inspect":
     t = args[-1]
-    c = with_lock(lambda: next((x for x in json.loads(state_file.read_text()) if x["id"] == t), None))
-    if c is None:
+    def do_inspect():
+        c = next((x for x in json.loads(state_file.read_text()) if x["id"] == t), None)
+        if c is None:
+            return None
+        inst = "foreign-owner" if (corrupt_inspect.exists() and c["id"] == "c" * 64) else c["instance"]
+        return {{
+            "Id": c["id"],
+            "Name": "/" + c["name"],
+            "Config": {{"Labels": {{
+                "io.workspaces-mcp.instance": inst,
+                "io.workspaces-mcp.workspace": c["workspace"],
+                "io.workspaces-mcp.worker": c["worker"],
+            }}}}
+        }}
+    obj = with_lock(do_inspect)
+    if obj is None:
         sys.exit(1)
-    print(json.dumps([{{
-        "Id": c["id"],
-        "Name": "/" + c["name"],
-        "Config": {{"Labels": {{
-            "io.workspaces-mcp.instance": c["instance"],
-            "io.workspaces-mcp.workspace": c["workspace"],
-            "io.workspaces-mcp.worker": c["worker"],
-        }}}}
-    }}]))
+    print(json.dumps([obj]))
     sys.exit(0)
 
 if cmd == "rm":
     t = args[-1]
     def do_rm():
         rm_log.write_text((rm_log.read_text() if rm_log.exists() else "") + t + "\n")
+        log_event_locked(f"rm:{{t}}")
         if block_rm.exists():
             return 1
         items = json.loads(state_file.read_text())
@@ -1368,10 +1403,12 @@ sys.exit(2)
             state = state_path.display().to_string(),
             rm_log = rm_log.display().to_string(),
             run_log = run_log.display().to_string(),
+            event_log = event_log.display().to_string(),
             ps_count = ps_count_path.display().to_string(),
             cid_file = cid_path.display().to_string(),
             creator_exited = creator_exited_path.display().to_string(),
             block_rm = block_rm_path.display().to_string(),
+            corrupt_inspect = corrupt_inspect_path.display().to_string(),
             lock_file = lock_path.display().to_string(),
         );
         fs::write(&mock, script).unwrap();
@@ -1422,11 +1459,32 @@ sys.exit(2)
         let alpha_index = controller.bind("alpha").unwrap();
         let beta_index = controller.bind("beta").unwrap();
 
+        let assert_bystanders_intact = |label: &str| {
+            let items: serde_json::Value =
+                serde_json::from_str(&fs::read_to_string(&state_path).unwrap()).unwrap();
+            let ids: Vec<&str> = items
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|c| c["id"].as_str().unwrap())
+                .collect();
+            assert!(
+                ids.contains(&cid_unrel.as_str()) && ids.contains(&cid_collide.as_str()),
+                "{label}: unrelated and colliding-name bystander containers must remain untouched"
+            );
+            if rm_log.exists() {
+                let rms = fs::read_to_string(&rm_log).unwrap();
+                assert!(!rms.contains(&cid_unrel), "{label}: cid_unrel removed");
+                assert!(!rms.contains(&cid_collide), "{label}: cid_collide removed");
+            }
+        };
+
         // Sub-scenario A: late container created after initial pre-exit removal check
-        // and creator exits cleanly within 5s. Post-exit sweep must remove it by ID.
+        // and creator exits cleanly within 5s. Final inventory & removal happen AFTER creator exit.
         let cid_a = "a".repeat(64);
         fs::write(&cid_path, &cid_a).unwrap();
         fs::write(&ps_count_path, "0").unwrap();
+        fs::write(&event_log, "").unwrap();
         let res_a = controller.acquire(
             alpha_index,
             Instant::now() + Duration::from_secs(5),
@@ -1437,14 +1495,29 @@ sys.exit(2)
             creator_exited_path.exists(),
             "mock creator in sub-scenario A must exit cleanly without hitting kill or timeout"
         );
-        assert!(
-            fs::read_to_string(&rm_log).unwrap().contains(&cid_a),
-            "late container cid_a must be removed by immutable ID"
-        );
+        let events_a: Vec<String> = fs::read_to_string(&event_log)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        let exit_idx_a = events_a
+            .iter()
+            .position(|e| e == "creator_exiting")
+            .expect("creator_exiting recorded in A");
+        let rm_idx_a = events_a
+            .iter()
+            .position(|e| e == &format!("rm:{cid_a}"))
+            .expect("rm:cid_a recorded in A");
+        let last_ps_idx_a = events_a
+            .iter()
+            .rposition(|e| e.starts_with("ps:"))
+            .expect("final ps recorded in A");
+        assert!(exit_idx_a < rm_idx_a && exit_idx_a < last_ps_idx_a);
+        assert_eq!(controller.state.lock().unwrap().workers, 0);
         let state_after_a: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(&state_path).unwrap()).unwrap();
-        assert_eq!(state_after_a.as_array().unwrap().len(), 0);
-        assert_eq!(controller.state.lock().unwrap().workers, 0);
+        assert_eq!(state_after_a.as_array().unwrap().len(), 2);
+        assert_bystanders_intact("sub-scenario A");
 
         // Sub-scenario B: late container removal fails -> slot stays Dirty and capacity
         // stays held (beta cannot start) until clean() removes the container.
@@ -1452,6 +1525,7 @@ sys.exit(2)
         fs::remove_file(&creator_exited_path).unwrap();
         fs::write(&cid_path, &cid_b).unwrap();
         fs::write(&ps_count_path, "0").unwrap();
+        fs::write(&event_log, "").unwrap();
         fs::write(&block_rm_path, "1").unwrap();
         let res_b = controller.acquire(
             alpha_index,
@@ -1463,10 +1537,24 @@ sys.exit(2)
             creator_exited_path.exists(),
             "mock creator in sub-scenario B must exit cleanly without hitting kill or timeout"
         );
+        let events_b: Vec<String> = fs::read_to_string(&event_log)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        let exit_idx_b = events_b
+            .iter()
+            .position(|e| e == "creator_exiting")
+            .expect("creator_exiting recorded in B");
+        let rm_idx_b = events_b
+            .iter()
+            .position(|e| e == &format!("rm:{cid_b}"))
+            .expect("rm:cid_b recorded in B");
+        assert!(exit_idx_b < rm_idx_b);
+        assert_bystanders_intact("sub-scenario B");
         let state_after_b: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(&state_path).unwrap()).unwrap();
-        assert_eq!(state_after_b.as_array().unwrap().len(), 1);
-        assert_eq!(state_after_b[0]["id"], cid_b);
+        assert_eq!(state_after_b.as_array().unwrap().len(), 3);
         {
             let st = controller.state.lock().unwrap();
             assert_eq!(
@@ -1503,10 +1591,59 @@ sys.exit(2)
         assert_eq!(st.workers, 0);
         assert!(matches!(st.slots[&alpha_index].phase, Phase::Empty));
         drop(st);
+        let state_after_b_clean: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&state_path).unwrap()).unwrap();
+        assert_eq!(state_after_b_clean.as_array().unwrap().len(), 2);
+        assert_bystanders_intact("sub-scenario B retry clean");
+
+        // Sub-scenario C: uncertain ownership (inspect returns foreign-owner) -> refuse rm,
+        // keep slot Dirty and capacity held; retry clean() once ownership verifies cleanly.
+        let cid_c = "c".repeat(64);
+        fs::remove_file(&creator_exited_path).unwrap();
+        fs::write(&cid_path, &cid_c).unwrap();
+        fs::write(&ps_count_path, "0").unwrap();
+        fs::write(&event_log, "").unwrap();
+        fs::write(&corrupt_inspect_path, "1").unwrap();
+        let res_c = controller.acquire(
+            alpha_index,
+            Instant::now() + Duration::from_secs(5),
+            &AtomicBool::new(false),
+        );
+        assert!(matches!(res_c, Err(CallError::Unavailable(_))));
+        assert!(creator_exited_path.exists());
+        assert!(
+            !fs::read_to_string(&rm_log).unwrap().contains(&cid_c),
+            "cid_c must NOT be removed while inspected ownership is mismatched"
+        );
+        {
+            let st = controller.state.lock().unwrap();
+            assert_eq!(st.workers, 1);
+            assert!(matches!(st.slots[&alpha_index].phase, Phase::Dirty(_)));
+        }
+        let beta_res_c = controller.acquire(
+            beta_index,
+            Instant::now() + Duration::from_millis(150),
+            &AtomicBool::new(false),
+        );
+        assert!(matches!(beta_res_c, Err(CallError::Timeout)));
+        assert_eq!(
+            fs::read_to_string(&run_log).unwrap(),
+            "alpha\nalpha\nalpha\n"
+        );
+        assert_bystanders_intact("sub-scenario C blocked");
+
+        fs::remove_file(&corrupt_inspect_path).unwrap();
+        let st = controller.state.lock().unwrap();
+        let (st, cleaned_c) = controller.clean(st, alpha_index);
+        assert!(cleaned_c);
+        assert_eq!(st.workers, 0);
+        assert!(matches!(st.slots[&alpha_index].phase, Phase::Empty));
+        drop(st);
+        assert!(fs::read_to_string(&rm_log).unwrap().contains(&cid_c));
         let state_final: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(&state_path).unwrap()).unwrap();
-        assert_eq!(state_final.as_array().unwrap().len(), 0);
-        assert!(fs::read_to_string(&rm_log).unwrap().contains(&cid_b));
+        assert_eq!(state_final.as_array().unwrap().len(), 2);
+        assert_bystanders_intact("sub-scenario C retry clean");
 
         let _ = fs::remove_dir_all(&dir);
     }

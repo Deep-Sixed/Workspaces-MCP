@@ -124,6 +124,15 @@ export WSMCP_EVIDENCE_DIR="$EVIDENCE_DIR"
 exec {EVIDENCE_DIR_FD}<"$EVIDENCE_DIR"
 
 verify_evidence_dir() {
+  local fd_path
+  fd_path="$(readlink "/proc/self/fd/$EVIDENCE_DIR_FD")" || {
+    echo "FAIL: retained EVIDENCE_DIR_FD is invalid" >&2
+    return 1
+  }
+  if [ "$fd_path" != "$EVIDENCE_DIR" ]; then
+    echo "FAIL: EVIDENCE_DIR moved or replaced: fd=$fd_path expected=$EVIDENCE_DIR" >&2
+    return 1
+  fi
   python3 "$VALIDATOR_BIN" verify-evidence-dir "$EVIDENCE_DIR" >/dev/null
 }
 
@@ -202,7 +211,15 @@ capture_inventory() {
   return 0
 }
 
+ensure_cleanup_deadline_mono() {
+  if [ -z "${WSMCP_CLEANUP_DEADLINE_MONO:-}" ]; then
+    WSMCP_CLEANUP_DEADLINE_MONO="$(python3 -c 'import os, time; d = float(os.environ.get("WSMCP_CLEANUP_DEADLINE_SEC", "90")); print(f"{time.monotonic() + max(0.5, min(300.0, d)):.6f}")')"
+    export WSMCP_CLEANUP_DEADLINE_MONO
+  fi
+}
+
 run_owned_cleanup() {
+  ensure_cleanup_deadline_mono
   python3 "$VALIDATOR_BIN" cleanup \
     "$EVIDENCE_DIR" "$REAL_PODMAN" "$REPO_ROOT" "$WORKTREE" \
     "$RUN_ID" "$RUN_TOKEN" "$$" "$EVENTS_PID_FILE"
@@ -214,19 +231,36 @@ stop_observer_bounded() {
   local stop_rc=0
   local confirmed="false"
   local reaped=0
+  local stop_limit="15"
+  local poll_limit="2.0"
+  if [ -n "${WSMCP_CLEANUP_DEADLINE_MONO:-}" ]; then
+    local rem_sec
+    rem_sec="$(python3 -c 'import os, time; rem = float(os.environ["WSMCP_CLEANUP_DEADLINE_MONO"]) - time.monotonic(); print(f"{rem:.3f}")' 2>/dev/null || echo "0")"
+    stop_limit="$(python3 -c 'import sys; r = float(sys.argv[1]); print(f"{max(0.2, min(15.0, r)):.3f}" if r > 0 else "0")' "$rem_sec" 2>/dev/null || echo "0")"
+  fi
   OBSERVER_STOP_ATTEMPTED=1
-  timeout --signal=TERM --kill-after=5 15 \
-    python3 "$VALIDATOR_BIN" stop-observer "$EVENTS_PID_FILE" "$stop_json" "$RUN_TOKEN" "$EVIDENCE_DIR" || stop_rc=$?
+  if [ "$stop_limit" = "0" ]; then
+    stop_rc=124
+  else
+    timeout --signal=TERM --kill-after=2 "$stop_limit" \
+      python3 "$VALIDATOR_BIN" stop-observer "$EVENTS_PID_FILE" "$stop_json" "$RUN_TOKEN" "$EVIDENCE_DIR" || stop_rc=$?
+  fi
   if [ -s "$stop_json" ]; then
-    confirmed="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print("true" if (d.get("terminated_confirmed") is True and d.get("remaining_alive") == 0) else "false")' "$stop_json" 2>/dev/null || echo false)"
+    confirmed="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print("true" if (d.get("verification") in ("verified_pidfd_token", "already_exited") and d.get("terminated_confirmed") is True and d.get("process_state") in ("confirmed_terminated", "already_exited") and d.get("remaining_alive") == 0) else "false")' "$stop_json" 2>/dev/null || echo false)"
   fi
   if [ -n "$EVENTS_PID" ] && [ "$confirmed" = "true" ]; then
+    if [ -n "${WSMCP_CLEANUP_DEADLINE_MONO:-}" ]; then
+      poll_limit="$(python3 -c 'import os, time; rem = float(os.environ["WSMCP_CLEANUP_DEADLINE_MONO"]) - time.monotonic(); print(f"{max(0.0, min(2.0, rem)):.3f}")' 2>/dev/null || echo "0")"
+    fi
     # Never issue an unbounded wait on a live process; poll /proc until gone or zombie first.
-    if python3 - "$EVENTS_PID" <<'PY'
+    if python3 - "$EVENTS_PID" "$poll_limit" <<'PY'
 import pathlib, sys, time
 pid = int(sys.argv[1])
+budget = float(sys.argv[2])
+if budget <= 0:
+    sys.exit(1)
 stat_path = pathlib.Path(f"/proc/{pid}/stat")
-deadline = time.monotonic() + 2.0
+deadline = time.monotonic() + budget
 while time.monotonic() < deadline:
     try:
         text = stat_path.read_text()
@@ -269,6 +303,7 @@ cleanup_trap() {
   fi
   CLEANUP_RAN=1
   set +e
+  ensure_cleanup_deadline_mono
   if [ -n "$EVENTS_PID" ] && [ "$OBSERVER_STOP_ATTEMPTED" -eq 0 ]; then
     stop_observer_bounded "$EVIDENCE_DIR/observer-stop.json" >/dev/null 2>&1 || true
   fi
@@ -922,6 +957,7 @@ run_barrier_container "$BARRIER_INST" "$BARRIER_NAME" "$MOCK_IMAGE_ID" "observer
 STOP_OBSERVER_RC=0
 STOP_OBSERVER_EXIT=125
 verify_evidence_dir
+ensure_cleanup_deadline_mono
 stop_observer_bounded "$EVIDENCE_DIR/observer-stop.json" || true
 
 python3 - "$EVIDENCE_DIR/observer-status.json" "$EVIDENCE_DIR/observer-stop.json" \

@@ -1185,8 +1185,14 @@ def cmd_stop_observer(events_pid_file, out_json_path, run_token, evidence_dir=No
             doc["process_state"] = "invalid_config"
             write_out(doc)
             return 1
-        overall_deadline = began + deadline_sec
-        term_budget = min(5.0, deadline_sec * 0.7)
+        overall_deadline, shared_ok = _resolve_shared_deadline(began, deadline_sec)
+        if not shared_ok:
+            doc["verification"] = "invalid_shared_deadline"
+            doc["process_state"] = "invalid_config"
+            write_out(doc)
+            return 1
+        effective_budget = max(0.0, overall_deadline - began)
+        term_budget = min(5.0, effective_budget * 0.6)
 
         try:
             raw = read_pid_file()
@@ -1228,44 +1234,50 @@ def cmd_stop_observer(events_pid_file, out_json_path, run_token, evidence_dir=No
         try:
             doc["alive_before_stop"] = True
             doc["verification"] = "verified_pidfd_token"
-            doc["stop_signal"] = "SIGTERM"
-            try:
-                signal.pidfd_send_signal(fd, signal.SIGTERM)
-            except ProcessLookupError:
-                pass
-            term_deadline = min(overall_deadline, began + term_budget)
-            while time.monotonic() < term_deadline:
-                if _pidfd_state(fd, pid, cur_start, my_uid) == "dead":
-                    break
-                time.sleep(0.05)
-            state_after_term = _pidfd_state(fd, pid, cur_start, my_uid)
-            if state_after_term != "dead":
-                if state_after_term == "alive":
-                    doc["stop_signal"] = "SIGKILL"
-                    try:
-                        signal.pidfd_send_signal(fd, signal.SIGKILL)
-                    except ProcessLookupError:
-                        pass
-                while time.monotonic() < overall_deadline:
-                    if _pidfd_state(fd, pid, cur_start, my_uid) == "dead":
-                        break
-                    time.sleep(0.05)
-            final_state = _pidfd_state(fd, pid, cur_start, my_uid)
-            if final_state == "dead":
-                doc["terminated_confirmed"] = True
-                doc["process_state"] = "confirmed_terminated"
-                doc["remaining_alive"] = 0
-                doc["timed_out"] = False
-            elif final_state == "alive":
+            if overall_deadline <= time.monotonic():
                 doc["terminated_confirmed"] = False
                 doc["process_state"] = "still_alive"
                 doc["remaining_alive"] = 1
                 doc["timed_out"] = True
             else:
-                doc["terminated_confirmed"] = False
-                doc["process_state"] = "unknown_unverified"
-                doc["remaining_alive"] = None
-                doc["timed_out"] = True
+                doc["stop_signal"] = "SIGTERM"
+                try:
+                    signal.pidfd_send_signal(fd, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+                term_deadline = min(overall_deadline, began + term_budget)
+                while time.monotonic() < term_deadline:
+                    if _pidfd_state(fd, pid, cur_start, my_uid) == "dead":
+                        break
+                    time.sleep(0.05)
+                state_after_term = _pidfd_state(fd, pid, cur_start, my_uid)
+                if state_after_term != "dead":
+                    if state_after_term == "alive" and time.monotonic() < overall_deadline:
+                        doc["stop_signal"] = "SIGKILL"
+                        try:
+                            signal.pidfd_send_signal(fd, signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
+                    while time.monotonic() < overall_deadline:
+                        if _pidfd_state(fd, pid, cur_start, my_uid) == "dead":
+                            break
+                        time.sleep(0.05)
+                final_state = _pidfd_state(fd, pid, cur_start, my_uid)
+                if final_state == "dead":
+                    doc["terminated_confirmed"] = True
+                    doc["process_state"] = "confirmed_terminated"
+                    doc["remaining_alive"] = 0
+                    doc["timed_out"] = False
+                elif final_state == "alive":
+                    doc["terminated_confirmed"] = False
+                    doc["process_state"] = "still_alive"
+                    doc["remaining_alive"] = 1
+                    doc["timed_out"] = True
+                else:
+                    doc["terminated_confirmed"] = False
+                    doc["process_state"] = "unknown_unverified"
+                    doc["remaining_alive"] = None
+                    doc["timed_out"] = True
         finally:
             os.close(fd)
         write_out(doc)
@@ -1297,6 +1309,21 @@ def _parse_bounded_float_env(name, default, low, high):
     if not math.isfinite(val) or val < low or val > high:
         return None, False
     return val, True
+
+
+def _resolve_shared_deadline(began, local_sec):
+    """Clamp local_sec to optional shared WSMCP_CLEANUP_DEADLINE_MONO."""
+    raw = os.environ.get("WSMCP_CLEANUP_DEADLINE_MONO", "").strip()
+    local_deadline = began + local_sec
+    if not raw:
+        return local_deadline, True
+    try:
+        shared_mono = float(raw)
+    except ValueError:
+        return began, False
+    if not math.isfinite(shared_mono) or shared_mono <= 0.0:
+        return began, False
+    return min(local_deadline, shared_mono), True
 
 
 def cmd_cleanup(evidence_dir, real_podman, repo_root, worktree, run_id, run_token, runner_pid_str, events_pid_file):
@@ -1336,7 +1363,11 @@ def cmd_cleanup(evidence_dir, real_podman, repo_root, worktree, run_id, run_toke
     if not dl_ok:
         deadline_sec = 10.0
         cleanup_rc = 1
-    overall_deadline = cleanup_began + deadline_sec
+    overall_deadline, shared_ok = _resolve_shared_deadline(cleanup_began, deadline_sec)
+    if not shared_ok:
+        overall_deadline = cleanup_began + min(deadline_sec, 10.0)
+        cleanup_rc = 1
+    deadline_sec = round(max(0.0, overall_deadline - cleanup_began), 3)
 
     def rem(cap):
         nonlocal cleanup_timed_out, cleanup_rc
@@ -1907,32 +1938,66 @@ def cmd_prepare_evidence_dir(evidence_root, repo_root, run_subdir):
     my_uid = os.getuid()
     root_fd = None
     run_fd = None
+    created_leaf = False
     try:
+        actual_parent = os.readlink(f"/proc/self/fd/{parent_fd}")
+        candidate_root = os.path.join(actual_parent, leaf)
+        real_repo = os.path.realpath(repo_root)
+        if candidate_root == real_repo or candidate_root.startswith(real_repo + os.sep):
+            ig_rc, _, _, ig_to = run_bounded(["git", "-C", real_repo, "check-ignore", "-q", candidate_root], timeout=15)
+            if ig_to or ig_rc != 0:
+                sys.stderr.write(f"FAIL: evidence root inside repository must be git-ignored: {candidate_root}\n")
+                return 1
         try:
             os.mkdir(leaf, 0o700, dir_fd=parent_fd)
+            created_leaf = True
         except FileExistsError:
             pass
         try:
             root_fd = os.open(leaf, DIR_OPEN_FLAGS, dir_fd=parent_fd)
         except OSError as exc:
+            if created_leaf:
+                try:
+                    os.rmdir(leaf, dir_fd=parent_fd)
+                except OSError:
+                    pass
             sys.stderr.write(f"FAIL: evidence root is not a real directory or symlink rejected: {exc}\n")
             return 1
         actual_root = os.readlink(f"/proc/self/fd/{root_fd}")
         if actual_root != abs_root:
+            if created_leaf:
+                try:
+                    os.rmdir(leaf, dir_fd=parent_fd)
+                except OSError:
+                    pass
             sys.stderr.write(f"FAIL: evidence root resolved path mismatch: {actual_root!r} != {abs_root!r}\n")
             return 1
         root_st = os.fstat(root_fd)
         if root_st.st_uid != my_uid:
+            if created_leaf:
+                try:
+                    os.rmdir(leaf, dir_fd=parent_fd)
+                except OSError:
+                    pass
             sys.stderr.write(f"FAIL: evidence root owner uid={root_st.st_uid} != current uid={my_uid}\n")
             return 1
         if (root_st.st_mode & 0o077) != 0:
+            if created_leaf:
+                try:
+                    os.rmdir(leaf, dir_fd=parent_fd)
+                except OSError:
+                    pass
             sys.stderr.write(f"FAIL: evidence root mode {oct(root_st.st_mode & 0o777)} is too permissive\n")
             return 1
 
-        real_repo = os.path.realpath(repo_root)
         if actual_root == real_repo or actual_root.startswith(real_repo + os.sep):
             ig_rc, _, _, ig_to = run_bounded(["git", "-C", real_repo, "check-ignore", "-q", actual_root], timeout=15)
             if ig_to or ig_rc != 0:
+                if created_leaf:
+                    try:
+                        os.rmdir(leaf, dir_fd=parent_fd)
+                    except OSError:
+                        pass
                 sys.stderr.write(f"FAIL: evidence root inside repository must be git-ignored: {actual_root}\n")
                 return 1
 

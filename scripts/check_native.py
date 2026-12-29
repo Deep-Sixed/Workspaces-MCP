@@ -324,6 +324,15 @@ def remove_verified_worker_by_id(podman_bin, instance, workspace, worker_name, t
         return False, f"podman rm {cid} failed: {type(exc).__name__}: {exc}"
     if rm_res.returncode != 0:
         return False, f"podman rm {cid} exited {rm_res.returncode}: {rm_res.stderr.strip()}"
+    exists_cmd = [podman_bin, "container", "exists", cid]
+    try:
+        ex_res = subprocess.run(exists_cmd, capture_output=True, text=True, timeout=timeout)
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        return False, f"podman container exists {cid} failed: {type(exc).__name__}: {exc}"
+    if ex_res.returncode == 0:
+        return False, f"container {cid} still present after rm"
+    if ex_res.returncode != 1:
+        return False, f"podman container exists {cid} exited {ex_res.returncode}: {ex_res.stderr.strip()}"
     return True, cid
 
 
