@@ -4902,7 +4902,12 @@ def check_manifest(evidence_dir, target_sha, expected_script_sha256, expected_va
         rc, msg = _check_exit_zero(root / f"{gate}.exitcode", gate)
         if rc:
             return rc, msg
-        rc, msg = _check_inventory(root / f"{gate}.post-inventory.txt", f"{gate}.post-inventory", all_run_instances)
+        rc, msg = _check_inventory(
+            root / f"{gate}.post-inventory.txt",
+            f"{gate}.post-inventory",
+            all_run_instances,
+            forbidden_cids=all_known_cids,
+        )
         if rc:
             return rc, msg
         rc, msg = _check_pass_marker(root / f"{gate}.validation.txt", gate)

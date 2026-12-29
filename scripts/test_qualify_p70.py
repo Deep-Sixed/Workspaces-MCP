@@ -1822,6 +1822,71 @@ class OptionBSafetyTests(unittest.TestCase):
             )
             self.assertEqual(run_validator("manifest", str(root), COMMIT, SCRIPT_SHA, VALIDATOR_SHA).returncode, 1)
 
+    def test_option_b_post_gate_inventory_rejects_registered_cid_with_null_or_changed_labels(self):
+        manifest_helper = ResourceAndManifestTests()
+        with tempfile.TemporaryDirectory(prefix="wsmcp-optb-postinv-") as td:
+            root = pathlib.Path(td) / "run1"
+            manifest_helper._build_valid_evidence_dir(root)
+            self.assertEqual((root / "final-inventory.txt").read_text().strip(), "[]")
+            self.assertEqual(run_validator("manifest", str(root), COMMIT, SCRIPT_SHA, VALIDATOR_SHA).returncode, 0)
+
+            reg_first = json.loads((root / "worker-registry.jsonl").read_text().splitlines()[0])
+            worker_cid = reg_first["container_id"]
+            post_inv = root / "g2-microvm.post-inventory.txt"
+
+            # Registered worker CID with null Labels must fail even when final-inventory.txt is clean.
+            post_inv.write_text(
+                json.dumps([{"Id": worker_cid, "Names": ["worker-null-labels"], "Labels": None}]) + "\n"
+            )
+            res_null = run_validator("manifest", str(root), COMMIT, SCRIPT_SHA, VALIDATOR_SHA)
+            self.assertEqual(res_null.returncode, 1, res_null.stdout + res_null.stderr)
+            self.assertIn("g2-microvm.post-inventory", res_null.stdout)
+            self.assertIn(worker_cid, res_null.stdout)
+
+            # Registered worker CID with changed/unrelated Labels must fail even when final-inventory.txt is clean.
+            post_inv.write_text(
+                json.dumps([{
+                    "Id": worker_cid,
+                    "Names": ["worker-relabeled"],
+                    "Labels": {"io.workspaces-mcp.instance": "unrelated-other", "io.workspaces-mcp.workspace": "other"},
+                }]) + "\n"
+            )
+            res_changed = run_validator("manifest", str(root), COMMIT, SCRIPT_SHA, VALIDATOR_SHA)
+            self.assertEqual(res_changed.returncode, 1, res_changed.stdout + res_changed.stderr)
+            self.assertIn("g2-microvm.post-inventory", res_changed.stdout)
+            self.assertIn(worker_cid, res_changed.stdout)
+
+            # Registered probe/barrier CIDs with null Labels must also fail post-gate inventory checks.
+            for special_cid, cname in ((CID_PROBE, "probe-null"), (CID_BARRIER, "barrier-null")):
+                post_inv.write_text(
+                    json.dumps([{"Id": special_cid, "Names": [cname], "Labels": None}]) + "\n"
+                )
+                res_special = run_validator("manifest", str(root), COMMIT, SCRIPT_SHA, VALIDATOR_SHA)
+                self.assertEqual(res_special.returncode, 1, f"{cname}: {res_special.stdout}{res_special.stderr}")
+                self.assertIn(special_cid, res_special.stdout)
+
+            # Existing forbidden instance check still rejects an unregistered CID carrying a run-owned instance label.
+            post_inv.write_text(
+                json.dumps([{
+                    "Id": CID_LATE,
+                    "Names": ["wsmcp-late"],
+                    "Labels": {"io.workspaces-mcp.instance": "q12345678-g2"},
+                }]) + "\n"
+            )
+            res_inst = run_validator("manifest", str(root), COMMIT, SCRIPT_SHA, VALIDATOR_SHA)
+            self.assertEqual(res_inst.returncode, 1, res_inst.stdout + res_inst.stderr)
+            self.assertIn(CID_LATE, res_inst.stdout)
+
+            # Unrelated bystander container with null or unrelated labels must still pass.
+            post_inv.write_text(
+                json.dumps([
+                    {"Id": CID_UNREL_PLAIN, "Names": ["bystander-null"], "Labels": None},
+                    {"Id": CID_UNREL_LABELED, "Names": ["bystander-other"], "Labels": {"io.workspaces-mcp.instance": "unrelated-other"}},
+                ]) + "\n"
+            )
+            res_ok = run_validator("manifest", str(root), COMMIT, SCRIPT_SHA, VALIDATOR_SHA)
+            self.assertEqual(res_ok.returncode, 0, res_ok.stdout + res_ok.stderr)
+
     def test_option_b_s2_final_inventory_applied_across_success_failure_timeout_and_sigterm(self):
         leaked_obj = {
             "Id": CID_LATE,
