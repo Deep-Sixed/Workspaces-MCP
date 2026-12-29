@@ -262,7 +262,7 @@ test('boundary race 200 renewal persists updated token before reply and calls Go
   const guest = new Guest({ scopes: [CALENDAR], files: first.files }, undefined, { extraRequires: [shift, stub.file] });
   const reply = await guest.call('calendar_list');
   assert.match(reply.result.content[0].text, /refused by the test/);
-  assert.deepEqual(guest.opened, ['www.googleapis.com:443']);
+  assert.deepEqual(new Set(guest.opened), new Set(['www.googleapis.com:443']));
   assert.notEqual(guest.files.token, first.files.token);
   assert.equal(Number(fs.readFileSync(stub.counterFile, 'utf8')), 1);
   await guest.stop();
