@@ -13,6 +13,7 @@ The worker runs [gemini-cli-extensions/workspace](https://github.com/gemini-cli-
 | Reading and writing the server's two login files | Memory, plus `save` frames to the host |
 | Opening a browser | A `login_url` frame, during sign-in only |
 | A failed renewal | An error for that call, unless Google refused the login. The server alone would delete the login |
+| Library token refresh (`oauth2.googleapis.com/token`) | Redirected to the extension's `/refreshToken` service (when `grant_type=refresh_token`), holding normal replies until the renewed token is saved |
 | Feature settings | Only the services that the workspace may read |
 
 The tests load `offline.js` first, which ends the guest if it tries to use a real network. The image build runs them without one as well.

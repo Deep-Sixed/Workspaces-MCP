@@ -61,13 +61,18 @@ function send(channel, id, payload) {
   return true;
 }
 
-function answer(id, outcome) {
+function answer(id, outcome, immediate = false) {
   if (!openCalls.delete(id)) return; // Cancelled, and already answered.
-  const reason = native?.explain(outcome.error?.message ?? outcome.result?.content?.[0]?.text);
-  if (reason) outcome = { error: { code: -32001, message: reason } };
-  if (!send('mcp', id, { jsonrpc: '2.0', id, ...outcome })) {
-    send('mcp', id, { jsonrpc: '2.0', id, error: { code: -32603, message: 'result is too large' } });
-  }
+  const deliverReply = () => {
+    const reason = native?.explain(outcome.error?.message ?? outcome.result?.content?.[0]?.text);
+    const reply = reason ? { error: { code: -32001, message: reason } } : outcome;
+    if (!send('mcp', id, { jsonrpc: '2.0', id, ...reply })) {
+      send('mcp', id, { jsonrpc: '2.0', id, error: { code: -32603, message: 'result is too large' } });
+    }
+  };
+  const pending = !immediate ? native?.flush?.() : null;
+  if (pending) pending.then(deliverReply);
+  else deliverReply();
 }
 
 /** Translate a Google URL into an operation name and parameters. */
@@ -227,7 +232,7 @@ function deliver(message) {
 
 function cancel(id) {
   if (!openCalls.has(id)) return;
-  answer(id, { error: { code: -32800, message: 'cancelled' } });
+  answer(id, { error: { code: -32800, message: 'cancelled' } }, true);
   for (const request of [...pending.values()]) {
     if (request.call === id) request.destroy(new Error('the MCP call was cancelled'));
   }
@@ -241,7 +246,7 @@ function start(init) {
     const failCall = (message) => {
       const id = currentCall.getStore()?.id;
       const ids = id === undefined ? [...openCalls] : [id];
-      for (const each of ids) answer(each, { error: { code: -32001, message } });
+      for (const each of ids) answer(each, { error: { code: -32001, message } }, true);
     };
     native = prepare(ADAPTER, init, { send, failCall, context: () => currentCall.getStore() });
     load();

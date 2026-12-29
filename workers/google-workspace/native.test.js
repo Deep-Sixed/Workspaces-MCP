@@ -5,8 +5,10 @@
 
 const assert = require('node:assert/strict');
 const { spawn } = require('node:child_process');
+const fs = require('node:fs');
 const http = require('node:http');
 const net = require('node:net');
+const os = require('node:os');
 const path = require('node:path');
 const nodeTest = require('node:test');
 
@@ -14,20 +16,34 @@ const test = (name, run) => nodeTest(name, { timeout: 8000 }, run);
 const CALENDAR = 'https://www.googleapis.com/auth/calendar.readonly';
 const GMAIL = 'https://www.googleapis.com/auth/gmail.readonly';
 const guests = [];
-nodeTest.after(() => guests.forEach((guest) => guest.process.kill()));
+const tempDirs = [];
+nodeTest.after(() => {
+  guests.forEach((guest) => guest.process.kill());
+  tempDirs.forEach((dir) => fs.rmSync(dir, { recursive: true, force: true }));
+});
 const SERVICE = 'google-workspace-extension.geminicli.com';
 
+function makeTempDir() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wsmcp-native-test-'));
+  tempDirs.push(dir);
+  return dir;
+}
+
 class Guest {
-  constructor(native, onOpen = () => 'refused by the test') {
+  constructor(native, onOpen = () => 'refused by the test', { extraRequires = [], env = {} } = {}) {
     this.files = { ...native.files };
     this.opened = [];
     this.replies = new Map();
     this.next = 0;
+    const requireArgs = [
+      '--require', path.join(__dirname, 'offline.js'),
+      ...extraRequires.flatMap((file) => ['--require', file]),
+    ];
     this.process = spawn(
       process.execPath,
-      ['--require', path.join(__dirname, 'offline.js'), path.join(__dirname, 'shim.js')],
+      [...requireArgs, path.join(__dirname, 'shim.js')],
       // A proxy, if one is set, must make no difference.
-      { stdio: ['pipe', 'pipe', 'inherit'], env: { ...process.env, HTTPS_PROXY: 'http://127.0.0.1:9', https_proxy: 'http://127.0.0.1:9' } },
+      { stdio: ['pipe', 'pipe', 'inherit'], env: { ...process.env, HTTPS_PROXY: 'http://127.0.0.1:9', https_proxy: 'http://127.0.0.1:9', ...env } },
     );
     guests.push(this);
     this.exited = new Promise((resolve) => this.process.on('exit', resolve));
@@ -179,3 +195,105 @@ test('the offline guard works', async () => {
   }
   server.close();
 });
+
+function writeBoundaryShiftPreload(dir) {
+  const file = path.join(dir, 'boundary-shift.js');
+  // AuthManager checks Date.now() while OAuth2Client checks new Date().getTime().
+  fs.writeFileSync(
+    file,
+    "'use strict';\nconst baseGetTime = Date.prototype.getTime;\nDate.prototype.getTime = function () { return baseGetTime.call(this) + 3_600_000; };\n",
+  );
+  return file;
+}
+
+function writeFetchStubPreload(dir, mode) {
+  const file = path.join(dir, `fetch-stub-${mode}.js`);
+  const counterFile = path.join(dir, `fetch-count-${mode}`);
+  fs.writeFileSync(counterFile, '0');
+  const script = `'use strict';
+const fs = require('node:fs');
+const origFetch = globalThis.fetch;
+const counterFile = ${JSON.stringify(counterFile)};
+const mode = ${JSON.stringify(mode)};
+globalThis.fetch = async (input, init) => {
+  const url = String(input?.url ?? input);
+  if (url !== 'https://${SERVICE}/refreshToken') return origFetch(input, init);
+  const count = Number(fs.readFileSync(counterFile, 'utf8')) + 1;
+  fs.writeFileSync(counterFile, String(count));
+  if (mode === '200') {
+    return new Response(JSON.stringify({
+      access_token: 'access-renewed',
+      expiry_date: Date.now() + 7_200_000,
+      token_type: 'Bearer',
+      scope: ${JSON.stringify(CALENDAR)},
+    }), { status: 200, headers: { 'content-type': 'application/json' } });
+  }
+  if (mode === '400') {
+    return new Response(JSON.stringify({ error: 'invalid_grant' }), {
+      status: 400,
+      headers: { 'content-type': 'application/json' },
+    });
+  }
+  return new Response('temporary outage', { status: 500 });
+};
+`;
+  fs.writeFileSync(file, script);
+  return { file, counterFile };
+}
+
+test('boundary race renews through extension service and never oauth2.googleapis.com', async () => {
+  const dir = makeTempDir();
+  const shift = writeBoundaryShiftPreload(dir);
+  const { guest: first } = await signIn([CALENDAR], 3_600_000);
+  const guest = new Guest({ scopes: [CALENDAR], files: first.files }, undefined, { extraRequires: [shift] });
+  const reply = await guest.call('calendar_list');
+  assert.equal(reply.error?.code, -32001);
+  assert.match(reply.error.message, /could not be renewed right now/);
+  assert.deepEqual(new Set(guest.opened), new Set([`${SERVICE}:443`]));
+  assert.deepEqual(guest.files, first.files);
+  await guest.stop();
+});
+
+test('boundary race 200 renewal persists updated token before reply and calls Google API', async () => {
+  const dir = makeTempDir();
+  const shift = writeBoundaryShiftPreload(dir);
+  const stub = writeFetchStubPreload(dir, '200');
+  const { guest: first } = await signIn([CALENDAR], 3_600_000);
+  const guest = new Guest({ scopes: [CALENDAR], files: first.files }, undefined, { extraRequires: [shift, stub.file] });
+  const reply = await guest.call('calendar_list');
+  assert.match(reply.result.content[0].text, /refused by the test/);
+  assert.deepEqual(guest.opened, ['www.googleapis.com:443']);
+  assert.notEqual(guest.files.token, first.files.token);
+  assert.equal(Number(fs.readFileSync(stub.counterFile, 'utf8')), 1);
+  await guest.stop();
+});
+
+test('boundary race 400 renewal clears stored token and fails with refused login', async () => {
+  const dir = makeTempDir();
+  const shift = writeBoundaryShiftPreload(dir);
+  const stub = writeFetchStubPreload(dir, '400');
+  const { guest: first } = await signIn([CALENDAR], 3_600_000);
+  const guest = new Guest({ scopes: [CALENDAR], files: first.files }, undefined, { extraRequires: [shift, stub.file] });
+  const reply = await guest.call('calendar_list');
+  assert.equal(reply.error?.code, -32001);
+  assert.match(reply.error.message, /Google refused this login; run the login command again/);
+  assert.equal(guest.files.token, null);
+  assert.deepEqual(guest.opened, []);
+  assert.equal(Number(fs.readFileSync(stub.counterFile, 'utf8')), 1);
+  await guest.stop();
+});
+
+test('boundary race 500 renewal fails once without retries and preserves login', async () => {
+  const dir = makeTempDir();
+  const shift = writeBoundaryShiftPreload(dir);
+  const stub = writeFetchStubPreload(dir, '500');
+  const { guest: first } = await signIn([CALENDAR], 3_600_000);
+  const guest = new Guest({ scopes: [CALENDAR], files: first.files }, undefined, { extraRequires: [shift, stub.file] });
+  const reply = await guest.call('calendar_list');
+  assert.equal(reply.error?.code, -32001);
+  assert.match(reply.error.message, /could not be renewed right now \(500\)/);
+  assert.equal(guest.files.token, first.files.token);
+  assert.equal(Number(fs.readFileSync(stub.counterFile, 'utf8')), 1);
+  await guest.stop();
+});
+

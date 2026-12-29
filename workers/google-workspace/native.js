@@ -10,11 +10,18 @@ const childProcess = require('node:child_process');
 const { EventEmitter } = require('node:events');
 const fs = require('node:fs');
 const http = require('node:http');
+const https = require('node:https');
 const path = require('node:path');
-const { Duplex } = require('node:stream');
+const { Duplex, Readable, Writable } = require('node:stream');
 const tls = require('node:tls');
 
 const CALLBACK_HOST = '127.0.0.1';
+const SERVICE = 'google-workspace-extension.geminicli.com';
+const REFRESH_URL = `https://${SERVICE}/refreshToken`;
+const GOOGLE_TOKEN_HOST = 'oauth2.googleapis.com';
+const GOOGLE_TOKEN_PATH = '/token';
+const MAX_REFRESH_BODY = 16384;
+const TOKEN_SAVE_FLUSH_MS = 5000;
 const READ_SCOPES = {
   'https://www.googleapis.com/auth/calendar.readonly': 'calendar',
   'https://www.googleapis.com/auth/gmail.readonly': 'gmail',
@@ -24,6 +31,7 @@ const NOT_SIGNED_IN = 'No browser available for authentication';
 
 const connections = new Map();
 const saving = new Map();
+let pendingTokenSave = null;
 let nextConnection = 0;
 let nextSave = 0;
 let send;
@@ -114,6 +122,22 @@ function replaceNetwork(testCa) {
   };
 }
 
+function expectTokenSave() {
+  if (pendingTokenSave) return pendingTokenSave;
+  let finish;
+  const done = new Promise((resolve) => {
+    const timer = setTimeout(() => finish(), TOKEN_SAVE_FLUSH_MS);
+    timer.unref?.();
+    finish = () => {
+      clearTimeout(timer);
+      if (pendingTokenSave?.done === done) pendingTokenSave = null;
+      resolve();
+    };
+  });
+  pendingTokenSave = { done, finish };
+  return pendingTokenSave;
+}
+
 /** The server keeps two files beside its code. Keep them on the host instead. */
 function replaceFiles(root, files, context) {
   const names = new Map([
@@ -123,7 +147,7 @@ function replaceFiles(root, files, context) {
   const save = (name, data) => new Promise((resolve) => {
     files[name] = data;
     const id = ++nextSave;
-    saving.set(id, resolve);
+    saving.set(id, { name, resolve });
     send('control', id, { save: { name, data } });
   });
   const missing = () => Object.assign(new Error('no such file'), { code: 'ENOENT' });
@@ -146,6 +170,12 @@ function replaceFiles(root, files, context) {
     if (files[name] == null) throw missing();
     return save(name, null);
   });
+  return {
+    clearToken() {
+      if (context()?.keepLogin || files.token == null) return Promise.resolve();
+      return save('token', null);
+    },
+  };
 }
 
 /**
@@ -166,21 +196,186 @@ function keepLoginWhenUnreachable(failCall, context) {
     } catch {
       // Not reachable.
     }
+    const reason = `the login could not be renewed right now (${status}); try again later`;
     const call = context();
     if (call) call.keepLogin = true;
-    failCall(`the login could not be renewed right now (${status}); try again later`);
-    throw new Error('temporary renewal failure');
+    failCall(reason);
+    throw new Error(reason);
+  };
+}
+
+function matchTokenRefreshRequest(args) {
+  let url = null;
+  let options = {};
+  let callback = null;
+  if (typeof args[0] === 'string' || args[0] instanceof URL) {
+    try {
+      url = args[0] instanceof URL ? args[0] : new URL(args[0]);
+    } catch {
+      return null;
+    }
+    if (typeof args[1] === 'function') {
+      callback = args[1];
+    } else {
+      options = args[1] || {};
+      if (typeof args[2] === 'function') callback = args[2];
+    }
+  } else if (args[0] && typeof args[0] === 'object') {
+    options = args[0];
+    if (typeof args[1] === 'function') callback = args[1];
+  } else {
+    return null;
+  }
+
+  const method = String(options.method || 'GET').toUpperCase();
+  if (method !== 'POST') return null;
+  const protocol = options.protocol || url?.protocol || 'https:';
+  if (protocol !== 'https:') return null;
+  const rawHost = options.hostname
+    || (typeof options.host === 'string' ? options.host.split(':')[0] : '')
+    || url?.hostname
+    || '';
+  if (rawHost.toLowerCase() !== GOOGLE_TOKEN_HOST) return null;
+  const rawPort = options.port != null
+    ? String(options.port)
+    : (typeof options.host === 'string' && options.host.includes(':')
+      ? options.host.slice(options.host.lastIndexOf(':') + 1)
+      : (url?.port || '443'));
+  if (rawPort !== '443') return null;
+  const rawPath = options.path || (url ? `${url.pathname}${url.search}` : '');
+  let pathname;
+  try {
+    pathname = new URL(rawPath || '/', `https://${GOOGLE_TOKEN_HOST}`).pathname;
+  } catch {
+    return null;
+  }
+  if (pathname !== GOOGLE_TOKEN_PATH) return null;
+  return { callback };
+}
+
+class TokenRefreshRequest extends Writable {
+  constructor(failCall, clearToken) {
+    super({ autoDestroy: false });
+    this.failCall = failCall;
+    this.clearToken = clearToken;
+    this.chunks = [];
+    this.bytes = 0;
+  }
+
+  _write(chunk, _encoding, done) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    this.bytes += buf.length;
+    if (this.bytes > MAX_REFRESH_BODY) {
+      done(new Error('token refresh request is too large'));
+      return;
+    }
+    this.chunks.push(buf);
+    done();
+  }
+
+  _final(done) {
+    done();
+    this.execute().catch((error) => {
+      if (!this.destroyed) this.destroy(error instanceof Error ? error : new Error(String(error)));
+    });
+  }
+
+  async execute() {
+    if (this.destroyed) return;
+    const params = new URLSearchParams(Buffer.concat(this.chunks, this.bytes).toString('utf8'));
+    const refreshToken = params.get('refresh_token');
+    if (params.get('grant_type') !== 'refresh_token' || !refreshToken) {
+      this.destroy(new Error('this host is not allowed'));
+      return;
+    }
+    let response;
+    try {
+      response = await globalThis.fetch(REFRESH_URL, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ refresh_token: refreshToken }),
+      });
+    } catch (error) {
+      if (!this.destroyed) {
+        this.respond(400, JSON.stringify({ error: error instanceof Error ? error.message : 'temporary renewal failure' }));
+      }
+      return;
+    }
+    if (this.destroyed) return;
+    if (response.ok) {
+      const text = await response.text();
+      if (this.destroyed) return;
+      try {
+        const parsed = JSON.parse(text);
+        if (parsed && typeof parsed === 'object' && typeof parsed.access_token === 'string' && parsed.access_token) {
+          expectTokenSave();
+        }
+      } catch {
+        // Leave invalid JSON to the caller.
+      }
+      this.respond(response.status, text);
+      return;
+    }
+    if (response.status === 400) {
+      await this.clearToken();
+      if (this.destroyed) return;
+      this.failCall('Google refused this login; run the login command again');
+      this.respond(400, JSON.stringify({ error: NOT_SIGNED_IN }));
+      return;
+    }
+    this.respond(400, JSON.stringify({ error: `unexpected renewal status ${response.status}` }));
+  }
+
+  respond(status, text) {
+    if (this.destroyed) return;
+    const response = Readable.from([Buffer.from(text)]);
+    response.statusCode = status;
+    response.statusMessage = '';
+    response.rawHeaders = ['content-type', 'application/json'];
+    response.headers = { 'content-type': 'application/json' };
+    response.setTimeout = () => response;
+    this.emit('response', response);
+  }
+
+  abort() {
+    this.destroy(new Error('aborted'));
+  }
+
+  setTimeout() {
+    return this;
+  }
+}
+
+/**
+ * AuthManager uses strict `<` with Date.now() while google-auth-library uses
+ * `<=` with new Date().getTime() at the same 5-minute threshold. If a token
+ * crosses that boundary between the two checks, route the library's refresh
+ * POST through the extension's /refreshToken service instead of the denied
+ * oauth2.googleapis.com host.
+ */
+function redirectTokenRefresh(failCall, clearToken) {
+  const originalRequest = https.request;
+  https.request = (...args) => {
+    const matched = matchTokenRefreshRequest(args);
+    if (!matched) return originalRequest.apply(https, args);
+    const request = new TokenRefreshRequest(failCall, clearToken);
+    if (matched.callback) request.once('response', matched.callback);
+    return request;
   };
 }
 
 /** Called before the server is loaded. */
 function prepare(adapter, init, frames) {
   send = frames.send;
+  pendingTokenSave = null;
   chunkBytes = Math.min(16384, Math.floor((init.max_frame - 256) / 4) * 3);
   const { scopes, files, port, test_ca: testCa } = init.native;
   replaceNetwork(testCa);
-  replaceFiles(path.resolve(path.dirname(adapter), '..', '..'), files, frames.context);
-  if (!port) keepLoginWhenUnreachable(frames.failCall, frames.context);
+  const { clearToken } = replaceFiles(path.resolve(path.dirname(adapter), '..', '..'), files, frames.context);
+  if (!port) {
+    keepLoginWhenUnreachable(frames.failCall, frames.context);
+    redirectTokenRefresh(frames.failCall, clearToken);
+  }
 
   const wanted = new Set(scopes.map((scope) => {
     if (!READ_SCOPES[scope]) throw new Error('unsupported scope');
@@ -206,17 +401,24 @@ function prepare(adapter, init, frames) {
   return {
     receive,
     saved(id) {
-      saving.get(id)?.();
+      const entry = saving.get(id);
+      if (!entry) return;
       saving.delete(id);
+      entry.resolve();
+      if (entry.name === 'token' && pendingTokenSave) pendingTokenSave.finish();
+    },
+    flush() {
+      return pendingTokenSave?.done ?? null;
     },
     callback(query) {
       http.get({ host: CALLBACK_HOST, port, path: `/oauth2callback?${query}` }, (response) => response.resume())
         .on('error', (error) => frames.failCall(`the redirect was not accepted: ${error.message}`));
     },
     explain(text) {
-      return typeof text === 'string' && text.includes(NOT_SIGNED_IN)
-        ? 'Google refused this login; run the login command again'
-        : null;
+      if (typeof text !== 'string') return null;
+      if (text.includes(NOT_SIGNED_IN)) return 'Google refused this login; run the login command again';
+      const temporary = /the login could not be renewed right now \(\d+\); try again later/.exec(text);
+      return temporary ? temporary[0] : null;
     },
   };
 }
