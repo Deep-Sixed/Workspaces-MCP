@@ -52,6 +52,9 @@ pub struct Worker {
     child: Mutex<Child>,
     state: Mutex<State>,
     began: Instant,
+    /// Whether `stop()` confirmed the creator process exited. Used by the
+    /// controller to decide whether a dirty slot may release capacity.
+    creator_confirmed_gone: std::sync::atomic::AtomicBool,
     #[cfg(test)]
     duplicate_close_entries: std::sync::atomic::AtomicUsize,
 }
@@ -82,6 +85,8 @@ pub struct StartError {
     /// Whether the container is confirmed gone.
     pub clean: bool,
     pub container_id: Option<String>,
+    /// Whether the creator process was confirmed terminated.
+    pub creator_confirmed_gone: bool,
 }
 
 #[derive(Deserialize)]
@@ -137,6 +142,7 @@ impl Worker {
             message,
             clean: true,
             container_id: None,
+            creator_confirmed_gone: true,
         };
         let lease = random_hex(32).map_err(|e| failed(format!("no random source: {e}")))?;
         let outbox = Arc::new(Outbox::default());
@@ -189,6 +195,7 @@ impl Worker {
                 ..State::default()
             }),
             began: Instant::now(),
+            creator_confirmed_gone: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             duplicate_close_entries: std::sync::atomic::AtomicUsize::new(0),
         });
@@ -224,6 +231,7 @@ impl Worker {
             message: format!("{reason}: {text}"),
             clean,
             container_id: worker.container_id(),
+            creator_confirmed_gone: worker.creator_confirmed_gone(),
         })
     }
 
@@ -247,6 +255,11 @@ impl Worker {
 
     pub fn container_id(&self) -> Option<String> {
         self.container_id.lock().unwrap().clone()
+    }
+
+    /// Whether `stop()` confirmed the creator process exited.
+    pub fn creator_confirmed_gone(&self) -> bool {
+        self.creator_confirmed_gone.load(Ordering::SeqCst)
     }
 
     pub fn closed(&self) -> Option<&'static str> {
@@ -577,6 +590,7 @@ impl Worker {
                 podman::wait_until(&mut child, Instant::now() + Duration::from_secs(5)).is_some()
             }
         };
+        self.creator_confirmed_gone.store(creator_exited, Ordering::SeqCst);
         let result = if !creator_exited {
             Err(format!(
                 "worker {} creator process did not terminate",
@@ -691,6 +705,7 @@ mod tests {
             child: Mutex::new(child),
             state: Mutex::new(State::default()),
             began: Instant::now(),
+            creator_confirmed_gone: std::sync::atomic::AtomicBool::new(false),
             duplicate_close_entries: std::sync::atomic::AtomicUsize::new(0),
         });
 

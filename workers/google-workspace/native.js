@@ -36,6 +36,7 @@ let nextConnection = 0;
 let nextSave = 0;
 let send;
 let chunkBytes;
+let renewalActive = false;
 
 /** One TCP connection, made by the controller. */
 class Connection extends Duplex {
@@ -122,7 +123,7 @@ function replaceNetwork(testCa) {
   };
 }
 
-function expectTokenSave() {
+function expectTokenSave(saveId) {
   if (pendingTokenSave) return pendingTokenSave;
   let finish;
   const done = new Promise((resolve) => {
@@ -130,11 +131,11 @@ function expectTokenSave() {
     timer.unref?.();
     finish = () => {
       clearTimeout(timer);
-      if (pendingTokenSave?.done === done) pendingTokenSave = null;
+      if (pendingTokenSave?.saveId === saveId) pendingTokenSave = null;
       resolve();
     };
   });
-  pendingTokenSave = { done, finish };
+  pendingTokenSave = { saveId, done, finish };
   return pendingTokenSave;
 }
 
@@ -242,14 +243,11 @@ function matchTokenRefreshRequest(args) {
       ? options.host.slice(options.host.lastIndexOf(':') + 1)
       : (url?.port || '443'));
   if (rawPort !== '443') return null;
-  const rawPath = options.path || (url ? `${url.pathname}${url.search}` : '');
-  let pathname;
-  try {
-    pathname = new URL(rawPath || '/', `https://${GOOGLE_TOKEN_HOST}`).pathname;
-  } catch {
-    return null;
-  }
-  if (pathname !== GOOGLE_TOKEN_PATH) return null;
+  const rawPath = options.path || (url ? url.pathname : '');
+  // Reject query strings and path traversal: the pathname must be exactly the
+  // token path with no normalization tricks.
+  if (rawPath.includes('?') || rawPath.includes('#') || rawPath.includes('..')) return null;
+  if (rawPath !== GOOGLE_TOKEN_PATH) return null;
   return { callback };
 }
 
@@ -282,48 +280,77 @@ class TokenRefreshRequest extends Writable {
 
   async execute() {
     if (this.destroyed) return;
-    const params = new URLSearchParams(Buffer.concat(this.chunks, this.bytes).toString('utf8'));
-    const refreshToken = params.get('refresh_token');
-    if (params.get('grant_type') !== 'refresh_token' || !refreshToken) {
-      this.destroy(new Error('this host is not allowed'));
+    if (renewalActive) {
+      this.destroy(new Error('token renewal already in progress'));
       return;
     }
-    let response;
+    renewalActive = true;
     try {
-      response = await globalThis.fetch(REFRESH_URL, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ refresh_token: refreshToken }),
-      });
-    } catch (error) {
-      if (!this.destroyed) {
-        this.respond(400, JSON.stringify({ error: error instanceof Error ? error.message : 'temporary renewal failure' }));
+      const params = new URLSearchParams(Buffer.concat(this.chunks, this.bytes).toString('utf8'));
+      const refreshToken = params.get('refresh_token');
+      const grantTypes = params.getAll('grant_type');
+      if (
+        grantTypes.length !== 1 ||
+        grantTypes[0] !== 'refresh_token' ||
+        !refreshToken
+      ) {
+        this.destroy(new Error('this host is not allowed'));
+        return;
       }
-      return;
-    }
-    if (this.destroyed) return;
-    if (response.ok) {
-      const text = await response.text();
-      if (this.destroyed) return;
+      let response;
       try {
-        const parsed = JSON.parse(text);
-        if (parsed && typeof parsed === 'object' && typeof parsed.access_token === 'string' && parsed.access_token) {
-          expectTokenSave();
+        response = await globalThis.fetch(REFRESH_URL, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ refresh_token: refreshToken }),
+        });
+      } catch (error) {
+        if (!this.destroyed) {
+          this.respond(400, JSON.stringify({ error: error instanceof Error ? error.message : 'temporary renewal failure' }));
         }
-      } catch {
-        // Leave invalid JSON to the caller.
+        return;
       }
-      this.respond(response.status, text);
-      return;
-    }
-    if (response.status === 400) {
-      await this.clearToken();
       if (this.destroyed) return;
-      this.failCall('Google refused this login; run the login command again');
-      this.respond(400, JSON.stringify({ error: NOT_SIGNED_IN }));
-      return;
+      if (response.ok) {
+        const text = await response.text();
+        if (this.destroyed) return;
+        let saveAcked = false;
+        try {
+          const parsed = JSON.parse(text);
+          if (
+            parsed && typeof parsed === 'object' && typeof parsed.access_token === 'string' && parsed.access_token
+          ) {
+            const saveId = ++nextSave;
+            saving.set(saveId, { name: 'token', resolve: () => { saveAcked = true; } });
+            send('control', saveId, { save: { name: 'token', data: parsed.access_token } });
+            expectTokenSave(saveId);
+            await pendingTokenSave?.done;
+            if (!saveAcked) {
+              // Save acknowledgment never arrived within the bounded window:
+              // fail closed, do not reply with success.
+              this.destroy(new Error('token save acknowledgment not received'));
+              return;
+            }
+          }
+        } catch {
+          // Leave invalid JSON to the caller.
+        }
+        this.respond(response.status, text);
+        return;
+      }
+      if (response.status === 400) {
+        // Only clear credentials and fail once the save acknowledgment confirms
+        // the token was deleted. Fail closed if the save is not acknowledged.
+        await this.clearToken();
+        if (this.destroyed) return;
+        this.failCall('Google refused this login; run the login command again');
+        this.respond(400, JSON.stringify({ error: NOT_SIGNED_IN }));
+        return;
+      }
+      this.respond(400, JSON.stringify({ error: `unexpected renewal status ${response.status}` }));
+    } finally {
+      renewalActive = false;
     }
-    this.respond(400, JSON.stringify({ error: `unexpected renewal status ${response.status}` }));
   }
 
   respond(status, text) {
@@ -405,7 +432,9 @@ function prepare(adapter, init, frames) {
       if (!entry) return;
       saving.delete(id);
       entry.resolve();
-      if (entry.name === 'token' && pendingTokenSave) pendingTokenSave.finish();
+      if (entry.name === 'token' && pendingTokenSave && pendingTokenSave.saveId === id) {
+        pendingTokenSave.finish();
+      }
     },
     flush() {
       return pendingTokenSave?.done ?? null;

@@ -68,7 +68,8 @@ fn run(mut command: Command) -> Result<(i32, String), String> {
     let deadline = Instant::now() + COMMAND_TIMEOUT;
     let Some(status) = wait_until(&mut child, deadline) else {
         let _ = child.kill();
-        let _ = child.wait();
+        // Bound the wait so a stuck management command cannot block forever.
+        let _ = wait_until(&mut child, Instant::now() + Duration::from_secs(5));
         return Err("podman command timed out".into());
     };
     let text = rx

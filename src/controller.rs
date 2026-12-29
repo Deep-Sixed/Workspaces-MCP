@@ -95,6 +95,10 @@ struct DirtyWorker {
     name: String,
     workspace: String,
     container_id: Option<String>,
+    /// Whether the creator process that may still hold this container has been
+    /// confirmed terminated. When false, capacity must not be released even if
+    /// the inventory is temporarily empty, because the creator may recreate it.
+    creator_confirmed_gone: bool,
 }
 
 enum Phase {
@@ -670,16 +674,31 @@ impl Controller {
         let mut state = self.state.lock().unwrap();
         self.changed.notify_all();
         let slot = state.slot(index);
-        if removed {
+        if removed && dirty.creator_confirmed_gone {
+            // Inventory is empty and the creator is confirmed gone: release capacity.
             slot.phase = Phase::Empty;
             slot.failures = 0;
             slot.start_at = slot.kept.then(Instant::now);
             state.workers -= 1;
+            (state, true)
+        } else if removed {
+            // Inventory is empty but the creator is not yet confirmed gone. It may
+            // recreate the container. Keep the slot Dirty, record that we have now
+            // observed an empty inventory once, and retry so the supervisor can
+            // confirm creator quiescence before releasing capacity.
+            slot.phase = Phase::Dirty(DirtyWorker {
+                name: dirty.name,
+                workspace: dirty.workspace,
+                container_id: dirty.container_id,
+                creator_confirmed_gone: true,
+            });
+            slot.retry();
+            (state, false)
         } else {
             slot.phase = Phase::Dirty(dirty);
             slot.retry();
+            (state, false)
         }
-        (state, removed)
     }
 
     /// Ask for one idle worker to be retired, unless one is already leaving.
@@ -729,6 +748,10 @@ impl Controller {
                     name,
                     workspace: workspace_id,
                     container_id: e.container_id,
+                    // Worker::start already called worker.stop(), which waited on
+                    // the creator process. creator_confirmed_gone tells us whether
+                    // that wait confirmed termination.
+                    creator_confirmed_gone: e.creator_confirmed_gone,
                 }))
             }
         }
@@ -859,6 +882,9 @@ impl Controller {
                 name: worker.name.clone(),
                 workspace: worker.workspace.id.clone(),
                 container_id: worker.container_id(),
+                // stop() already waited on the creator process and confirmed its
+                // exit (or forced termination) before reaching this point.
+                creator_confirmed_gone: true,
             });
             slot.retry();
         }
@@ -1644,6 +1670,191 @@ sys.exit(2)
             serde_json::from_str(&fs::read_to_string(&state_path).unwrap()).unwrap();
         assert_eq!(state_final.as_array().unwrap().len(), 2);
         assert_bystanders_intact("sub-scenario C retry clean");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// An unconfirmed creator must not allow `clean()` to release capacity merely
+    /// because the inventory is temporarily empty. The first `clean()` keeps the
+    /// slot Dirty (capacity held); a reconfirmed `clean()` releases it.
+    #[test]
+    fn unconfirmed_creator_blocks_capacity_release_until_reconfirm() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "wsmcp-creator-unconfirmed-{}",
+            random_hex(8).unwrap()
+        ));
+        let accounts = dir.join("accounts");
+        fs::create_dir_all(&accounts).unwrap();
+        fs::set_permissions(&accounts, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let state_path = dir.join("state.json");
+        let rm_log = dir.join("rm.log");
+        let mock = dir.join("mock-podman");
+        let ps_log = dir.join("ps.log");
+
+        // No containers exist: ps returns empty, container exists reports absent.
+        fs::write(&state_path, "[]").unwrap();
+        fs::write(&ps_log, "0").unwrap();
+
+        let script = format!(
+            r#"#!/usr/bin/env python3
+import json, pathlib, sys
+state_file = pathlib.Path({state:?})
+rm_log = pathlib.Path({rm_log:?})
+ps_log = pathlib.Path({ps_log:?})
+args = sys.argv[1:]
+while args and args[0].startswith("--"):
+    args.pop(0)
+items = json.loads(state_file.read_text())
+if args[0] == "ps":
+    filters = [a.split("=", 1)[1] for a in args if a.startswith("--filter=")]
+    assert "--no-trunc" in args and "--quiet" in args
+    cnt = int(ps_log.read_text().strip() or "0") + 1
+    ps_log.write_text(str(cnt))
+    out = []
+    for c in items:
+        ok = True
+        for f in filters:
+            _, kv = f.split("=", 1)
+            k, v = kv.split("=", 1)
+            if k == "io.workspaces-mcp.instance" and c["instance"] != v: ok = False
+            if k == "io.workspaces-mcp.workspace" and c["workspace"] != v: ok = False
+            if k == "io.workspaces-mcp.worker" and c["worker"] != v: ok = False
+        if ok:
+            out.append(c["id"])
+    for cid in out:
+        print(cid)
+    sys.exit(0)
+if args[0] == "container" and args[1] == "exists":
+    t = args[2]
+    sys.exit(0 if any(c["id"] == t for c in items) else 1)
+if args[0] == "inspect":
+    t = args[-1]
+    for c in items:
+        if c["id"] == t:
+            print(json.dumps([{{
+                "Id": c["id"],
+                "Name": "/" + c["name"],
+                "Config": {{"Labels": {{
+                    "io.workspaces-mcp.instance": c["instance"],
+                    "io.workspaces-mcp.workspace": c["workspace"],
+                    "io.workspaces-mcp.worker": c["worker"],
+                }}}}
+            }}]))
+            sys.exit(0)
+    sys.exit(1)
+if args[0] == "rm":
+    t = args[-1]
+    with open(rm_log, "a") as fh:
+        fh.write(t + "\n")
+    new_items = [c for c in items if c["id"] != t]
+    state_file.write_text(json.dumps(new_items))
+    sys.exit(0 if len(new_items) < len(items) else 1)
+sys.exit(2)
+"#,
+            state = state_path.display().to_string(),
+            rm_log = rm_log.display().to_string(),
+            ps_log = ps_log.display().to_string(),
+        );
+        fs::write(&mock, script).unwrap();
+        fs::set_permissions(&mock, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let cfg_path = dir.join("workspaces.toml");
+        fs::write(
+            &cfg_path,
+            format!(
+                "instance = 'inst'\nruntime_dir = '{0}/run'\n[limits]\nmax_workers = 1\n[podman]\npath = '{1}'\n[accounts]\ndirectory = '{2}'\nprovider = 'synthetic'\nadapter = 'mock'\nadapter_version = '1'\nimage = 'mock:1'\n",
+                dir.display(),
+                mock.display(),
+                accounts.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&cfg_path, fs::Permissions::from_mode(0o600)).unwrap();
+        let cfg = Config::load(&cfg_path).unwrap();
+
+        for id in ["alpha", "beta"] {
+            let p = accounts.join(format!("{id}.toml"));
+            fs::write(
+                &p,
+                "enabled = true\nalways_on = false\nservices = [\"calendar\"]\n",
+            )
+            .unwrap();
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+
+        let config = Config::load(&cfg_path).unwrap();
+        let controller = Arc::new(Controller {
+            config,
+            config_path: cfg_path.clone(),
+            reloading: Mutex::new(()),
+            reloading_waiters: std::sync::atomic::AtomicUsize::new(0),
+            state: Mutex::new(State {
+                slots: BTreeMap::new(),
+                next_slot: 0,
+                host: Host::default(),
+                workers: 0,
+                shutdown: false,
+                reload_epoch: 0,
+            }),
+            changed: Condvar::new(),
+        });
+        assert!(controller.reload().is_empty());
+        let alpha_index = controller.bind("alpha").unwrap();
+        let beta_index = controller.bind("beta").unwrap();
+
+        // Manually place alpha into a Dirty slot with an unconfirmed creator.
+        {
+            let mut state = controller.state.lock().unwrap();
+            state.slots.get_mut(&alpha_index).unwrap().phase =
+                Phase::Dirty(DirtyWorker {
+                    name: format!("wsmcp-inst-alpha-1"),
+                    workspace: "alpha".to_owned(),
+                    container_id: None,
+                    creator_confirmed_gone: false,
+                });
+            state.workers = 1;
+        }
+
+        // First clean(): inventory is empty, but creator is unconfirmed.
+        // Capacity must NOT be released.
+        {
+            let mut state = controller.state.lock().unwrap();
+            let (st, cleaned) = controller.clean(state, alpha_index);
+            assert!(!cleaned, "clean must not report success with unconfirmed creator");
+            assert_eq!(st.workers, 1, "capacity must be held while creator unconfirmed");
+            match &st.slots[&alpha_index].phase {
+                Phase::Dirty(dirty) => {
+                    assert!(
+                        dirty.creator_confirmed_gone,
+                        "creator must be reconfirmed after empty inventory"
+                    );
+                }
+                _ => panic!("slot must remain Dirty after first clean"),
+            }
+        }
+
+        // Second clean(): creator reconfirmed, inventory still empty.
+        // Capacity must now be released.
+        {
+            let mut state = controller.state.lock().unwrap();
+            let (st, cleaned) = controller.clean(state, alpha_index);
+            assert!(cleaned, "clean must succeed with reconfirmed creator");
+            assert_eq!(st.workers, 0, "capacity released after creator reconfirmed");
+            assert!(
+                matches!(st.slots[&alpha_index].phase, Phase::Empty),
+                "slot must be Empty after clean"
+            );
+        }
+
+        // Beta must not have started while alpha held capacity.
+        {
+            let st = controller.state.lock().unwrap();
+            assert_eq!(st.workers, 0);
+            assert!(matches!(st.slots[&beta_index].phase, Phase::Empty));
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

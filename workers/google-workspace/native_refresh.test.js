@@ -130,7 +130,9 @@ test('redirects oauth2 refresh_token POST to extension refreshToken and holds fl
         refresh_token: 'native-acc',
         client_id: 'unused',
       }).toString();
-      const res = await sendHttpsRequest(
+      // Start the request but do not await the response yet: the reply is
+      // withheld until the save acknowledgment arrives.
+      const resPromise = sendHttpsRequest(
         TOKEN_URL,
         { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' } },
         body,
@@ -142,10 +144,17 @@ test('redirects oauth2 refresh_token POST to extension refreshToken and holds fl
       assert.equal(fetchCalls[0].init.method, 'POST');
       assert.equal(fetchCalls[0].init.headers['Content-Type'], 'application/json');
       assert.deepEqual(JSON.parse(fetchCalls[0].init.body), { refresh_token: 'native-acc' });
-      assert.equal(res.statusCode, 200);
-      assert.equal(JSON.parse(res.body).access_token, 'access-renewed');
 
       assert.equal(typeof native.flush, 'function');
+      // Wait for the save frame to be sent before checking flush (execute()
+      // runs asynchronously after fetch).
+      let saveFrame;
+      for (let i = 0; i < 50; i++) {
+        saveFrame = sent.find((f) => f.channel === 'control' && f.payload.save?.name === 'token');
+        if (saveFrame) break;
+        await new Promise((resolve) => setImmediate(resolve));
+      }
+      assert.ok(saveFrame, 'expected token save frame to be sent');
       const flushPromise = native.flush();
       assert.ok(flushPromise && typeof flushPromise.then === 'function');
       let flushed = false;
@@ -153,13 +162,12 @@ test('redirects oauth2 refresh_token POST to extension refreshToken and holds fl
       await new Promise((resolve) => setImmediate(resolve));
       assert.equal(flushed, false);
 
-      const writePromise = fs.promises.writeFile(TOKEN_FILE, 'encrypted-new-token');
-      const saveFrame = sent.find((f) => f.channel === 'control' && f.payload.save?.name === 'token');
-      assert.ok(saveFrame);
       assert.equal(flushed, false);
 
       native.saved(saveFrame.id);
-      await writePromise;
+      const res = await resPromise;
+      assert.equal(res.statusCode, 200);
+      assert.equal(JSON.parse(res.body).access_token, 'access-renewed');
       await flushPromise;
       assert.equal(flushed, true);
     },

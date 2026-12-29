@@ -276,7 +276,9 @@ sys.exit(1)
 PY
     then
       obs_rc=0
-      wait "$EVENTS_PID" || obs_rc=$?
+      # Reap the zombie; bound the wait so a stuck process cannot block cleanup.
+      timeout --signal=TERM --kill-after=2 "$poll_limit" \
+        wait "$EVENTS_PID" 2>/dev/null || obs_rc=$?
       reaped=1
     else
       if [ "$stop_rc" -eq 0 ]; then

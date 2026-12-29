@@ -337,15 +337,41 @@ DIR_OPEN_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_C
 _CLOEXEC = getattr(os, "O_CLOEXEC", 0)
 
 
+def parse_inventory_line(line_text):
+    """Parse a podman ps inventory line strictly.
+
+    Expected format: <64-hex-cid> <name> <label1=value1 label2=value2 ...>
+    Only key=value labels are accepted; the Go-map 'key:value' form is rejected.
+    Returns (cid, name, labels_dict) or None if the line is malformed or truncated.
+    """
+    m = INVENTORY_LINE_RE.match(line_text)
+    if not m:
+        return None
+    cid = m.group(1)
+    rest = line_text[len(cid):].strip()
+    parts = rest.split(None, 1)
+    if len(parts) < 2:
+        return None  # Truncated: missing container name
+    name = parts[0]
+    labels_text = parts[1] if len(parts) > 1 else ""
+    labels = {}
+    for label in labels_text.split():
+        if "=" not in label:
+            return None  # Reject Go-map 'key:value' or invalid label
+        key, _, value = label.partition("=")
+        if not key or not value:
+            return None  # Reject empty key or value
+        labels[key] = value
+    return cid, name, labels
+
+
 def _inventory_line_matches_instance(line_text, inst):
-    """Match exact instance label in both Go-map (':') and key=value ('=') formats."""
-    return (
-        re.search(
-            rf"io\.workspaces-mcp\.instance[=:]{re.escape(inst)}(?=$|[\s,\]])",
-            line_text,
-        )
-        is not None
-    )
+    """Strictly match instance label in key=value format only."""
+    parsed = parse_inventory_line(line_text)
+    if parsed is None:
+        return False
+    _, _, labels = parsed
+    return labels.get("io.workspaces-mcp.instance") == inst
 
 
 def _validate_single_entry_name(name):
@@ -1748,11 +1774,12 @@ def cmd_cleanup(evidence_dir, real_podman, repo_root, worktree, run_id, run_toke
                     s = line.strip()
                     if not s:
                         continue
-                    if not INVENTORY_LINE_RE.match(s):
+                    parsed = parse_inventory_line(s)
+                    if parsed is None:
                         inventory_status = "UNAVAILABLE"
                         cleanup_rc = 1
                         break
-                    line_cid = s.split(None, 1)[0]
+                    line_cid, _name, _labels = parsed
                     if line_cid in registered_cids or any(
                         _inventory_line_matches_instance(s, inst) for inst in all_owned_instances
                     ):
@@ -1844,13 +1871,36 @@ def cmd_cleanup(evidence_dir, real_podman, repo_root, worktree, run_id, run_toke
                                 worktree_removed = False
                                 cleanup_rc = 1
                             else:
-                                wt_rc, _, _, wt_timed = run_bounded(
-                                    ["git", "-C", repo_root, "worktree", "remove", "--force", abs_wt],
-                                    timeout=wt_to,
-                                )
-                                if wt_timed or wt_rc != 0:
+                                # Re-verify directory identity immediately before
+                                # filesystem use, not only during earlier verification.
+                                try:
+                                    wt_fd2 = os.open(wt_name, DIR_OPEN_FLAGS, dir_fd=ev_fd)
+                                except OSError as exc:
+                                    sys.stderr.write(f"FAIL: worktree path invalid before removal: {exc}\n")
                                     worktree_removed = False
                                     cleanup_rc = 1
+                                else:
+                                    try:
+                                        actual_wt2 = os.readlink(f"/proc/self/fd/{wt_fd2}")
+                                    except OSError as exc:
+                                        os.close(wt_fd2)
+                                        sys.stderr.write(f"FAIL: cannot verify worktree fd path before removal: {exc}\n")
+                                        worktree_removed = False
+                                        cleanup_rc = 1
+                                    else:
+                                        os.close(wt_fd2)
+                                        if actual_wt2 != abs_wt:
+                                            sys.stderr.write(f"FAIL: worktree replaced before removal: {actual_wt2!r} != {abs_wt!r}\n")
+                                            worktree_removed = False
+                                            cleanup_rc = 1
+                                        else:
+                                            wt_rc, _, _, wt_timed = run_bounded(
+                                                ["git", "-C", repo_root, "worktree", "remove", "--force", abs_wt],
+                                                timeout=wt_to,
+                                            )
+                                            if wt_timed or wt_rc != 0:
+                                                worktree_removed = False
+                                                cleanup_rc = 1
 
         status = (
             "PASS"
@@ -2862,9 +2912,10 @@ def _check_inventory(path, label, forbidden_instances=None, forbidden_cids=None,
         s = line.strip()
         if not s:
             continue
-        if not INVENTORY_LINE_RE.match(s):
+        parsed = parse_inventory_line(s)
+        if parsed is None:
             return 1, f"FAIL: malformed {label} line {lineno}: {s!r}"
-        line_cid = s.split(None, 1)[0]
+        line_cid, _name, _labels = parsed
         if forbidden_cids and line_cid in forbidden_cids:
             return 1, f"FAIL: {label} still lists registered container ID {line_cid}: {s!r}"
         if forbidden_instances:
