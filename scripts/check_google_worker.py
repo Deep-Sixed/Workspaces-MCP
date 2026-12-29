@@ -17,7 +17,19 @@ import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 
-from measure_idle import Client, FakeGoogle, _make_scratch, _remove_scratch, output, output_or
+from measure_idle import (
+    Client,
+    FakeGoogle,
+    _make_scratch,
+    _remove_scratch,
+    _scratch_exists,
+    _scratch_open_write,
+    _scratch_read_text,
+    _scratch_unlink,
+    _scratch_write_text,
+    output,
+    output_or,
+)
 
 VERSION = "0.0.8-089927e"
 CALENDAR = [
@@ -41,7 +53,6 @@ def main():
     root = _make_scratch(a.scratch_dir, "wsmcp-google-")
     instance = a.instance or f"google-{os.getpid()}"
     config = root / "workspaces.toml"
-    log = root / "log"
     google = None
     controller = None
     alpha = beta = None
@@ -110,15 +121,14 @@ def main():
                 f"[[workspace]]\nid = '{ws}'\nenabled = true\nadapter = 'google-workspace'\n"
                 f"adapter_version = '{VERSION}'\nimage = '{a.image}'\n{provider}operations = {json.dumps(operations)}\n"
             )
-        config.write_text(text)
-        config.chmod(0o600)
+        _scratch_write_text(root, "workspaces.toml", text, mode=0o600)
 
-        with open(log, "w") as sink:
+        with _scratch_open_write(root, "log", append=False, mode=0o600) as sink:
             controller = subprocess.Popen([a.binary, "serve", "--config", str(config)], stderr=sink)
         deadline = time.monotonic() + 60
-        while "ready" not in log.read_text():
+        while "ready" not in _scratch_read_text(root, "log"):
             if controller.poll() is not None or time.monotonic() > deadline:
-                sys.exit("controller did not start:\n" + log.read_text())
+                sys.exit("controller did not start:\n" + _scratch_read_text(root, "log"))
             time.sleep(0.05)
         with ThreadPoolExecutor() as pool:
             (alpha, a_good, *a_ms), (beta, b_good, *b_ms) = pool.map(calendar, ("alpha", "beta"))
@@ -142,17 +152,17 @@ def main():
             and json.loads(beta.reader.readline())["error"]["code"] == -32602
         )
         if google:
-            (google.root / "status").write_text("404")
+            _scratch_write_text(root, "google/status", "404", mode=0o600)
             failed = tool(alpha, "calendar_listEvents", calendarId="missing@example.test")
-            (google.root / "status").unlink()
-            (google.root / "beta.json").unlink()
+            _scratch_unlink(root, "google/status")
+            _scratch_unlink(root, "google/beta.json")
             signed_out = tool(beta, "calendar_list")
             report["error_texts"] = [failed, signed_out]
             checks["provider_errors_reach_the_client"] = (
                 "fake failure for alpha" in failed and "no usable Google login" in signed_out
             )
             checks["one_request_per_provider_error"] = (
-                (google.root / "requests").read_text().count("missing%40example.test") == 1
+                _scratch_read_text(root, "google/requests").count("missing%40example.test") == 1
             )
         names = workers()
         checks["one_worker_each"] = len(names) == 2
@@ -162,9 +172,9 @@ def main():
         alpha = beta = None
         controller.terminate()
         checks["clean_shutdown"] = (
-            controller.wait(90) == 0 and workers() == [] and log.read_text().count("(cooperative") == 2
+            controller.wait(90) == 0 and workers() == [] and _scratch_read_text(root, "log").count("(cooperative") == 2
         )
-        log_text = log.read_text()
+        log_text = _scratch_read_text(root, "log")
         if google:
             google.stop()
             google = None
@@ -182,9 +192,10 @@ def main():
                 controller.wait(10)
         if google is not None:
             google.stop()
-        if log.exists() and not log_text:
+        if not log_text:
             try:
-                log_text = log.read_text()
+                if _scratch_exists(root, "log"):
+                    log_text = _scratch_read_text(root, "log")
             except OSError:
                 pass
         _remove_scratch(root)

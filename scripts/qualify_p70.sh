@@ -306,9 +306,11 @@ PY
   if [ "$reaped" -eq 1 ]; then
     EVENTS_PID=""
   fi
-  # Retain events-pid.txt whenever observer termination is not confirmed and reaped.
+  # Retain events-pid.txt and observer-ready.txt whenever observer termination is not confirmed and reaped.
   if [ "$stop_rc" -eq 0 ] && [ "$confirmed" = "true" ] && [ "$reaped" -eq 1 ]; then
     if ! python3 "$VALIDATOR_BIN" write-ev "$EVIDENCE_DIR" "$(basename "$EVENTS_PID_FILE")" </dev/null; then
+      stop_rc=1
+    elif ! python3 "$VALIDATOR_BIN" write-ev "$EVIDENCE_DIR" "observer-ready.txt" </dev/null; then
       stop_rc=1
     fi
   fi
@@ -382,6 +384,7 @@ if [ -n "$STATUS_OUT" ]; then
   echo "FAIL: detached worktree is not clean: $STATUS_OUT" >&2
   exit 1
 fi
+python3 "$VALIDATOR_BIN" record-worktree-identity "$EVIDENCE_DIR" "$(basename "$WORKTREE")"
 
 # Verify pinned worktree artifacts match invoked SHA-256 values byte-for-byte.
 WORKTREE_SCRIPT_SHA256="$(sha256sum "$WORKTREE/scripts/qualify_p70.sh" | awk '{print $1}')"
@@ -604,10 +607,10 @@ if [ -z "$EVENT_LOGGER" ] || [ "$EVENT_LOGGER" = "none" ]; then
   exit 1
 fi
 EVENTS_START_TS="$(date +%s)"
-python3 "$VALIDATOR_BIN" exec-in-ev "$EVIDENCE_DIR" "podman-events.jsonl" "podman-events.stderr.log" -- \
+python3 "$VALIDATOR_BIN" exec-observer "$EVIDENCE_DIR" "podman-events.jsonl" "podman-events.stderr.log" "$RUN_TOKEN" -- \
   "$REAL_PODMAN" events --format json --filter type=container --since "$EVENTS_START_TS" &
 EVENTS_PID=$!
-python3 "$VALIDATOR_BIN" register-observer "$EVIDENCE_DIR" "$EVENTS_PID" "$RUN_TOKEN"
+python3 "$VALIDATOR_BIN" wait-observer-ready "$EVIDENCE_DIR" "$EVENTS_PID" "$RUN_TOKEN" 15
 
 # Functional KVM ioctl check.
 run_in_group 15 "g0-kvm.stdout.log" "g0-kvm.stderr.log" "g0-kvm.exitcode" \
@@ -816,44 +819,22 @@ python3 "$VALIDATOR_BIN" verify-elf "$RETAINED_MOCK_BIN" \
   "$EVIDENCE_DIR/g2-mock-binary.json" \
   "$EVIDENCE_DIR"
 
-mkdir -p "$WORKTREE/target/x86_64-unknown-linux-musl/release/examples"
-cp "$RETAINED_MOCK_BIN" "$WORKTREE/target/x86_64-unknown-linux-musl/release/examples/mock_worker"
+WT_NAME="$(basename "$WORKTREE")"
+python3 "$VALIDATOR_BIN" stage-worktree-mock "$EVIDENCE_DIR" "$WT_NAME"
 
 MOCK_IMAGE_TAG="localhost/workspaces-mcp-mock:${RUN_ID}"
 MOCK_IID_TMP="$WORKTREE/.mock-image.iid"
-MOCK_IID_FILE="$EVIDENCE_DIR/g2-mock-image.iid"
 run_cmd g2-build-mock-image 300 "$REAL_PODMAN" build --pull=never \
   --iidfile "$MOCK_IID_TMP" \
   --label "io.workspaces-mcp.commit=$ACTUAL_SHA" \
   --label "io.workspaces-mcp.run=$RUN_ID" \
   -t "$MOCK_IMAGE_TAG" -f examples/Containerfile .
-write_ev_file "g2-mock-image.iid" <"$MOCK_IID_TMP"
-rm -f "$MOCK_IID_TMP"
-rm -f "$WORKTREE/target/x86_64-unknown-linux-musl/release/examples/mock_worker"
+python3 "$VALIDATOR_BIN" capture-worktree-iid "$EVIDENCE_DIR" "$WT_NAME" ".mock-image.iid" "g2-mock-image.iid"
+python3 "$VALIDATOR_BIN" unstage-worktree-mock "$EVIDENCE_DIR" "$WT_NAME"
 
 timeout --signal=TERM --kill-after=10 30 "$REAL_PODMAN" image inspect --format json "$MOCK_IMAGE_TAG" \
   | write_ev_file "g2-mock-image-inspect.json"
-MOCK_IMAGE_ID="$(python3 - "$MOCK_IID_FILE" "$EVIDENCE_DIR/g2-mock-image-inspect.json" "$ACTUAL_SHA" "$RUN_ID" <<'PY'
-import json, pathlib, sys
-iid_raw = pathlib.Path(sys.argv[1]).read_text().strip().lower()
-ins = json.loads(pathlib.Path(sys.argv[2]).read_text())
-obj = ins[0] if isinstance(ins, list) else ins
-want_sha, want_run = sys.argv[3], sys.argv[4]
-def norm(v):
-    d = str(v).strip().lower()
-    d = d[7:] if d.startswith("sha256:") else d
-    if len(d) != 64 or any(c not in "0123456789abcdef" for c in d):
-        sys.exit(f"FAIL: invalid image digest {v!r}")
-    return f"sha256:{d}"
-a, b = norm(iid_raw), norm(obj.get("Id"))
-if a != b:
-    sys.exit(f"FAIL: mock iidfile {a} != inspect {b}")
-labels = ((obj.get("Config") or {}).get("Labels")) or {}
-if labels.get("io.workspaces-mcp.commit") != want_sha or labels.get("io.workspaces-mcp.run") != want_run:
-    sys.exit(f"FAIL: mock image labels mismatch: {labels}")
-print(a)
-PY
-)"
+MOCK_IMAGE_ID="$(python3 "$VALIDATOR_BIN" verify-image-iid "$EVIDENCE_DIR" "g2-mock-image.iid" "g2-mock-image-inspect.json" "$ACTUAL_SHA" "$RUN_ID")"
 
 PROBE_INST="${RUN_ID}-probe"
 PROBE_NAME="wsmcp-${PROBE_INST}"
@@ -885,44 +866,24 @@ run_json_gate g3-idle-synthetic 1800 g3 1 "$MOCK_IMAGE_ID" "$G3_INST" "alpha,bet
 # ---------------------------------------------------------------------------
 GOOGLE_IMAGE_TAG="localhost/workspaces-mcp-google:${RUN_ID}"
 GOOGLE_IID_TMP="$WORKTREE/.google-image.iid"
-GOOGLE_IID_FILE="$EVIDENCE_DIR/g4-google-image.iid"
 run_cmd g4-build-google-image 900 "$REAL_PODMAN" build \
   --iidfile "$GOOGLE_IID_TMP" \
   --label "io.workspaces-mcp.commit=$ACTUAL_SHA" \
   --label "io.workspaces-mcp.run=$RUN_ID" \
   -t "$GOOGLE_IMAGE_TAG" -f workers/google-workspace/Containerfile .
-write_ev_file "g4-google-image.iid" <"$GOOGLE_IID_TMP"
-rm -f "$GOOGLE_IID_TMP"
+python3 "$VALIDATOR_BIN" capture-worktree-iid "$EVIDENCE_DIR" "$WT_NAME" ".google-image.iid" "g4-google-image.iid"
 
 timeout --signal=TERM --kill-after=10 30 "$REAL_PODMAN" image inspect --format json "$GOOGLE_IMAGE_TAG" \
   | write_ev_file "g4-google-image-inspect.json"
-GOOGLE_IMAGE_ID="$(python3 - "$GOOGLE_IID_FILE" "$EVIDENCE_DIR/g4-google-image-inspect.json" "$ACTUAL_SHA" "$RUN_ID" <<'PY'
-import json, pathlib, sys
-iid_raw = pathlib.Path(sys.argv[1]).read_text().strip().lower()
-ins = json.loads(pathlib.Path(sys.argv[2]).read_text())
-obj = ins[0] if isinstance(ins, list) else ins
-want_sha, want_run = sys.argv[3], sys.argv[4]
-def norm(v):
-    d = str(v).strip().lower()
-    d = d[7:] if d.startswith("sha256:") else d
-    if len(d) != 64 or any(c not in "0123456789abcdef" for c in d):
-        sys.exit(f"FAIL: invalid image digest {v!r}")
-    return f"sha256:{d}"
-a, b = norm(iid_raw), norm(obj.get("Id"))
-if a != b:
-    sys.exit(f"FAIL: google iidfile {a} != inspect {b}")
-labels = ((obj.get("Config") or {}).get("Labels")) or {}
-if labels.get("io.workspaces-mcp.commit") != want_sha or labels.get("io.workspaces-mcp.run") != want_run:
-    sys.exit(f"FAIL: google image labels mismatch: {labels}")
-print(a)
-PY
-)"
+GOOGLE_IMAGE_ID="$(python3 "$VALIDATOR_BIN" verify-image-iid "$EVIDENCE_DIR" "g4-google-image.iid" "g4-google-image-inspect.json" "$ACTUAL_SHA" "$RUN_ID")"
 python3 - \
+  "$RUN_ID" \
   "$MOCK_IMAGE_TAG" "$MOCK_IMAGE_ID" "$ACTUAL_SHA" \
   "$GOOGLE_IMAGE_TAG" "$GOOGLE_IMAGE_ID" "$ACTUAL_SHA" <<'PY' | write_ev_file "image-provenance.json"
 import json, sys
-mt, mi, mc, gt, gi, gc = sys.argv[1:]
+run_id, mt, mi, mc, gt, gi, gc = sys.argv[1:]
 doc = {
+    "run_id": run_id,
     "mock_image_tag": mt,
     "mock_image_id": mi,
     "mock_image_commit": mc,
@@ -991,10 +952,10 @@ verify_evidence_dir
 ensure_cleanup_deadline_mono
 stop_observer_bounded "$EVIDENCE_DIR/observer-stop.json" || true
 
-python3 - "$EVIDENCE_DIR/observer-stop.json" \
+python3 - "$RUN_ID" "$EVIDENCE_DIR/observer-stop.json" \
   "$EVENT_LOGGER" "$PROBE_CID" "$BARRIER_CID" "$STOP_OBSERVER_EXIT" "$STOP_OBSERVER_RC" <<'PY' | write_ev_file "observer-status.json"
 import json, sys
-stop_path, logger, pcid, bcid, obs_rc_raw, stop_rc_raw = sys.argv[1:]
+run_id, stop_path, logger, pcid, bcid, obs_rc_raw, stop_rc_raw = sys.argv[1:]
 stop_doc = json.loads(open(stop_path, encoding="utf-8").read())
 obs_rc = int(obs_rc_raw)
 stop_rc = int(stop_rc_raw)
@@ -1020,6 +981,7 @@ ok = (
 )
 doc = {
     "status": "PASS" if ok else "FAIL",
+    "run_id": run_id,
     "event_logger": logger,
     "probe_container_id": pcid,
     "probe_barrier_seen": bool(pcid),

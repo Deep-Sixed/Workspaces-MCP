@@ -99,15 +99,37 @@ EXPECTED_CMD_GATES = [
     "g4-build-google-image",
 ]
 
-EXPECTED_CMD_SUBSTRINGS = {
-    "g1-fmt": ("fmt", "--check"),
-    "g1-clippy": ("clippy", "--all-targets", "--locked", "-D", "warnings"),
-    "g1-test": ("test", "--locked", "--no-fail-fast"),
-    "g1-script-tests": ("test_qualify_p70.py",),
-    "g1-build": ("build", "--release", "--locked", "--bins", "--examples"),
-    "g2-build-mock-worker": ("mock_worker", "x86_64-unknown-linux-musl"),
-    "g2-build-mock-image": ("build", "examples/Containerfile"),
-    "g4-build-google-image": ("build", "workers/google-workspace/Containerfile"),
+EXPECTED_CMD_EXACT_ARGS = {
+    "g1-fmt": ["cargo", "fmt", "--check"],
+    "g1-clippy": ["cargo", "clippy", "--all-targets", "--locked", "--", "-D", "warnings"],
+    "g1-test": ["cargo", "test", "--locked", "--no-fail-fast"],
+    "g1-script-tests": [
+        "env",
+        "-u", "WSMCP_REAL_PODMAN",
+        "-u", "WSMCP_WORKER_REGISTRY",
+        "-u", "WSMCP_OWNED_CONTAINERS",
+        "-u", "WSMCP_ALLOWED_INSTANCES",
+        "-u", "WSMCP_EXPECTED_RUNTIME",
+        "-u", "WSMCP_EXPECTED_IMAGE",
+        "-u", "WSMCP_EXPECTED_INSTANCE",
+        "-u", "WSMCP_ALLOWED_WORKSPACES",
+        "-u", "WSMCP_QUAL_RUN_TOKEN",
+        "-u", "WSMCP_CURRENT_GATE",
+        "-u", "WSMCP_CURRENT_REP",
+        "python3", "-m", "unittest", "-v", "scripts/test_qualify_p70.py",
+    ],
+    "g1-build": ["cargo", "build", "--release", "--locked", "--bins", "--examples"],
+    "g2-build-mock-worker": [
+        "cargo", "build", "--release", "--locked",
+        "--example", "mock_worker", "--target", "x86_64-unknown-linux-musl",
+    ],
+}
+
+EXPECTED_JSON_SCRIPTS = {
+    "microvm": "scripts/check_microvm.py",
+    "resource": "scripts/measure_idle.py",
+    "google-worker": "scripts/check_google_worker.py",
+    "native": "scripts/check_native.py",
 }
 
 EXPECTED_EXECUTION_ORDER = [
@@ -300,9 +322,45 @@ def build_canonical_plan(run_id, mock_img, google_img, probe_cid, barrier_cid):
     }
 
 
+OWNERSHIP_LABEL_KEYS = (
+    "io.workspaces-mcp.instance",
+    "io.workspaces-mcp.workspace",
+    "io.workspaces-mcp.worker",
+)
+_LOOKALIKE_STRIP_RE = re.compile(r"[\s\x00-\x1f\u200b-\u200f\ufeff]")
+
+
+def _reject_nonfinite(token):
+    raise ValueError(f"non-finite JSON constant: {token!r}")
+
+
+def _strict_object_pairs_hook(pairs):
+    obj = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError(f"duplicate JSON key: {key!r}")
+        obj[key] = value
+    return obj
+
+
+def _json_loads_strict(text):
+    return json.loads(
+        text,
+        object_pairs_hook=_strict_object_pairs_hook,
+        parse_constant=_reject_nonfinite,
+    )
+
+
+def _is_ownership_label_lookalike(key):
+    if key in OWNERSHIP_LABEL_KEYS:
+        return False
+    normalized = _LOOKALIKE_STRIP_RE.sub("", key).lower()
+    return normalized in OWNERSHIP_LABEL_KEYS
+
+
 def load_json_result(path):
     try:
-        data = json.loads(pathlib.Path(path).read_text())
+        data = _json_loads_strict(pathlib.Path(path).read_text())
     except Exception as exc:
         return None, (1, f"FAIL: invalid or unreadable JSON in {path}: {exc}")
     if not isinstance(data, dict):
@@ -323,7 +381,7 @@ def load_jsonl_strict(path):
         if not line.strip():
             continue
         try:
-            obj = json.loads(line)
+            obj = _json_loads_strict(line)
         except Exception as exc:
             return None, (1, f"FAIL: malformed JSON at {path}:{lineno}: {exc}")
         if not isinstance(obj, dict):
@@ -336,10 +394,6 @@ DIR_OPEN_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_C
 _CLOEXEC = getattr(os, "O_CLOEXEC", 0)
 
 
-def _reject_nonfinite(token):
-    raise ValueError(f"non-finite JSON constant: {token!r}")
-
-
 def parse_inventory_strict(text, label):
     """Strictly parse `podman ps --all --no-trunc --format json` output."""
     if text is None:
@@ -350,7 +404,7 @@ def parse_inventory_strict(text, label):
     if not stripped:
         return 1, f"FAIL: truncated or empty {label} (expected JSON array)", None
     try:
-        data = json.loads(text, parse_constant=_reject_nonfinite)
+        data = _json_loads_strict(text)
     except Exception as exc:
         return 1, f"FAIL: malformed or truncated {label}: {exc}", None
     if not isinstance(data, list):
@@ -387,6 +441,8 @@ def parse_inventory_strict(text, label):
             for k, v in raw_labels.items():
                 if not isinstance(k, str) or not k or not isinstance(v, str):
                     return 1, f"FAIL: {label}[{idx}] invalid Labels entry: {k!r}={v!r}", None
+                if _is_ownership_label_lookalike(k):
+                    return 1, f"FAIL: {label}[{idx}] ownership-key lookalike label rejected: {k!r}", None
                 labels[k] = v
         else:
             return 1, f"FAIL: {label}[{idx}] Labels must be object or null, got {type(raw_labels).__name__}", None
@@ -535,8 +591,43 @@ def write_file_at(dir_fd, name, text, mode=0o600, expected_canonical_path=None):
         raise
 
 
-def flock_append_at(dir_fd, name, line):
-    """Append a single line to a regular file inside dir_fd under flock without following symlinks."""
+def _default_lock_deadline(cap_sec=5.0):
+    now = time.monotonic()
+    raw = os.environ.get("WSMCP_CLEANUP_DEADLINE_MONO", "").strip()
+    if raw:
+        try:
+            shared = float(raw)
+        except ValueError:
+            return now + min(cap_sec, 1.0)
+        if not math.isfinite(shared):
+            return now + min(cap_sec, 1.0)
+        return min(shared, now + cap_sec)
+    return now + cap_sec
+
+
+def _acquire_flock_bounded(lock_fd, deadline_mono=None):
+    dl = _default_lock_deadline() if deadline_mono is None else deadline_mono
+    while True:
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except BlockingIOError:
+            rem = dl - time.monotonic()
+            if rem <= 0:
+                raise TimeoutError("registry lock acquisition exceeded deadline")
+            time.sleep(min(0.02, rem))
+        except OSError as exc:
+            if exc.errno in (errno.EAGAIN, errno.EACCES):
+                rem = dl - time.monotonic()
+                if rem <= 0:
+                    raise TimeoutError("registry lock acquisition exceeded deadline") from exc
+                time.sleep(min(0.02, rem))
+                continue
+            raise
+
+
+def flock_append_at(dir_fd, name, line, deadline_mono=None):
+    """Append a single line to a regular file inside dir_fd under bounded flock without following symlinks."""
     _validate_single_entry_name(name)
     lock_name = f"{name}.lock"
     lock_fd = os.open(lock_name, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | _CLOEXEC, 0o600, dir_fd=dir_fd)
@@ -544,7 +635,7 @@ def flock_append_at(dir_fd, name, line):
         lst = os.fstat(lock_fd)
         if not stat.S_ISREG(lst.st_mode):
             raise OSError(errno.EINVAL, f"lock file is not regular: {lock_name}")
-        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        _acquire_flock_bounded(lock_fd, deadline_mono=deadline_mono)
         try:
             data_fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | _CLOEXEC, 0o600, dir_fd=dir_fd)
             try:
@@ -617,7 +708,7 @@ def open_verified_evidence_dir(evidence_dir, verify_subdirs=False):
             os.close(ev_fd)
             return None, None, f"missing evidence-identity.json in {abs_ev}"
         try:
-            ident = json.loads(raw)
+            ident = _json_loads_strict(raw)
         except Exception as exc:
             os.close(ev_fd)
             return None, None, f"invalid JSON in evidence-identity.json: {exc}"
@@ -782,7 +873,7 @@ def parse_owned_containers(path, all_owned_instances, dir_fd=None):
 
 def parse_inspect_object(stdout_text):
     try:
-        data = json.loads(stdout_text)
+        data = _json_loads_strict(stdout_text)
     except Exception:
         return None
     if isinstance(data, list) and len(data) == 1 and isinstance(data[0], dict):
@@ -1139,7 +1230,7 @@ def ancestor_pids(seed_pids):
     return skip
 
 
-def _rewrite_active_procs_at(ev_fd, transform, expected_canonical_path=None):
+def _rewrite_active_procs_at(ev_fd, transform, expected_canonical_path=None, deadline_mono=None):
     lock_name = "active-procs.jsonl.lock"
     name = "active-procs.jsonl"
     if expected_canonical_path is not None:
@@ -1156,7 +1247,7 @@ def _rewrite_active_procs_at(ev_fd, transform, expected_canonical_path=None):
         lst = os.fstat(lock_fd)
         if not stat.S_ISREG(lst.st_mode):
             raise OSError(errno.EINVAL, "active-procs lock file is not regular")
-        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        _acquire_flock_bounded(lock_fd, deadline_mono=deadline_mono)
         try:
             items = []
             text = read_text_at(ev_fd, name)
@@ -1165,7 +1256,7 @@ def _rewrite_active_procs_at(ev_fd, transform, expected_canonical_path=None):
                     if not line.strip():
                         continue
                     try:
-                        obj = json.loads(line)
+                        obj = _json_loads_strict(line)
                         if isinstance(obj, dict):
                             items.append(obj)
                     except Exception:
@@ -1416,6 +1507,263 @@ def cmd_retain_bin(evidence_dir, src_path, dest_name, do_strip=False):
         os.close(ev_fd)
 
 
+def _open_verified_worktree(ev_fd, ident, wt_name, require_recorded=True):
+    """Open worktree inside verified ev_fd without following symlinks and verify identity."""
+    _validate_single_entry_name(wt_name)
+    canonical_ev = ident["canonical_path"]
+    if os.readlink(f"/proc/self/fd/{ev_fd}") != canonical_ev:
+        raise OSError(errno.ESTALE, "evidence dir moved before worktree open")
+    wt_fd = os.open(wt_name, DIR_OPEN_FLAGS, dir_fd=ev_fd)
+    try:
+        wt_st = os.fstat(wt_fd)
+        if wt_st.st_uid != os.getuid():
+            raise OSError(errno.EPERM, f"worktree owner mismatch for {wt_name!r}")
+        expected_wt = os.path.join(canonical_ev, wt_name)
+        if os.readlink(f"/proc/self/fd/{wt_fd}") != expected_wt:
+            raise OSError(errno.ESTALE, f"worktree path mismatch for {wt_name!r}")
+        wt_meta = ident.get("worktree")
+        if require_recorded:
+            if (
+                not isinstance(wt_meta, dict)
+                or wt_meta.get("name") != wt_name
+                or wt_st.st_dev != wt_meta.get("dev")
+                or wt_st.st_ino != wt_meta.get("ino")
+            ):
+                raise OSError(errno.ESTALE, "worktree device/inode mismatch or missing identity record")
+        elif isinstance(wt_meta, dict):
+            if (
+                wt_meta.get("name") != wt_name
+                or wt_st.st_dev != wt_meta.get("dev")
+                or wt_st.st_ino != wt_meta.get("ino")
+            ):
+                raise OSError(errno.ESTALE, "worktree device/inode mismatch against recorded identity")
+        return wt_fd
+    except Exception:
+        os.close(wt_fd)
+        raise
+
+
+def _walk_or_mkdir_at(base_fd, parts, create=False, mode=0o700):
+    cur_fd = os.dup(base_fd)
+    try:
+        for part in parts:
+            _validate_single_entry_name(part)
+            if create:
+                try:
+                    os.mkdir(part, mode, dir_fd=cur_fd)
+                except FileExistsError:
+                    pass
+            next_fd = os.open(part, DIR_OPEN_FLAGS, dir_fd=cur_fd)
+            os.close(cur_fd)
+            cur_fd = next_fd
+        return cur_fd
+    except Exception:
+        os.close(cur_fd)
+        raise
+
+
+def cmd_record_worktree_identity(evidence_dir, wt_name):
+    """Record the verified detached worktree (name, dev, ino) inside evidence-identity.json."""
+    ev_fd, ident, err = open_verified_evidence_dir(evidence_dir)
+    if err:
+        sys.stderr.write(f"FAIL: {err}\n")
+        return 1
+    wt_fd = None
+    try:
+        _validate_single_entry_name(wt_name)
+        canonical_ev = ident["canonical_path"]
+        wt_fd = os.open(wt_name, DIR_OPEN_FLAGS, dir_fd=ev_fd)
+        os.fchmod(wt_fd, 0o700)
+        wt_st = os.fstat(wt_fd)
+        if wt_st.st_uid != os.getuid():
+            sys.stderr.write("FAIL: worktree ownership mismatch\n")
+            return 1
+        expected_wt = os.path.join(canonical_ev, wt_name)
+        if os.readlink(f"/proc/self/fd/{ev_fd}") != canonical_ev or os.readlink(f"/proc/self/fd/{wt_fd}") != expected_wt:
+            sys.stderr.write("FAIL: worktree path mismatch during identity capture\n")
+            return 1
+        gst = os.lstat(".git", dir_fd=wt_fd)
+        if not stat.S_ISREG(gst.st_mode):
+            sys.stderr.write("FAIL: worktree .git entry is not a regular file\n")
+            return 1
+        ident["worktree"] = {"name": wt_name, "dev": wt_st.st_dev, "ino": wt_st.st_ino}
+        write_file_at(
+            ev_fd,
+            "evidence-identity.json",
+            json.dumps(ident, indent=2) + "\n",
+            expected_canonical_path=canonical_ev,
+        )
+        return 0
+    except (OSError, ValueError) as exc:
+        sys.stderr.write(f"FAIL: record-worktree-identity failed: {exc}\n")
+        return 1
+    finally:
+        if wt_fd is not None:
+            os.close(wt_fd)
+        os.close(ev_fd)
+
+
+def cmd_stage_worktree_mock(evidence_dir, wt_name):
+    """Copy retained bin/mock_worker into worktree build path strictly via verified dir_fds."""
+    ev_fd, ident, err = open_verified_evidence_dir(evidence_dir, verify_subdirs=True)
+    if err:
+        sys.stderr.write(f"FAIL: {err}\n")
+        return 1
+    bin_fd = wt_fd = dest_dir_fd = src_fd = tmp_fd = None
+    tmp_name = None
+    try:
+        canonical_ev = ident["canonical_path"]
+        bin_fd = os.open("bin", DIR_OPEN_FLAGS, dir_fd=ev_fd)
+        wt_fd = _open_verified_worktree(ev_fd, ident, wt_name, require_recorded=True)
+        dest_parts = ("target", "x86_64-unknown-linux-musl", "release", "examples")
+        dest_dir_fd = _walk_or_mkdir_at(wt_fd, dest_parts, create=True, mode=0o700)
+        expected_dest = os.path.join(canonical_ev, wt_name, *dest_parts)
+        if os.readlink(f"/proc/self/fd/{dest_dir_fd}") != expected_dest:
+            raise OSError(errno.ESTALE, f"worktree mock destination moved: {expected_dest}")
+        src_fd = os.open("mock_worker", os.O_RDONLY | os.O_NOFOLLOW | _CLOEXEC, dir_fd=bin_fd)
+        sst = os.fstat(src_fd)
+        if not stat.S_ISREG(sst.st_mode):
+            raise OSError(errno.EINVAL, "retained mock_worker is not a regular file")
+        tmp_name = f".mock_worker.tmp.{os.getpid()}.{time.time_ns()}"
+        tmp_fd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | _CLOEXEC, 0o700, dir_fd=dest_dir_fd)
+        while True:
+            chunk = os.read(src_fd, 65536)
+            if not chunk:
+                break
+            view = memoryview(chunk)
+            written = 0
+            while written < len(view):
+                written += os.write(tmp_fd, view[written:])
+        os.fchmod(tmp_fd, 0o755)
+        os.fsync(tmp_fd)
+        os.close(tmp_fd)
+        tmp_fd = None
+        if os.readlink(f"/proc/self/fd/{ev_fd}") != canonical_ev or os.readlink(f"/proc/self/fd/{dest_dir_fd}") != expected_dest:
+            raise OSError(errno.ESTALE, "directory moved during stage-worktree-mock")
+        os.replace(tmp_name, "mock_worker", src_dir_fd=dest_dir_fd, dst_dir_fd=dest_dir_fd)
+        tmp_name = None
+        return 0
+    except (OSError, ValueError) as exc:
+        if tmp_name is not None and dest_dir_fd is not None:
+            try:
+                os.unlink(tmp_name, dir_fd=dest_dir_fd)
+            except OSError:
+                pass
+        sys.stderr.write(f"FAIL: stage-worktree-mock failed: {exc}\n")
+        return 1
+    finally:
+        for fd in (tmp_fd, src_fd, dest_dir_fd, wt_fd, bin_fd, ev_fd):
+            if fd is not None:
+                os.close(fd)
+
+
+def cmd_unstage_worktree_mock(evidence_dir, wt_name):
+    """Remove staged mock_worker from worktree strictly via verified dir_fds."""
+    ev_fd, ident, err = open_verified_evidence_dir(evidence_dir)
+    if err:
+        sys.stderr.write(f"FAIL: {err}\n")
+        return 1
+    wt_fd = dest_dir_fd = None
+    try:
+        canonical_ev = ident["canonical_path"]
+        wt_fd = _open_verified_worktree(ev_fd, ident, wt_name, require_recorded=True)
+        dest_parts = ("target", "x86_64-unknown-linux-musl", "release", "examples")
+        try:
+            dest_dir_fd = _walk_or_mkdir_at(wt_fd, dest_parts, create=False)
+        except FileNotFoundError:
+            return 0
+        expected_dest = os.path.join(canonical_ev, wt_name, *dest_parts)
+        if os.readlink(f"/proc/self/fd/{dest_dir_fd}") != expected_dest:
+            raise OSError(errno.ESTALE, "worktree mock directory moved before unstage")
+        try:
+            lst = os.lstat("mock_worker", dir_fd=dest_dir_fd)
+        except FileNotFoundError:
+            return 0
+        if not stat.S_ISREG(lst.st_mode):
+            raise OSError(errno.ELOOP, "staged mock_worker is not a regular file")
+        os.unlink("mock_worker", dir_fd=dest_dir_fd)
+        return 0
+    except (OSError, ValueError) as exc:
+        sys.stderr.write(f"FAIL: unstage-worktree-mock failed: {exc}\n")
+        return 1
+    finally:
+        for fd in (dest_dir_fd, wt_fd, ev_fd):
+            if fd is not None:
+                os.close(fd)
+
+
+def cmd_capture_worktree_iid(evidence_dir, wt_name, wt_iid_name, ev_iid_name):
+    """Move Podman-emitted iidfile from verified worktree dir into verified evidence dir via dir_fds."""
+    ev_fd, ident, err = open_verified_evidence_dir(evidence_dir)
+    if err:
+        sys.stderr.write(f"FAIL: {err}\n")
+        return 1
+    wt_fd = None
+    try:
+        _validate_single_entry_name(wt_iid_name)
+        _validate_single_entry_name(ev_iid_name)
+        canonical_ev = ident["canonical_path"]
+        wt_fd = _open_verified_worktree(ev_fd, ident, wt_name, require_recorded=True)
+        expected_wt = os.path.join(canonical_ev, wt_name)
+        lst = os.lstat(wt_iid_name, dir_fd=wt_fd)
+        if not stat.S_ISREG(lst.st_mode):
+            raise OSError(errno.ELOOP, f"worktree iidfile is not regular: {wt_iid_name!r}")
+        raw = read_text_at(wt_fd, wt_iid_name)
+        if raw is None or normalize_image_id(raw) is None:
+            raise ValueError(f"invalid image digest in {wt_iid_name!r}: {raw!r}")
+        write_file_at(ev_fd, ev_iid_name, raw.strip() + "\n", expected_canonical_path=canonical_ev)
+        if os.readlink(f"/proc/self/fd/{wt_fd}") != expected_wt:
+            raise OSError(errno.ESTALE, "worktree dir moved before iidfile unlink")
+        os.unlink(wt_iid_name, dir_fd=wt_fd)
+        return 0
+    except (OSError, ValueError) as exc:
+        sys.stderr.write(f"FAIL: capture-worktree-iid failed: {exc}\n")
+        return 1
+    finally:
+        if wt_fd is not None:
+            os.close(wt_fd)
+        os.close(ev_fd)
+
+
+def cmd_verify_image_iid(evidence_dir, ev_iid_name, ev_inspect_name, want_sha, want_run):
+    """Read iidfile and podman image inspect strictly from verified ev_fd and verify labels/digest."""
+    ev_fd, ident, err = open_verified_evidence_dir(evidence_dir)
+    if err:
+        sys.stderr.write(f"FAIL: {err}\n")
+        return 1
+    try:
+        _validate_single_entry_name(ev_iid_name)
+        _validate_single_entry_name(ev_inspect_name)
+        iid_raw = read_text_at(ev_fd, ev_iid_name)
+        ins_raw = read_text_at(ev_fd, ev_inspect_name)
+        if iid_raw is None or ins_raw is None:
+            sys.stderr.write(f"FAIL: missing {ev_iid_name} or {ev_inspect_name}\n")
+            return 1
+        a = normalize_image_id(iid_raw)
+        parsed = _json_loads_strict(ins_raw)
+        obj = parsed[0] if isinstance(parsed, list) and len(parsed) == 1 and isinstance(parsed[0], dict) else (parsed if isinstance(parsed, dict) else None)
+        if obj is None:
+            sys.stderr.write(f"FAIL: unexpected JSON shape in {ev_inspect_name}\n")
+            return 1
+        b = normalize_image_id(obj.get("Id"))
+        if a is None or b is None or a != b:
+            sys.stderr.write(f"FAIL: image iidfile {a!r} != inspect {b!r}\n")
+            return 1
+        labels = ((obj.get("Config") or {}).get("Labels")) if isinstance(obj.get("Config"), dict) else {}
+        if not isinstance(labels, dict):
+            labels = {}
+        if labels.get("io.workspaces-mcp.commit") != want_sha or labels.get("io.workspaces-mcp.run") != want_run:
+            sys.stderr.write(f"FAIL: image labels mismatch: {labels}\n")
+            return 1
+        print(a)
+        return 0
+    except Exception as exc:
+        sys.stderr.write(f"FAIL: verify-image-iid failed: {exc}\n")
+        return 1
+    finally:
+        os.close(ev_fd)
+
+
 def cmd_capture_inventory(evidence_dir, real_podman, out_name):
     ev_fd, ident, err = open_verified_evidence_dir(evidence_dir)
     if err:
@@ -1514,6 +1862,213 @@ def cmd_register_observer(evidence_dir, pid_str, run_token):
         os.close(ev_fd)
 
 
+def cmd_exec_observer(args):
+    """Register self in events-pid.txt and observer-ready.txt BEFORE execvp'ing the observer command."""
+    if "--" not in args:
+        sys.stderr.write("FAIL: exec-observer requires '--' before command\n")
+        return 1
+    sep = args.index("--")
+    header, cmd = args[:sep], args[sep + 1:]
+    if len(header) != 4 or not cmd:
+        sys.stderr.write("FAIL: usage: exec-observer <ev_dir> <stdout_name> <stderr_name> <run_token> -- <cmd...>\n")
+        return 1
+    ev_dir, out_name, err_name, run_token = header
+    if not run_token or os.environ.get("WSMCP_QUAL_RUN_TOKEN", "") != run_token:
+        sys.stderr.write("FAIL: exec-observer run token missing or mismatched\n")
+        return 125
+    interrupted = {"sig": None}
+    old_handlers = {}
+
+    def _on_sig(signum, _frame):
+        interrupted["sig"] = signum
+
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        old_handlers[sig] = signal.signal(sig, _on_sig)
+
+    ev_fd = None
+    out_fd = None
+    err_fd = None
+    try:
+        ev_fd, ident, err = open_verified_evidence_dir(ev_dir)
+        if err:
+            sys.stderr.write(f"FAIL: {err}\n")
+            return 125
+        canonical_ev = ident["canonical_path"]
+        _validate_single_entry_name(out_name)
+        _validate_single_entry_name(err_name)
+        out_fd = os.open(out_name, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW | _CLOEXEC, 0o600, dir_fd=ev_fd)
+        err_fd = os.open(err_name, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW | _CLOEXEC, 0o600, dir_fd=ev_fd)
+        if not hasattr(os, "pidfd_open") or not hasattr(signal, "pidfd_send_signal"):
+            sys.stderr.write("FAIL: pidfd supervision unavailable for observer\n")
+            return 125
+        self_pid = os.getpid()
+        test_pidfd = os.pidfd_open(self_pid, 0)
+        os.close(test_pidfd)
+        st_kind, st_val = _read_proc_stat_strict(self_pid)
+        if st_kind != "ok" or not st_val[1]:
+            sys.stderr.write("FAIL: cannot read observer starttime before exec\n")
+            return 125
+        cur_start = st_val[1]
+        if "/" in cmd[0]:
+            if not (os.path.isfile(cmd[0]) and os.access(cmd[0], os.X_OK)):
+                sys.stderr.write(f"FAIL: observer executable not found or not executable: {cmd[0]!r}\n")
+                return 125
+        elif shutil.which(cmd[0]) is None:
+            sys.stderr.write(f"FAIL: observer executable not found on PATH: {cmd[0]!r}\n")
+            return 125
+        if interrupted["sig"] is not None:
+            return 128 + interrupted["sig"]
+        write_file_at(ev_fd, "events-pid.txt", f"{self_pid} {cur_start}\n", expected_canonical_path=canonical_ev)
+        if interrupted["sig"] is not None:
+            return 128 + interrupted["sig"]
+        write_file_at(ev_fd, "observer-ready.txt", f"{self_pid} {cur_start}\n", expected_canonical_path=canonical_ev)
+        if interrupted["sig"] is not None:
+            return 128 + interrupted["sig"]
+        if os.readlink(f"/proc/self/fd/{ev_fd}") != canonical_ev:
+            sys.stderr.write("FAIL: evidence dir moved before exec-observer\n")
+            return 125
+        os.dup2(out_fd, 1)
+        os.dup2(err_fd, 2)
+        os.close(out_fd)
+        os.close(err_fd)
+        os.close(ev_fd)
+        out_fd = err_fd = ev_fd = None
+        for sig, prev in old_handlers.items():
+            signal.signal(sig, prev)
+        old_handlers.clear()
+        os.execvp(cmd[0], cmd)
+    except (OSError, ValueError) as exc:
+        sys.stderr.write(f"FAIL: exec-observer failed: {exc}\n")
+        return 125
+    finally:
+        for sig, prev in old_handlers.items():
+            signal.signal(sig, prev)
+        for fd in (out_fd, err_fd, ev_fd):
+            if fd is not None:
+                os.close(fd)
+
+
+def _terminate_verified_observer_pid(pid, expected_start, token_bytes, skip_pids, deadline_mono):
+    """Best-effort bounded termination of a verified run-owned observer PID via pidfd."""
+    if not hasattr(os, "pidfd_open") or not hasattr(signal, "pidfd_send_signal"):
+        return False
+    kind, handle = _pidfd_check_target(pid, expected_start, os.getuid(), token_bytes, skip_pids)
+    if kind == "gone":
+        return True
+    if kind != "ok":
+        return False
+    pfd, cur_start = handle
+    try:
+        class _DummyProc:
+            def __init__(self, p):
+                self.pid = p
+
+            def wait(self, timeout=0):
+                return None
+
+        return _terminate_via_pidfd(pfd, _DummyProc(pid), cur_start, deadline_mono)
+    finally:
+        os.close(pfd)
+
+
+def cmd_wait_observer_ready(evidence_dir, pid_str, run_token, timeout_str):
+    """Wait boundedly until exec-observer registers events-pid.txt and observer-ready.txt."""
+    if not pid_str.isdigit():
+        sys.stderr.write(f"FAIL: invalid observer pid {pid_str!r}\n")
+        return 125
+    try:
+        timeout_sec = float(timeout_str)
+    except ValueError:
+        sys.stderr.write(f"FAIL: invalid observer timeout {timeout_str!r}\n")
+        return 125
+    if not math.isfinite(timeout_sec) or timeout_sec <= 0:
+        sys.stderr.write(f"FAIL: observer timeout must be positive finite: {timeout_str!r}\n")
+        return 125
+    pid = int(pid_str)
+    interrupted = {"sig": None}
+    old_handlers = {}
+
+    def _on_sig(signum, _frame):
+        interrupted["sig"] = signum
+
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        old_handlers[sig] = signal.signal(sig, _on_sig)
+
+    ev_fd = None
+    try:
+        ev_fd, ident, err = open_verified_evidence_dir(evidence_dir)
+        if err:
+            sys.stderr.write(f"FAIL: {err}\n")
+            return 125
+        canonical_ev = ident["canonical_path"]
+        token_bytes = run_token.encode("utf-8")
+        skip_pids = ancestor_pids([os.getpid()])
+
+        began = time.monotonic()
+        shared_dl, shared_ok = _resolve_shared_deadline(began, timeout_sec)
+        deadline = min(began + timeout_sec, shared_dl) if shared_ok else began
+        obs_start = ""
+        while interrupted["sig"] is None:
+            now = time.monotonic()
+            if now >= deadline:
+                sys.stderr.write(f"FAIL: observer pid {pid} readiness timed out\n")
+                term_dl = max(time.monotonic() + 2.0, deadline)
+                s_dl, s_ok = _resolve_shared_deadline(time.monotonic(), 2.0)
+                if s_ok:
+                    term_dl = s_dl
+                _terminate_verified_observer_pid(pid, obs_start, token_bytes, skip_pids, term_dl)
+                return 125
+            try:
+                ev_text = (read_text_at(ev_fd, "events-pid.txt") or "").strip()
+                ready_text = (read_text_at(ev_fd, "observer-ready.txt") or "").strip()
+            except OSError as exc:
+                sys.stderr.write(f"FAIL: cannot read observer registration files: {exc}\n")
+                return 125
+            if ev_text:
+                ev_parts = ev_text.split()
+                if len(ev_parts) == 2 and ev_parts[0] == str(pid):
+                    obs_start = ev_parts[1]
+                    if ready_text == ev_text:
+                        kind, handle = _pidfd_check_target(pid, obs_start, os.getuid(), token_bytes, skip_pids)
+                        if kind == "ok":
+                            os.close(handle[0])
+                            if os.readlink(f"/proc/self/fd/{ev_fd}") != canonical_ev:
+                                sys.stderr.write("FAIL: evidence dir moved during wait-observer-ready\n")
+                                return 125
+                            return 0
+                        if kind == "gone":
+                            sys.stderr.write(f"FAIL: observer pid {pid} exited right after registration\n")
+                            return 125
+                        sys.stderr.write(f"FAIL: observer pid {pid} verification failed: {kind}\n")
+                        return 125
+                elif len(ev_parts) != 2 or not ev_parts[0].isdigit():
+                    sys.stderr.write(f"FAIL: malformed events-pid.txt during launch: {ev_text!r}\n")
+                    return 125
+            st_kind, st_val = _read_proc_stat_strict(pid)
+            if st_kind == "gone":
+                sys.stderr.write(f"FAIL: observer pid {pid} exited before registration completed\n")
+                return 125
+            if st_kind == "ok" and st_val[0] == "Z":
+                sys.stderr.write(f"FAIL: observer pid {pid} became zombie before registration completed\n")
+                return 125
+            if st_kind == "unreadable":
+                sys.stderr.write(f"FAIL: unreadable /proc/{pid}/stat while waiting for observer readiness\n")
+                return 125
+            time.sleep(min(0.02, max(0.005, deadline - time.monotonic())))
+
+        # Interrupted during wait-observer-ready.
+        term_dl, s_ok = _resolve_shared_deadline(time.monotonic(), 4.0)
+        if not s_ok:
+            term_dl = time.monotonic() + 2.0
+        _terminate_verified_observer_pid(pid, obs_start, token_bytes, skip_pids, term_dl)
+        return 128 + interrupted["sig"]
+    finally:
+        for sig, prev in old_handlers.items():
+            signal.signal(sig, prev)
+        if ev_fd is not None:
+            os.close(ev_fd)
+
+
 def cmd_run_supervised(args):
     if "--" not in args:
         sys.stderr.write("FAIL: run-supervised requires '--' before command\n")
@@ -1560,14 +2115,20 @@ def cmd_run_supervised(args):
             sys.stderr.write("FAIL: pidfd supervision unavailable on this host\n")
             return 125
 
-        proc = subprocess.Popen(cmd, stdout=out_fd, stderr=err_fd, start_new_session=True)
-        os.close(out_fd)
-        os.close(err_fd)
-        out_fd = err_fd = None
+        def _on_sig(signum, _frame):
+            interrupted["sig"] = signum
+
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            old_handlers[sig] = signal.signal(sig, _on_sig)
 
         def _term_deadline():
             dl, ok = _resolve_shared_deadline(time.monotonic(), 4.0)
             return dl if ok else time.monotonic() + 2.0
+
+        proc = subprocess.Popen(cmd, stdout=out_fd, stderr=err_fd, start_new_session=True)
+        os.close(out_fd)
+        os.close(err_fd)
+        out_fd = err_fd = None
 
         try:
             pidfd = os.pidfd_open(proc.pid, 0)
@@ -1584,17 +2145,24 @@ def cmd_run_supervised(args):
             except OSError:
                 pass
             try:
-                proc.wait(timeout=2)
+                proc.wait(timeout=max(0.05, min(2.0, _term_deadline() - time.monotonic())))
             except subprocess.TimeoutExpired:
                 pass
+            if proc.poll() is None:
+                try:
+                    st_k, st_v = _read_proc_stat_strict(proc.pid)
+                    if st_k == "ok" and st_v[1]:
+                        entry = {"pid": proc.pid, "starttime": st_v[1], "role": role}
+                        _rewrite_active_procs_at(
+                            ev_fd,
+                            lambda items: [*items, entry],
+                            expected_canonical_path=canonical_ev,
+                            deadline_mono=_term_deadline(),
+                        )
+                except Exception:
+                    pass
             sys.stderr.write(f"FAIL: cannot open pidfd for supervised pid {proc.pid}: {exc}\n")
             return 125
-
-        def _on_sig(signum, _frame):
-            interrupted["sig"] = signum
-
-        for sig in (signal.SIGTERM, signal.SIGINT):
-            old_handlers[sig] = signal.signal(sig, _on_sig)
 
         try:
             fdinfo = pathlib.Path(f"/proc/self/fdinfo/{pidfd}").read_text()
@@ -1612,7 +2180,12 @@ def cmd_run_supervised(args):
                 raise OSError(errno.EIO, "injected active-proc-add failure")
             if cur_start:
                 entry = {"pid": proc.pid, "starttime": cur_start, "role": role}
-                _rewrite_active_procs_at(ev_fd, lambda items: [*items, entry], expected_canonical_path=canonical_ev)
+                _rewrite_active_procs_at(
+                    ev_fd,
+                    lambda items: [*items, entry],
+                    expected_canonical_path=canonical_ev,
+                    deadline_mono=_term_deadline(),
+                )
                 registered = True
         except Exception as exc:
             sys.stderr.write(f"FAIL: active-proc registration failed for pid {proc.pid}: {exc}\n")
@@ -1621,11 +2194,13 @@ def cmd_run_supervised(args):
 
         deadline = began + limit_sec
         rc = None
+        confirmed_exited = False
         while interrupted["sig"] is None:
             now = time.monotonic()
             if now >= deadline:
-                _terminate_via_pidfd(pidfd, proc, cur_start, _term_deadline())
-                rc = 124
+                terminated = _terminate_via_pidfd(pidfd, proc, cur_start, _term_deadline())
+                confirmed_exited = bool(terminated and proc.poll() is not None)
+                rc = 124 if confirmed_exited else 125
                 break
             slice_sec = min(0.1, deadline - now)
             try:
@@ -1633,11 +2208,27 @@ def cmd_run_supervised(args):
             except InterruptedError:
                 continue
             if r:
-                rc = proc.wait(timeout=0)
+                try:
+                    rc = proc.wait(timeout=0.5)
+                    confirmed_exited = True
+                except subprocess.TimeoutExpired:
+                    confirmed_exited = False
+                    rc = 125
                 break
         if interrupted["sig"] is not None:
-            _terminate_via_pidfd(pidfd, proc, cur_start, _term_deadline())
-            rc = 128 + interrupted["sig"]
+            terminated = _terminate_via_pidfd(pidfd, proc, cur_start, _term_deadline())
+            confirmed_exited = bool(terminated and proc.poll() is not None)
+            rc = (128 + interrupted["sig"]) if confirmed_exited else 125
+
+        if not confirmed_exited:
+            sys.stderr.write(
+                f"FAIL: child pid {proc.pid} termination unconfirmed; retaining active-procs registration\n"
+            )
+            try:
+                write_file_at(ev_fd, rc_name, "125\n", expected_canonical_path=canonical_ev)
+            except OSError:
+                pass
+            return 125
 
         if registered:
             try:
@@ -1645,6 +2236,7 @@ def cmd_run_supervised(args):
                     ev_fd,
                     lambda items: [it for it in items if not (it.get("pid") == proc.pid and it.get("starttime") == cur_start)],
                     expected_canonical_path=canonical_ev,
+                    deadline_mono=_term_deadline(),
                 )
                 registered = False
             except Exception as exc:
@@ -1683,15 +2275,18 @@ def cmd_active_proc_add(path, pid_str, role):
             lock_name = f"{name}.lock"
             lock_fd = os.open(lock_name, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | _CLOEXEC, 0o600, dir_fd=dfd)
             try:
-                fcntl.flock(lock_fd, fcntl.LOCK_EX)
+                _acquire_flock_bounded(lock_fd)
                 text = read_text_at(dfd, name)
-                items = [json.loads(ln) for ln in (text or "").splitlines() if ln.strip()]
+                items = [_json_loads_strict(ln) for ln in (text or "").splitlines() if ln.strip()]
                 items.append(entry)
                 write_file_at(dfd, name, "".join(json.dumps(x) + "\n" for x in items), expected_canonical_path=os.path.dirname(abs_p))
             finally:
                 os.close(lock_fd)
         else:
             _rewrite_active_procs_at(dfd, lambda items: [*items, entry], expected_canonical_path=os.path.dirname(abs_p))
+    except TimeoutError as exc:
+        sys.stderr.write(f"FAIL: active-proc-add lock timed out: {exc}\n")
+        return 125
     finally:
         os.close(dfd)
     return 0
@@ -1707,15 +2302,18 @@ def cmd_active_proc_remove(path, pid_str):
             lock_name = f"{name}.lock"
             lock_fd = os.open(lock_name, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | _CLOEXEC, 0o600, dir_fd=dfd)
             try:
-                fcntl.flock(lock_fd, fcntl.LOCK_EX)
+                _acquire_flock_bounded(lock_fd)
                 text = read_text_at(dfd, name)
-                items = [json.loads(ln) for ln in (text or "").splitlines() if ln.strip()]
+                items = [_json_loads_strict(ln) for ln in (text or "").splitlines() if ln.strip()]
                 items = [it for it in items if isinstance(it, dict) and it.get("pid") != pid]
                 write_file_at(dfd, name, "".join(json.dumps(x) + "\n" for x in items), expected_canonical_path=os.path.dirname(abs_p))
             finally:
                 os.close(lock_fd)
         else:
             _rewrite_active_procs_at(dfd, lambda items: [it for it in items if it.get("pid") != pid], expected_canonical_path=os.path.dirname(abs_p))
+    except TimeoutError as exc:
+        sys.stderr.write(f"FAIL: active-proc-remove lock timed out: {exc}\n")
+        return 125
     finally:
         os.close(dfd)
     return 0
@@ -2023,7 +2621,7 @@ def cmd_cleanup(evidence_dir, real_podman, repo_root, worktree, run_id, run_toke
                 if not line.strip():
                     continue
                 try:
-                    rec = json.loads(line)
+                    rec = _json_loads_strict(line)
                 except Exception:
                     stale_or_recycled_pids += 1
                     cleanup_rc = 1
@@ -2178,7 +2776,261 @@ def cmd_cleanup(evidence_dir, real_podman, repo_root, worktree, run_id, run_toke
         if remaining_pids > 0:
             cleanup_rc = 1
 
-        # 2. Collect strictly verified container IDs with exact (instance, workspace) tuples.
+        # Prune ONLY positively confirmed-dead entries from active-procs.jsonl while keeping
+        # any alive, unknown, or unreadable entries intact for retry/investigation.
+        confirmed_dead_keys = set()
+        for p, (fd, s) in verified_handles.items():
+            if _pidfd_state(fd, p, s, my_uid) == "dead":
+                confirmed_dead_keys.add((p, s))
+        if confirmed_dead_keys and rem(1.0) > 0:
+            try:
+                _rewrite_active_procs_at(
+                    ev_fd,
+                    lambda items: [
+                        it
+                        for it in items
+                        if not (
+                            isinstance(it, dict)
+                            and (it.get("pid"), str(it.get("starttime") or "")) in confirmed_dead_keys
+                        )
+                    ],
+                    expected_canonical_path=canonical_ev,
+                    deadline_mono=min(overall_deadline, time.monotonic() + 2.0),
+                )
+            except (OSError, TimeoutError) as exc:
+                sys.stderr.write(f"FAIL: could not prune confirmed-dead active-procs entries: {exc}\n")
+                cleanup_rc = 1
+
+        # 2. Clean up leftover scratch contents and detached worktree strictly via dir_fd.
+        expected_scratch = (ev_ident.get("subdirs") or {}).get("scratch") if isinstance(ev_ident.get("subdirs"), dict) else None
+        try:
+            scratch_fd = os.open("scratch", DIR_OPEN_FLAGS, dir_fd=ev_fd)
+        except FileNotFoundError:
+            scratch_dirs_remaining = 0
+        except OSError as exc:
+            sys.stderr.write(f"FAIL: scratch directory invalid or symlinked: {exc}\n")
+            scratch_dirs_remaining = 1
+            cleanup_rc = 1
+        else:
+            try:
+                scratch_st = os.fstat(scratch_fd)
+                if (
+                    not isinstance(expected_scratch, dict)
+                    or scratch_st.st_dev != expected_scratch.get("dev")
+                    or scratch_st.st_ino != expected_scratch.get("ino")
+                ):
+                    sys.stderr.write("FAIL: scratch directory device/inode missing or mismatch (refusing deletion)\n")
+                    scratch_dirs_remaining = 1
+                    cleanup_rc = 1
+                else:
+                    if not clear_dir_at(scratch_fd, lambda: rem(1.0) > 0):
+                        cleanup_rc = 1
+                    scratch_dirs_remaining = len(os.listdir(scratch_fd))
+                    if scratch_dirs_remaining > 0:
+                        cleanup_rc = 1
+            finally:
+                os.close(scratch_fd)
+
+        if worktree:
+            abs_wt = os.path.abspath(worktree)
+            if os.path.dirname(abs_wt) != canonical_ev:
+                sys.stderr.write(f"FAIL: refusing worktree removal outside verified evidence dir: {abs_wt}\n")
+                worktree_removed = False
+                cleanup_rc = 1
+            else:
+                wt_name = os.path.basename(abs_wt)
+                wt_fd = None
+                wt_regs_fd = None
+                reg_fd = None
+                try:
+                    wt_fd = os.open(wt_name, DIR_OPEN_FLAGS, dir_fd=ev_fd)
+                except FileNotFoundError:
+                    wt_fd = None
+                except OSError as exc:
+                    sys.stderr.write(f"FAIL: worktree path invalid or symlinked: {exc}\n")
+                    worktree_removed = False
+                    cleanup_rc = 1
+                else:
+                    try:
+                        actual_ev = os.readlink(f"/proc/self/fd/{ev_fd}")
+                        actual_wt = os.readlink(f"/proc/self/fd/{wt_fd}")
+                        wt_st = os.fstat(wt_fd)
+                        wt_meta = ev_ident.get("worktree")
+                        wt_id_ok = (
+                            isinstance(wt_meta, dict)
+                            and wt_meta.get("name") == wt_name
+                            and wt_st.st_dev == wt_meta.get("dev")
+                            and wt_st.st_ino == wt_meta.get("ino")
+                        ) if wt_meta is not None else True
+                        if actual_ev != canonical_ev or actual_wt != abs_wt or not wt_id_ok:
+                            sys.stderr.write(f"FAIL: worktree identity/path mismatch: {actual_wt!r} != {abs_wt!r}\n")
+                            worktree_removed = False
+                            cleanup_rc = 1
+                        else:
+                            # Strictly verify .git regular file and matching repo worktrees/<entry> back-pointer.
+                            git_ok = False
+                            entry_name = None
+                            expected_wt_regs = None
+                            try:
+                                gst = os.lstat(".git", dir_fd=wt_fd)
+                                if stat.S_ISREG(gst.st_mode):
+                                    raw_ptr = read_text_at(wt_fd, ".git") or ""
+                                    ptr_lines = [ln for ln in raw_ptr.splitlines() if ln.strip()]
+                                    if len(ptr_lines) == 1 and ptr_lines[0].startswith("gitdir: "):
+                                        gitdir_path = ptr_lines[0][len("gitdir: "):].strip()
+                                        gp_to = rem(15)
+                                        if gp_to > 0 and os.path.isabs(gitdir_path) and os.path.normpath(gitdir_path) == gitdir_path:
+                                            g_rc, g_out, _, g_to = run_bounded(
+                                                ["git", "-C", repo_root, "rev-parse", "--path-format=absolute", "--git-common-dir"],
+                                                timeout=gp_to,
+                                            )
+                                            if not g_to and g_rc == 0:
+                                                common_git_dir = g_out.strip()
+                                                if common_git_dir and os.path.isabs(common_git_dir):
+                                                    expected_wt_regs = os.path.join(os.path.normpath(common_git_dir), "worktrees")
+                                                    if os.path.dirname(gitdir_path) == expected_wt_regs:
+                                                        cand_entry = os.path.basename(gitdir_path)
+                                                        _validate_single_entry_name(cand_entry)
+                                                        wt_regs_fd, _ = open_dir_nofollow_walk(expected_wt_regs)
+                                                        reg_fd = os.open(cand_entry, DIR_OPEN_FLAGS, dir_fd=wt_regs_fd)
+                                                        if (
+                                                            os.readlink(f"/proc/self/fd/{wt_regs_fd}") == expected_wt_regs
+                                                            and os.readlink(f"/proc/self/fd/{reg_fd}") == gitdir_path
+                                                        ):
+                                                            back_ptr = (read_text_at(reg_fd, "gitdir") or "").strip()
+                                                            expected_back = os.path.join(canonical_ev, wt_name, ".git")
+                                                            if back_ptr == expected_back:
+                                                                entry_name = cand_entry
+                                                                git_ok = True
+                            except (OSError, ValueError):
+                                git_ok = False
+                            if not git_ok:
+                                sys.stderr.write("FAIL: refusing anchored removal of unverified worktree .git registration\n")
+                                worktree_removed = False
+                                cleanup_rc = 1
+                            elif not clear_dir_at(wt_fd, lambda: rem(1.0) > 0):
+                                worktree_removed = False
+                                cleanup_rc = 1
+                            elif os.listdir(wt_fd):
+                                worktree_removed = False
+                                cleanup_rc = 1
+                            else:
+                                os.close(wt_fd)
+                                wt_fd = None
+                                if os.readlink(f"/proc/self/fd/{ev_fd}") != canonical_ev:
+                                    sys.stderr.write("FAIL: evidence dir moved before worktree rmdir\n")
+                                    worktree_removed = False
+                                    cleanup_rc = 1
+                                else:
+                                    os.rmdir(wt_name, dir_fd=ev_fd)
+                                    # Remove ONLY this worktree's exact registration directory (never git worktree prune).
+                                    if os.readlink(f"/proc/self/fd/{wt_regs_fd}") != expected_wt_regs:
+                                        sys.stderr.write("FAIL: git worktrees dir moved before registration removal\n")
+                                        worktree_removed = False
+                                        cleanup_rc = 1
+                                    elif not clear_dir_at(reg_fd, lambda: rem(1.0) > 0):
+                                        worktree_removed = False
+                                        cleanup_rc = 1
+                                    elif os.listdir(reg_fd):
+                                        worktree_removed = False
+                                        cleanup_rc = 1
+                                    else:
+                                        os.close(reg_fd)
+                                        reg_fd = None
+                                        if os.readlink(f"/proc/self/fd/{wt_regs_fd}") != expected_wt_regs:
+                                            sys.stderr.write("FAIL: git worktrees dir moved before registration rmdir\n")
+                                            worktree_removed = False
+                                            cleanup_rc = 1
+                                        else:
+                                            os.rmdir(entry_name, dir_fd=wt_regs_fd)
+                    except OSError as exc:
+                        sys.stderr.write(f"FAIL: anchored worktree removal failed: {exc}\n")
+                        worktree_removed = False
+                        cleanup_rc = 1
+                    finally:
+                        for fd in (reg_fd, wt_regs_fd, wt_fd):
+                            if fd is not None:
+                                os.close(fd)
+
+        # 3. Final creator-quiescence verification STRICTLY BEFORE container sweeps & final inventory.
+        final_quiescence_remaining_pids = 0
+        final_quiescence_ok = True
+        try:
+            fq_active = read_text_at(ev_fd, "active-procs.jsonl")
+            if fq_active:
+                for line in fq_active.splitlines():
+                    if not line.strip():
+                        continue
+                    try:
+                        rec = _json_loads_strict(line)
+                    except Exception:
+                        final_quiescence_ok = False
+                        continue
+                    if not isinstance(rec, dict):
+                        final_quiescence_ok = False
+                        continue
+                    fq_pid = rec.get("pid")
+                    if not is_valid_int(fq_pid, 2) or fq_pid in skip_pids:
+                        continue
+                    kind, handle = _pidfd_check_target(
+                        fq_pid, str(rec.get("starttime") or ""), my_uid, token_bytes, skip_pids
+                    )
+                    if kind == "ok":
+                        os.close(handle[0])
+                        final_quiescence_ok = False
+                        final_quiescence_remaining_pids += 1
+                    elif kind == "unreadable":
+                        final_quiescence_ok = False
+                        unreadable_proc_metadata += 1
+        except OSError:
+            final_quiescence_ok = False
+            unreadable_proc_metadata += 1
+        try:
+            abs_ev_pid = os.path.abspath(events_pid_file) if events_pid_file else ""
+            if abs_ev_pid and os.path.dirname(abs_ev_pid) == canonical_ev:
+                fq_obs = read_text_at(ev_fd, os.path.basename(abs_ev_pid))
+            elif abs_ev_pid:
+                fq_obs = _read_text_nofollow_path(abs_ev_pid)
+            else:
+                fq_obs = None
+            if fq_obs and fq_obs.strip():
+                parts = fq_obs.strip().split()
+                if len(parts) != 2 or not parts[0].isdigit():
+                    final_quiescence_ok = False
+                    unresolved_observer_records += 1
+                else:
+                    kind, handle = _pidfd_check_target(
+                        int(parts[0]), parts[1], my_uid, token_bytes, skip_pids
+                    )
+                    if kind == "gone":
+                        pass
+                    elif kind == "ok":
+                        os.close(handle[0])
+                        final_quiescence_ok = False
+                        final_quiescence_remaining_pids += 1
+                    else:
+                        final_quiescence_ok = False
+                        unresolved_observer_records += 1
+        except OSError:
+            final_quiescence_ok = False
+            unresolved_observer_records += 1
+        unreadable_before_fq = unreadable_proc_metadata
+        if time.monotonic() >= overall_deadline:
+            cleanup_timed_out = True
+            final_quiescence_ok = False
+        else:
+            fq_handles = scan_token_handles()
+            fq_live = len(fq_handles)
+            for fd, _ in fq_handles.values():
+                os.close(fd)
+            final_quiescence_remaining_pids = max(final_quiescence_remaining_pids, fq_live)
+            if fq_live > 0 or unreadable_proc_metadata > unreadable_before_fq or cleanup_timed_out:
+                final_quiescence_ok = False
+        if not final_quiescence_ok:
+            cleanup_rc = 1
+        final_quiescence_verified_at_ns = time.time_ns()
+
+        # 4. Collect strictly verified container IDs and sweep AFTER final creator quiescence.
         try:
             owned_instances = read_lines_set("owned-instances.txt", dir_fd=ev_fd)
             aux_instances = read_lines_set("auxiliary-instances.txt", dir_fd=ev_fd)
@@ -2333,8 +3185,7 @@ def cmd_cleanup(evidence_dir, real_podman, repo_root, worktree, run_id, run_toke
             sweep3 = sweep_owned()
             remaining_containers = max(remaining_containers, len(sweep3))
 
-        # Capture final raw inventory strictly as JSON anchored to ev_fd and fail closed on
-        # any malformed/truncated output, registered container ID, or run-owned instance.
+        # 5. Capture final raw inventory strictly as JSON AFTER final creator quiescence & sweeps.
         final_inv_matched_cids = set()
         inv_to = rem(30)
         if inv_to > 0:
@@ -2367,6 +3218,7 @@ def cmd_cleanup(evidence_dir, real_podman, repo_root, worktree, run_id, run_toke
             final_inv_text = "UNAVAILABLE (overall cleanup deadline exceeded)\n"
             inventory_status = "UNAVAILABLE"
             cleanup_rc = 1
+        final_inventory_captured_at_ns = time.time_ns()
 
         remaining_containers = max(remaining_containers, len(final_inv_matched_cids))
         if remaining_containers > 0:
@@ -2378,193 +3230,6 @@ def cmd_cleanup(evidence_dir, real_podman, repo_root, worktree, run_id, run_toke
         except OSError as exc:
             sys.stderr.write(f"FAIL: anchored write of final inventory failed: {exc}\n")
             inventory_status = "UNAVAILABLE"
-            cleanup_rc = 1
-
-        # Clean up any leftover scratch contents strictly via dir_fd (never shutil.rmtree).
-        expected_scratch = (ev_ident.get("subdirs") or {}).get("scratch") if isinstance(ev_ident.get("subdirs"), dict) else None
-        try:
-            scratch_fd = os.open("scratch", DIR_OPEN_FLAGS, dir_fd=ev_fd)
-        except FileNotFoundError:
-            scratch_dirs_remaining = 0
-        except OSError as exc:
-            sys.stderr.write(f"FAIL: scratch directory invalid or symlinked: {exc}\n")
-            scratch_dirs_remaining = 1
-            cleanup_rc = 1
-        else:
-            try:
-                scratch_st = os.fstat(scratch_fd)
-                if (
-                    not isinstance(expected_scratch, dict)
-                    or scratch_st.st_dev != expected_scratch.get("dev")
-                    or scratch_st.st_ino != expected_scratch.get("ino")
-                ):
-                    sys.stderr.write("FAIL: scratch directory device/inode missing or mismatch (refusing deletion)\n")
-                    scratch_dirs_remaining = 1
-                    cleanup_rc = 1
-                else:
-                    if not clear_dir_at(scratch_fd, lambda: rem(1.0) > 0):
-                        cleanup_rc = 1
-                    scratch_dirs_remaining = len(os.listdir(scratch_fd))
-                    if scratch_dirs_remaining > 0:
-                        cleanup_rc = 1
-            finally:
-                os.close(scratch_fd)
-
-        # 4. Bounded detached worktree removal strictly anchored to ev_fd/wt_fd (no pathname rm).
-        if worktree:
-            abs_wt = os.path.abspath(worktree)
-            if os.path.dirname(abs_wt) != canonical_ev:
-                sys.stderr.write(f"FAIL: refusing worktree removal outside verified evidence dir: {abs_wt}\n")
-                worktree_removed = False
-                cleanup_rc = 1
-            else:
-                wt_name = os.path.basename(abs_wt)
-                try:
-                    wt_fd = os.open(wt_name, DIR_OPEN_FLAGS, dir_fd=ev_fd)
-                except FileNotFoundError:
-                    pass
-                except OSError as exc:
-                    sys.stderr.write(f"FAIL: worktree path invalid or symlinked: {exc}\n")
-                    worktree_removed = False
-                    cleanup_rc = 1
-                else:
-                    try:
-                        actual_ev = os.readlink(f"/proc/self/fd/{ev_fd}")
-                        actual_wt = os.readlink(f"/proc/self/fd/{wt_fd}")
-                        if actual_ev != canonical_ev or actual_wt != abs_wt:
-                            sys.stderr.write(f"FAIL: worktree resolved path mismatch: {actual_wt!r} != {abs_wt!r}\n")
-                            worktree_removed = False
-                            cleanup_rc = 1
-                        else:
-                            # Reject symlinked .git pointer inside worktree.
-                            git_ok = True
-                            try:
-                                gst = os.lstat(".git", dir_fd=wt_fd)
-                                if not stat.S_ISREG(gst.st_mode):
-                                    git_ok = False
-                                else:
-                                    git_ptr = read_text_at(wt_fd, ".git") or ""
-                                    if "/worktrees/" not in git_ptr and "worktrees/" not in git_ptr:
-                                        git_ok = False
-                            except FileNotFoundError:
-                                if wt_name != "worktree":
-                                    git_ok = False
-                            except OSError:
-                                git_ok = False
-                            if not git_ok:
-                                sys.stderr.write("FAIL: refusing anchored removal of unexpected worktree .git entry\n")
-                                worktree_removed = False
-                                cleanup_rc = 1
-                            elif not clear_dir_at(wt_fd, lambda: rem(1.0) > 0):
-                                worktree_removed = False
-                                cleanup_rc = 1
-                            elif os.listdir(wt_fd):
-                                worktree_removed = False
-                                cleanup_rc = 1
-                            else:
-                                os.close(wt_fd)
-                                wt_fd = None
-                                if os.readlink(f"/proc/self/fd/{ev_fd}") != canonical_ev:
-                                    sys.stderr.write("FAIL: evidence dir moved before worktree rmdir\n")
-                                    worktree_removed = False
-                                    cleanup_rc = 1
-                                else:
-                                    os.rmdir(wt_name, dir_fd=ev_fd)
-                                    prune_to = rem(15)
-                                    if prune_to <= 0:
-                                        worktree_removed = False
-                                        cleanup_rc = 1
-                                    else:
-                                        pr_rc, _, _, pr_timed = run_bounded(
-                                            ["git", "-C", repo_root, "worktree", "prune"],
-                                            timeout=prune_to,
-                                        )
-                                        if pr_timed or pr_rc != 0:
-                                            worktree_removed = False
-                                            cleanup_rc = 1
-                    except OSError as exc:
-                        sys.stderr.write(f"FAIL: anchored worktree removal failed: {exc}\n")
-                        worktree_removed = False
-                        cleanup_rc = 1
-                    finally:
-                        if wt_fd is not None:
-                            os.close(wt_fd)
-
-        # 5. Final creator-quiescence verification AFTER container, scratch, and worktree cleanup.
-        final_quiescence_remaining_pids = 0
-        final_quiescence_ok = True
-        try:
-            fq_active = read_text_at(ev_fd, "active-procs.jsonl")
-            if fq_active:
-                for line in fq_active.splitlines():
-                    if not line.strip():
-                        continue
-                    try:
-                        rec = json.loads(line)
-                    except Exception:
-                        final_quiescence_ok = False
-                        continue
-                    if not isinstance(rec, dict):
-                        final_quiescence_ok = False
-                        continue
-                    fq_pid = rec.get("pid")
-                    if not is_valid_int(fq_pid, 2) or fq_pid in skip_pids:
-                        continue
-                    kind, handle = _pidfd_check_target(
-                        fq_pid, str(rec.get("starttime") or ""), my_uid, token_bytes, skip_pids
-                    )
-                    if kind == "ok":
-                        os.close(handle[0])
-                        final_quiescence_ok = False
-                        final_quiescence_remaining_pids += 1
-                    elif kind == "unreadable":
-                        final_quiescence_ok = False
-                        unreadable_proc_metadata += 1
-        except OSError:
-            final_quiescence_ok = False
-            unreadable_proc_metadata += 1
-        try:
-            abs_ev_pid = os.path.abspath(events_pid_file) if events_pid_file else ""
-            if abs_ev_pid and os.path.dirname(abs_ev_pid) == canonical_ev:
-                fq_obs = read_text_at(ev_fd, os.path.basename(abs_ev_pid))
-            elif abs_ev_pid:
-                fq_obs = _read_text_nofollow_path(abs_ev_pid)
-            else:
-                fq_obs = None
-            if fq_obs and fq_obs.strip():
-                parts = fq_obs.strip().split()
-                if len(parts) != 2 or not parts[0].isdigit():
-                    final_quiescence_ok = False
-                    unresolved_observer_records += 1
-                else:
-                    kind, handle = _pidfd_check_target(
-                        int(parts[0]), parts[1], my_uid, token_bytes, skip_pids
-                    )
-                    if kind == "gone":
-                        pass
-                    elif kind == "ok":
-                        os.close(handle[0])
-                        final_quiescence_ok = False
-                        final_quiescence_remaining_pids += 1
-                    else:
-                        final_quiescence_ok = False
-                        unresolved_observer_records += 1
-        except OSError:
-            final_quiescence_ok = False
-            unresolved_observer_records += 1
-        unreadable_before_fq = unreadable_proc_metadata
-        if time.monotonic() >= overall_deadline:
-            cleanup_timed_out = True
-            final_quiescence_ok = False
-        else:
-            fq_handles = scan_token_handles()
-            fq_live = len(fq_handles)
-            for fd, _ in fq_handles.values():
-                os.close(fd)
-            final_quiescence_remaining_pids = max(final_quiescence_remaining_pids, fq_live)
-            if fq_live > 0 or unreadable_proc_metadata > unreadable_before_fq or cleanup_timed_out:
-                final_quiescence_ok = False
-        if not final_quiescence_ok:
             cleanup_rc = 1
 
         status = (
@@ -2585,6 +3250,7 @@ def cmd_cleanup(evidence_dir, real_podman, repo_root, worktree, run_id, run_toke
                 and worktree_removed is True
                 and final_quiescence_ok is True
                 and final_quiescence_remaining_pids == 0
+                and final_inventory_captured_at_ns >= final_quiescence_verified_at_ns
             )
             else "FAIL"
         )
@@ -2605,6 +3271,8 @@ def cmd_cleanup(evidence_dir, real_podman, repo_root, worktree, run_id, run_toke
             "remaining_owned_pids_count": remaining_pids,
             "final_quiescence_verified": final_quiescence_ok,
             "final_quiescence_remaining_pids": final_quiescence_remaining_pids,
+            "final_quiescence_verified_at_ns": final_quiescence_verified_at_ns,
+            "final_inventory_captured_at_ns": final_inventory_captured_at_ns,
             "scratch_dirs_remaining_count": scratch_dirs_remaining,
             "cleanup_timed_out": cleanup_timed_out,
             "worktree_removed": worktree_removed,
@@ -3018,7 +3686,7 @@ def cmd_wait_event(events_path, target_cid, target_status, timeout_sec_str):
                 if not line.endswith("\n") or not line.strip():
                     continue
                 try:
-                    ev = json.loads(line)
+                    ev = _json_loads_strict(line)
                 except Exception:
                     continue
                 if not isinstance(ev, dict):
@@ -3319,8 +3987,12 @@ def check_resource(
             return 1, f"FAIL: provider_connections={d['provider_connections']} < {2 * d['cycles']} in {path}"
 
     required_sample_fields = (
+        "settle_started_ns",
+        "settle_finished_ns",
+        "settle_elapsed_seconds",
         "window_started_ns",
         "window_finished_ns",
+        "sample_timestamps_ns",
         "sample_count",
         "elapsed_seconds",
         "cpu_delta_seconds",
@@ -3336,12 +4008,52 @@ def check_resource(
         for field in required_sample_fields:
             if field not in s or s[field] is None:
                 return 2, f"PARTIAL: missing {phase}.{field} in {path}"
+        if not is_valid_int(s["settle_started_ns"], 1) or not is_valid_int(
+            s["settle_finished_ns"], s["settle_started_ns"] + 1
+        ):
+            return 1, f"FAIL: invalid {phase} settle timestamps in {path}"
+        if not is_valid_number(s["settle_elapsed_seconds"], 28.5) or s["settle_elapsed_seconds"] > 90.0:
+            return 1, f"FAIL: {phase}.settle_elapsed_seconds={s['settle_elapsed_seconds']} outside [28.5, 90] in {path}"
+        settle_wall_sec = (s["settle_finished_ns"] - s["settle_started_ns"]) / 1e9
+        if settle_wall_sec < 28.5 or settle_wall_sec > 90.0:
+            return 1, f"FAIL: {phase} settle wall-clock duration {settle_wall_sec:.3f}s outside [28.5, 90] in {path}"
+        if abs(settle_wall_sec - s["settle_elapsed_seconds"]) > 2.0:
+            return (
+                1,
+                f"FAIL: {phase} settle wall-clock {settle_wall_sec:.3f}s inconsistent with settle_elapsed_seconds={s['settle_elapsed_seconds']} in {path}",
+            )
         if not is_valid_int(s["window_started_ns"], 1) or not is_valid_int(s["window_finished_ns"], s["window_started_ns"] + 1):
             return 1, f"FAIL: invalid {phase} window timestamps in {path}"
+        if s["settle_finished_ns"] > s["window_started_ns"]:
+            return 1, f"FAIL: {phase}.settle_finished_ns > {phase}.window_started_ns in {path}"
         if not is_valid_int(s["sample_count"], 180) or s["sample_count"] != d["sample_seconds"]:
             return 1, f"FAIL: {phase}.sample_count={s['sample_count']} != sample_seconds={d['sample_seconds']} in {path}"
         if not is_valid_number(s["elapsed_seconds"], 171.0) or s["elapsed_seconds"] > 270.0:
             return 1, f"FAIL: {phase}.elapsed_seconds={s['elapsed_seconds']} outside [171, 270] in {path}"
+        window_wall_sec = (s["window_finished_ns"] - s["window_started_ns"]) / 1e9
+        if window_wall_sec < 171.0 or window_wall_sec > 270.0:
+            return 1, f"FAIL: {phase} window wall-clock duration {window_wall_sec:.3f}s outside [171, 270] in {path}"
+        if abs(window_wall_sec - s["elapsed_seconds"]) > 5.0:
+            return (
+                1,
+                f"FAIL: {phase} window wall-clock {window_wall_sec:.3f}s inconsistent with elapsed_seconds={s['elapsed_seconds']} in {path}",
+            )
+        ts_list = s["sample_timestamps_ns"]
+        if not isinstance(ts_list, list) or len(ts_list) != s["sample_count"] or len(ts_list) != d["sample_seconds"]:
+            return 1, f"FAIL: {phase}.sample_timestamps_ns length mismatch in {path}"
+        for idx, t in enumerate(ts_list):
+            if not is_valid_int(t, 1):
+                return 1, f"FAIL: invalid {phase}.sample_timestamps_ns[{idx}]={t!r} in {path}"
+            if t < s["window_started_ns"] or t > s["window_finished_ns"]:
+                return 1, f"FAIL: {phase}.sample_timestamps_ns[{idx}] outside sample window in {path}"
+            if idx > 0:
+                if t <= ts_list[idx - 1]:
+                    return 1, f"FAIL: {phase}.sample_timestamps_ns not strictly increasing at {idx} in {path}"
+                if (t - ts_list[idx - 1]) / 1e9 > 15.0:
+                    return 1, f"FAIL: {phase}.sample_timestamps_ns gap > 15.0s at {idx} in {path}"
+        sample_span_sec = (ts_list[-1] - ts_list[0]) / 1e9
+        if sample_span_sec < 165.0:
+            return 1, f"FAIL: {phase}.sample_timestamps_ns span {sample_span_sec:.3f}s < 165.0s in {path}"
         if not is_valid_number(s["cpu_delta_seconds"], 0.0):
             return 1, f"FAIL: invalid {phase}.cpu_delta_seconds={s['cpu_delta_seconds']} in {path}"
         if not is_valid_number(s["host_cpu_busy_percent"], 0.0) or s["host_cpu_busy_percent"] > 100.0:
@@ -3362,9 +4074,9 @@ def check_resource(
 
     if not (
         d["cold"]["window_finished_ns"] <= d["discovery_started_ns"]
-        and d["discovery_finished_ns"] < d["after_cycles"]["window_started_ns"]
+        and d["discovery_finished_ns"] < d["after_cycles"]["settle_started_ns"]
     ):
-        return 1, f"FAIL: non-monotonic resource windows (cold -> discovery -> after_cycles) in {path}"
+        return 1, f"FAIL: non-monotonic resource windows (cold -> discovery -> after_cycles.settle -> after_cycles) in {path}"
 
     return (
         0,
@@ -3627,12 +4339,14 @@ def check_workers(registry_path, events_path, plan_or_path, evidence_dir):
                 return 1, f"FAIL: gate {gate_name} traced workspace counts {traced_ws} != report {by_ws}"
             try:
                 windows = [
+                    ("cold_settle", rep_data["cold"]["settle_started_ns"], rep_data["cold"]["settle_finished_ns"]),
                     ("cold", rep_data["cold"]["window_started_ns"], rep_data["cold"]["window_finished_ns"]),
                     ("discovery", rep_data["discovery_started_ns"], rep_data["discovery_finished_ns"]),
+                    ("after_cycles_settle", rep_data["after_cycles"]["settle_started_ns"], rep_data["after_cycles"]["settle_finished_ns"]),
                     ("after_cycles", rep_data["after_cycles"]["window_started_ns"], rep_data["after_cycles"]["window_finished_ns"]),
                 ]
             except (KeyError, TypeError):
-                return 2, f"PARTIAL: gate {gate_name} missing idle/discovery window timestamps"
+                return 2, f"PARTIAL: gate {gate_name} missing idle/settle/discovery window timestamps"
             for wname, ws_ns, we_ns in windows:
                 if not is_valid_int(ws_ns, 1) or not is_valid_int(we_ns, ws_ns):
                     return 2, f"PARTIAL: gate {gate_name} invalid {wname} window timestamps"
@@ -3727,7 +4441,7 @@ def _verify_image_inspect(path, expected_id, target_sha, run_id, label):
     if err:
         # Podman image inspect may emit a 1-element JSON array.
         try:
-            parsed = json.loads(pathlib.Path(path).read_text())
+            parsed = _json_loads_strict(pathlib.Path(path).read_text())
         except Exception as exc:
             return 1, f"FAIL: invalid {label}: {exc}"
         if isinstance(parsed, list) and len(parsed) == 1 and isinstance(parsed[0], dict):
@@ -3747,6 +4461,47 @@ def _verify_image_inspect(path, expected_id, target_sha, run_id, label):
     if labels.get("io.workspaces-mcp.run") != run_id:
         return 1, f"FAIL: {label} run label != {run_id}"
     return 0, ""
+
+
+def _validate_cmd_gate_args(gate, args_tokens, target_sha, run_id, img_prov, bin_meta):
+    if gate in EXPECTED_CMD_EXACT_ARGS:
+        expected = EXPECTED_CMD_EXACT_ARGS[gate]
+        if args_tokens != expected:
+            return 1, f"FAIL: {gate}.args.txt tokens {args_tokens!r} != expected {expected!r}"
+        if gate == "g1-build" and bin_meta.get("build_command") != " ".join(args_tokens):
+            return 1, f"FAIL: g1-binary-metadata.json build_command {bin_meta.get('build_command')!r} != {(' '.join(args_tokens))!r}"
+        return 0, ""
+    if gate == "g2-build-mock-image":
+        if (
+            len(args_tokens) != 14
+            or os.path.basename(args_tokens[0]) != "podman"
+            or args_tokens[1:4] != ["build", "--pull=never", "--iidfile"]
+            or not args_tokens[4].endswith("/.mock-image.iid")
+            or args_tokens[5:] != [
+                "--label", f"io.workspaces-mcp.commit={target_sha}",
+                "--label", f"io.workspaces-mcp.run={run_id}",
+                "-t", img_prov["mock_image_tag"],
+                "-f", "examples/Containerfile", ".",
+            ]
+        ):
+            return 1, f"FAIL: {gate}.args.txt tokens {args_tokens!r} do not match canonical mock image build"
+        return 0, ""
+    if gate == "g4-build-google-image":
+        if (
+            len(args_tokens) != 13
+            or os.path.basename(args_tokens[0]) != "podman"
+            or args_tokens[1:3] != ["build", "--iidfile"]
+            or not args_tokens[3].endswith("/.google-image.iid")
+            or args_tokens[4:] != [
+                "--label", f"io.workspaces-mcp.commit={target_sha}",
+                "--label", f"io.workspaces-mcp.run={run_id}",
+                "-t", img_prov["google_image_tag"],
+                "-f", "workers/google-workspace/Containerfile", ".",
+            ]
+        ):
+            return 1, f"FAIL: {gate}.args.txt tokens {args_tokens!r} do not match canonical google image build"
+        return 0, ""
+    return 1, f"FAIL: unknown command gate {gate!r}"
 
 
 def check_manifest(evidence_dir, target_sha, expected_script_sha256, expected_validator_sha256):
@@ -3853,6 +4608,8 @@ def check_manifest(evidence_dir, target_sha, expected_script_sha256, expected_va
     retained_exe = root / "bin" / "workspaces-mcp"
     if not retained_exe.exists() or retained_exe.is_symlink() or not retained_exe.is_file():
         return 2, "PARTIAL: missing or invalid retained bin/workspaces-mcp"
+    if bin_meta.get("stripped_binary") != str(retained_exe):
+        return 1, f"FAIL: g1-binary-metadata.json stripped_binary {bin_meta.get('stripped_binary')!r} != {str(retained_exe)!r}"
     actual_exe_bytes = retained_exe.stat().st_size
     actual_exe_sha = sha256_file(retained_exe)
     if actual_exe_bytes != bin_meta["stripped_binary_bytes"] or actual_exe_sha != bin_meta["stripped_binary_sha256"]:
@@ -3897,7 +4654,8 @@ def check_manifest(evidence_dir, target_sha, expected_script_sha256, expected_va
     mock_img = normalize_image_id(img_prov.get("mock_image_id"))
     google_img = normalize_image_id(img_prov.get("google_image_id"))
     if (
-        mock_img is None
+        img_prov.get("run_id") != run_id
+        or mock_img is None
         or google_img is None
         or mock_img == google_img
         or img_prov.get("mock_image_commit") != target_sha
@@ -3925,6 +4683,7 @@ def check_manifest(evidence_dir, target_sha, expected_script_sha256, expected_va
     barrier_cid = obs.get("completion_container_id")
     if (
         obs.get("status") != "PASS"
+        or obs.get("run_id") != run_id
         or not is_nonempty_str(obs.get("event_logger"))
         or obs.get("event_logger") == "none"
         or not is_hex(probe_cid, 64)
@@ -3943,9 +4702,27 @@ def check_manifest(evidence_dir, target_sha, expected_script_sha256, expected_va
     ):
         return 1, f"FAIL: invalid observer-status.json: {obs}"
 
-    for fn in ("g0-probe-runtime.txt", "g0-probe-create.stdout.log", "g0-probe-create.stderr.log", "g0-probe.stdout.log", "g0-probe.stderr.log", "observer-barrier-create.stdout.log"):
+    for fn in (
+        "g0-probe-runtime.txt",
+        "g0-probe-create.stdout.log",
+        "g0-probe-create.stderr.log",
+        "g0-probe.stdout.log",
+        "g0-probe.stderr.log",
+        "observer-barrier-create.stdout.log",
+        "observer-barrier-create.stderr.log",
+        "observer-barrier.stdout.log",
+        "observer-barrier.stderr.log",
+    ):
         if not (root / fn).exists():
             return 2, f"PARTIAL: missing {fn}"
+    for exit_fn, exit_lbl in (
+        ("g0-probe-create.exitcode", "g0-probe-create"),
+        ("observer-barrier-create.exitcode", "observer-barrier-create"),
+        ("observer-barrier.exitcode", "observer-barrier"),
+    ):
+        rc, msg = _check_exit_zero(root / exit_fn, exit_lbl)
+        if rc:
+            return rc, msg
     probe_create_cid = (root / "g0-probe-create.stdout.log").read_text().strip()
     barrier_create_cid = (root / "observer-barrier-create.stdout.log").read_text().strip()
     if probe_create_cid != probe_cid:
@@ -3959,6 +4736,8 @@ def check_manifest(evidence_dir, target_sha, expected_script_sha256, expected_va
     cleanup, err = load_json_result(root / "cleanup-status.json")
     if err:
         return err
+    q_ts = cleanup.get("final_quiescence_verified_at_ns")
+    inv_ts = cleanup.get("final_inventory_captured_at_ns")
     if (
         cleanup.get("status") != "PASS"
         or cleanup.get("run_id") != run_id
@@ -3977,6 +4756,8 @@ def check_manifest(evidence_dir, target_sha, expected_script_sha256, expected_va
         or cleanup.get("worktree_removed") is not True
         or cleanup.get("final_quiescence_verified") is not True
         or cleanup.get("final_quiescence_remaining_pids") != 0
+        or not is_valid_int(q_ts, 1)
+        or not is_valid_int(inv_ts, q_ts)
     ):
         return 1, f"FAIL: cleanup verification did not PASS: {cleanup}"
 
@@ -3991,20 +4772,43 @@ def check_manifest(evidence_dir, target_sha, expected_script_sha256, expected_va
         return 1, "FAIL: gate-expectations.json diverges from authoritative canonical qualification plan"
 
     all_known_cids = {probe_cid, barrier_cid}
+    reg_pairs = {}
     reg_path = root / "worker-registry.jsonl"
     if reg_path.exists():
         reg_items, reg_err = load_jsonl_strict(reg_path)
         if not reg_err and reg_items:
             for rec in reg_items:
                 rcid = rec.get("container_id")
+                rinst = rec.get("instance")
                 if is_hex(rcid, 64):
                     all_known_cids.add(rcid)
+                    if is_nonempty_str(rinst):
+                        reg_pairs[rcid] = rinst
     owned_path = root / "owned-containers.txt"
-    if owned_path.exists():
-        for ln in owned_path.read_text().splitlines():
-            parts = ln.strip().split()
-            if parts and is_hex(parts[0], 64):
-                all_known_cids.add(parts[0])
+    if not owned_path.exists():
+        return 2, "PARTIAL: missing owned-containers.txt"
+    owned_pairs = {}
+    for ln_no, ln in enumerate(owned_path.read_text().splitlines(), 1):
+        stripped = ln.strip()
+        if not stripped:
+            continue
+        parts = stripped.split()
+        if len(parts) != 3 or not is_hex(parts[0], 64) or not is_nonempty_str(parts[1]) or not is_nonempty_str(parts[2]):
+            return 1, f"FAIL: malformed owned-containers.txt line {ln_no}: {stripped!r}"
+        ocid, oinst, _ows = parts
+        if oinst not in all_run_instances:
+            return 1, f"FAIL: foreign instance {oinst!r} in owned-containers.txt line {ln_no}"
+        if ocid in owned_pairs and owned_pairs[ocid] != oinst:
+            return 1, f"FAIL: conflicting owned-containers.txt instance for {ocid}"
+        owned_pairs[ocid] = oinst
+        all_known_cids.add(ocid)
+    if owned_pairs.get(probe_cid) != f"{run_id}-probe":
+        return 1, f"FAIL: owned-containers.txt missing probe_cid {probe_cid} with instance {run_id}-probe"
+    if owned_pairs.get(barrier_cid) != f"{run_id}-barrier":
+        return 1, f"FAIL: owned-containers.txt missing barrier_cid {barrier_cid} with instance {run_id}-barrier"
+    for rcid, rinst in reg_pairs.items():
+        if owned_pairs.get(rcid) != rinst:
+            return 1, f"FAIL: owned-containers.txt missing traced worker {rcid} with instance {rinst}"
 
     if final_inv_text is None:
         return 2, f"PARTIAL: missing final-inventory ({root / 'final-inventory.txt'})"
@@ -4039,9 +4843,12 @@ def check_manifest(evidence_dir, target_sha, expected_script_sha256, expected_va
         prev_order_ns = ts_ns
 
     # 3. Special G0/G1 gates.
-    for fn in ("g0-kvm.stdout.log", "g0-kvm.stderr.log"):
+    for fn in ("g0-worktree.stdout.log", "g0-worktree.stderr.log", "g0-kvm.stdout.log", "g0-kvm.stderr.log"):
         if not (root / fn).exists():
             return 2, f"PARTIAL: missing {fn}"
+    rc, msg = _check_exit_zero(root / "g0-worktree.exitcode", "g0-worktree")
+    if rc:
+        return rc, msg
     if "KVM functional: API version 12" not in (root / "g0-kvm.stdout.log").read_text():
         return 1, "FAIL: g0-kvm.stdout.log missing KVM API version 12 confirmation"
     rc, msg = _check_exit_zero(root / "g0-kvm.exitcode", "g0-kvm")
@@ -4076,10 +4883,9 @@ def check_manifest(evidence_dir, target_sha, expected_script_sha256, expected_va
         args_tokens = _parse_args_tokens(root / f"{gate}.args.txt")
         if not args_tokens:
             return 1, f"FAIL: empty or unparseable {gate}.args.txt"
-        raw_args = (root / f"{gate}.args.txt").read_text()
-        for needed_sub in EXPECTED_CMD_SUBSTRINGS[gate]:
-            if needed_sub not in raw_args:
-                return 1, f"FAIL: {gate}.args.txt missing expected token {needed_sub!r}"
+        rc, msg = _validate_cmd_gate_args(gate, args_tokens, target_sha, run_id, img_prov, bin_meta)
+        if rc:
+            return rc, msg
         rc, msg = _check_exit_zero(root / f"{gate}.exitcode", gate)
         if rc:
             return rc, msg
@@ -4105,6 +4911,11 @@ def check_manifest(evidence_dir, target_sha, expected_script_sha256, expected_va
         tokens = _parse_args_tokens(root / f"{gate}.args.txt")
         if not tokens:
             return 1, f"FAIL: empty or unparseable {gate}.args.txt"
+        expected_script = EXPECTED_JSON_SCRIPTS[kind]
+        if len(tokens) < 2 or tokens[0] != "python3" or tokens[1] != expected_script:
+            return 1, f"FAIL: {gate}.args.txt prefix {tokens[:2]!r} != ['python3', {expected_script!r}]"
+        if not _has_flag_value(tokens, "--binary", str(retained_exe)):
+            return 1, f"FAIL: {gate}.args.txt missing --binary {retained_exe}"
         spec = exp_gates_map[gate]
         if not _has_flag_value(tokens, "--runtime", "krun"):
             return 1, f"FAIL: {gate}.args.txt missing --runtime krun"
@@ -4112,6 +4923,15 @@ def check_manifest(evidence_dir, target_sha, expected_script_sha256, expected_va
             return 1, f"FAIL: {gate}.args.txt missing --instance {spec['instance']}"
         if normalize_image_id(_get_flag_value(tokens, "--image")) != spec["image_id"]:
             return 1, f"FAIL: {gate}.args.txt missing pinned --image {spec['image_id']}"
+        if kind == "resource":
+            if (
+                not _has_flag_value(tokens, "--cycles", "100")
+                or not _has_flag_value(tokens, "--settle", "30")
+                or not _has_flag_value(tokens, "--seconds", "180")
+            ):
+                return 1, f"FAIL: {gate}.args.txt missing canonical --cycles 100 --settle 30 --seconds 180"
+        if kind in ("google-worker", "native") and not is_nonempty_str(_get_flag_value(tokens, "--fake-google")):
+            return 1, f"FAIL: {gate}.args.txt missing non-empty --fake-google"
         if gate == "g7-idle-native-mock":
             if "--native" not in tokens or "--fake-google" in tokens or any(t.startswith("--fake-google=") for t in tokens):
                 return 1, "FAIL: g7-idle-native-mock.args.txt must have --native and must not have --fake-google"
@@ -4168,7 +4988,7 @@ def check_manifest(evidence_dir, target_sha, expected_script_sha256, expected_va
 def main():
     if len(sys.argv) < 2:
         print(
-            "usage: qualify_validate.py <microvm|google-worker|native|resource|workers|manifest|trace-podman|cleanup|stop-observer|prepare-evidence-dir|verify-evidence-dir|verify-elf|wait-event|active-proc-add|active-proc-remove|proc-starttime|write-ev|append-ev|retain-bin|capture-inventory|exec-in-ev|register-observer|run-supervised> ...",
+            "usage: qualify_validate.py <microvm|google-worker|native|resource|workers|manifest|trace-podman|cleanup|stop-observer|prepare-evidence-dir|verify-evidence-dir|verify-elf|wait-event|active-proc-add|active-proc-remove|proc-starttime|write-ev|append-ev|retain-bin|record-worktree-identity|stage-worktree-mock|unstage-worktree-mock|capture-worktree-iid|verify-image-iid|capture-inventory|exec-in-ev|exec-observer|wait-observer-ready|register-observer|run-supervised> ...",
             file=sys.stderr,
         )
         sys.exit(1)
@@ -4212,10 +5032,24 @@ def main():
             print("FAIL: usage: retain-bin [--strip] <ev_dir> <src_path> <dest_name>", file=sys.stderr)
             sys.exit(1)
         sys.exit(cmd_retain_bin(rest[0], rest[1], rest[2], do_strip=do_strip))
+    elif mode == "record-worktree-identity" and len(sys.argv) == 4:
+        sys.exit(cmd_record_worktree_identity(sys.argv[2], sys.argv[3]))
+    elif mode == "stage-worktree-mock" and len(sys.argv) == 4:
+        sys.exit(cmd_stage_worktree_mock(sys.argv[2], sys.argv[3]))
+    elif mode == "unstage-worktree-mock" and len(sys.argv) == 4:
+        sys.exit(cmd_unstage_worktree_mock(sys.argv[2], sys.argv[3]))
+    elif mode == "capture-worktree-iid" and len(sys.argv) == 6:
+        sys.exit(cmd_capture_worktree_iid(sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5]))
+    elif mode == "verify-image-iid" and len(sys.argv) == 7:
+        sys.exit(cmd_verify_image_iid(sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5], sys.argv[6]))
     elif mode == "capture-inventory" and len(sys.argv) == 5:
         sys.exit(cmd_capture_inventory(sys.argv[2], sys.argv[3], sys.argv[4]))
     elif mode == "exec-in-ev":
         sys.exit(cmd_exec_in_ev(sys.argv[2:]))
+    elif mode == "exec-observer":
+        sys.exit(cmd_exec_observer(sys.argv[2:]))
+    elif mode == "wait-observer-ready" and len(sys.argv) == 6:
+        sys.exit(cmd_wait_observer_ready(sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5]))
     elif mode == "register-observer" and len(sys.argv) == 5:
         sys.exit(cmd_register_observer(sys.argv[2], sys.argv[3], sys.argv[4]))
     elif mode == "run-supervised":

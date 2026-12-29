@@ -5,6 +5,7 @@ use serde_json::Value;
 use std::io::Read;
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 const LABEL: &str = "io.workspaces-mcp.instance";
@@ -13,6 +14,32 @@ const WORKER_LABEL: &str = "io.workspaces-mcp.worker";
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
 const KILL_WAIT: Duration = Duration::from_secs(5);
 const MAX_OUTPUT: u64 = 256 * 1024;
+
+static SURVIVING_MANAGEMENT_CHILDREN: Mutex<Vec<Child>> = Mutex::new(Vec::new());
+
+/// Signal and reap any management-command child processes retained after
+/// surviving their initial termination deadline. Returns the count still alive.
+pub(crate) fn reap_management_children() -> usize {
+    let mut children = SURVIVING_MANAGEMENT_CHILDREN
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    children.retain_mut(|child| {
+        let _ = child.kill();
+        !matches!(child.try_wait(), Ok(Some(_)) | Err(_))
+    });
+    children.len()
+}
+
+fn retain_surviving_management_child(child: Child) {
+    let mut children = SURVIVING_MANAGEMENT_CHILDREN
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    children.retain_mut(|existing| {
+        let _ = existing.kill();
+        !matches!(existing.try_wait(), Ok(Some(_)) | Err(_))
+    });
+    children.push(child);
+}
 
 #[derive(Debug, PartialEq, Eq)]
 struct InspectedContainer {
@@ -57,10 +84,25 @@ fn run(command: Command) -> Result<(i32, String), String> {
 }
 
 fn run_with_timeouts(
-    mut command: Command,
+    command: Command,
     command_timeout: Duration,
     kill_wait: Duration,
 ) -> Result<(i32, String), String> {
+    run_with_timeouts_with_killer(command, command_timeout, kill_wait, |child| {
+        let _ = child.kill();
+    })
+}
+
+fn run_with_timeouts_with_killer<F>(
+    mut command: Command,
+    command_timeout: Duration,
+    kill_wait: Duration,
+    kill_child: F,
+) -> Result<(i32, String), String>
+where
+    F: FnOnce(&mut Child),
+{
+    let _ = reap_management_children();
     let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -76,9 +118,13 @@ fn run_with_timeouts(
     });
     let deadline = Instant::now() + command_timeout;
     let Some(status) = wait_until(&mut child, deadline) else {
-        let _ = child.kill();
+        kill_child(&mut child);
         if wait_until(&mut child, Instant::now() + kill_wait).is_none() {
-            return Err("podman command timed out and process did not terminate".into());
+            retain_surviving_management_child(child);
+            return Err(
+                "podman command timed out and process did not terminate (retained under supervision)"
+                    .into(),
+            );
         }
         return Err("podman command timed out".into());
     };
@@ -571,6 +617,49 @@ sys.exit(2)
         assert!(
             elapsed2 < Duration::from_secs(1),
             "zero kill_wait exceeded bound: {elapsed2:?}"
+        );
+    }
+
+    fn supervised_management_child_pids() -> Vec<u32> {
+        SURVIVING_MANAGEMENT_CHILDREN
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(Child::id)
+            .collect()
+    }
+
+    #[test]
+    fn surviving_management_child_remains_supervised_and_is_reaped() {
+        let mut cmd = Command::new("sleep");
+        cmd.arg("30");
+        let mut captured_pid = None;
+        let res = run_with_timeouts_with_killer(
+            cmd,
+            Duration::from_millis(30),
+            Duration::from_millis(50),
+            |child| {
+                captured_pid = Some(child.id());
+                // Simulate a process surviving its initial kill signal/deadline.
+            },
+        );
+        let pid = captured_pid.expect("killer closure should observe spawned child pid");
+        assert!(
+            matches!(res, Err(ref msg) if msg.contains("retained under supervision")),
+            "unexpected result: {res:?}"
+        );
+        assert!(
+            supervised_management_child_pids().contains(&pid),
+            "surviving management child pid {pid} must remain supervised"
+        );
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while supervised_management_child_pids().contains(&pid) && Instant::now() < deadline {
+            let _ = reap_management_children();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            !supervised_management_child_pids().contains(&pid),
+            "surviving management child pid {pid} was not reaped"
         );
     }
 }

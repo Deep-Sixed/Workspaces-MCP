@@ -15,7 +15,15 @@ import subprocess
 import sys
 import time
 
-from measure_idle import Client, _make_scratch, _remove_scratch, output
+from measure_idle import (
+    Client,
+    _make_scratch,
+    _remove_scratch,
+    _scratch_open_write,
+    _scratch_read_text,
+    _scratch_write_text,
+    output,
+)
 
 
 def main():
@@ -31,7 +39,6 @@ def main():
     root = _make_scratch(a.scratch_dir, "wsmcp-check-")
     instance = a.instance or f"check-{os.getpid()}"
     config = root / "workspaces.toml"
-    log = root / "log"
     controller = None
     clients = []
 
@@ -48,13 +55,13 @@ def main():
         ).splitlines()
 
     def start():
-        with open(log, "w") as sink:
+        with _scratch_open_write(root, "log", append=False, mode=0o600) as sink:
             process = subprocess.Popen([a.binary, "serve", "--config", str(config)], stderr=sink)
         deadline = time.monotonic() + 60
-        while "ready" not in log.read_text():
+        while "ready" not in _scratch_read_text(root, "log"):
             if process.poll() is not None or time.monotonic() > deadline:
                 process.kill()
-                sys.exit("controller did not start:\n" + log.read_text())
+                sys.exit("controller did not start:\n" + _scratch_read_text(root, "log"))
             time.sleep(0.05)
         return process
 
@@ -75,8 +82,7 @@ def main():
                 f"[[workspace]]\nid = '{ws}'\nenabled = true\nadapter = 'mock'\nadapter_version = '1'\n"
                 f"image = '{a.image}'\nprovider = 'synthetic'\noperations = ['calendar.events.list']\n"
             )
-        config.write_text(text)
-        config.chmod(0o600)
+        _scratch_write_text(root, "workspaces.toml", text, mode=0o600)
 
         controller = start()
         alpha, beta = (Client(root / "run", ws, timeout=30, raise_on_error=True) for ws in ("alpha", "beta"))

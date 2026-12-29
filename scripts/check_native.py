@@ -24,7 +24,21 @@ from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeou
 from typing import NamedTuple
 
 from check_google_worker import VERSION
-from measure_idle import Client, FakeGoogle, _make_scratch, _remove_scratch, output, output_or, rss
+from measure_idle import (
+    Client,
+    FakeGoogle,
+    _make_scratch,
+    _remove_scratch,
+    _scratch_exists,
+    _scratch_open_write,
+    _scratch_read_text,
+    _scratch_touch,
+    _scratch_unlink,
+    _scratch_write_text,
+    output,
+    output_or,
+    rss,
+)
 
 # Renewed tokens are due again after three seconds by the guest's clock, which
 # runs up to two seconds behind on krun.
@@ -353,7 +367,6 @@ def main():
     google = None
     controller = None
     crash_clients = {}
-    log = root / "log"
     accounts = root / "accounts"
     config = root / "workspaces.toml"
 
@@ -380,8 +393,7 @@ def main():
         text += f"[podman]\npath = '{a.podman}'\nruntime = '{a.runtime}'\n{google.settings}"
         text += f"[accounts]\ndirectory = '{accounts}'\nprovider = 'native'\nimage = '{a.image}'\n"
         text += f"adapter = 'google-workspace'\nadapter_version = '{VERSION}'\n"
-        config.write_text(text)
-        config.chmod(0o600)
+        _scratch_write_text(root, "workspaces.toml", text, mode=0o600)
 
     def workers():
         return output(
@@ -398,12 +410,12 @@ def main():
         return True
 
     def serve():
-        before = log.read_text().count("workspaces-mcp: ready") if log.exists() else 0
-        with open(log, "a") as sink:
+        before = _scratch_read_text(root, "log").count("workspaces-mcp: ready") if _scratch_exists(root, "log") else 0
+        with _scratch_open_write(root, "log", append=True, mode=0o600) as sink:
             process = subprocess.Popen([a.binary, "serve", "--config", str(config)], stderr=sink)
-        if not wait_for(lambda: log.read_text().count("workspaces-mcp: ready") > before, 60):
+        if not wait_for(lambda: _scratch_read_text(root, "log").count("workspaces-mcp: ready") > before, 60):
             _kill_and_reap(process)
-            sys.exit("controller did not start:\n" + log.read_text())
+            sys.exit("controller did not start:\n" + _scratch_read_text(root, "log"))
         return process
 
     def call_detailed(ws, name, timeout=60, **arguments):
@@ -511,11 +523,12 @@ def main():
         return ok
 
     def renewals(ws):
-        path = google.root / "requests"
-        return path.read_text().splitlines().count(f"renew native-{ws}") if path.exists() else 0
+        if not _scratch_exists(root, "google/requests"):
+            return 0
+        return _scratch_read_text(root, "google/requests").splitlines().count(f"renew native-{ws}")
 
     def token(ws):
-        return json.loads((accounts / f"{ws}.json").read_text())["files"]["token"]
+        return json.loads(_scratch_read_text(root, f"accounts/{ws}.json"))["files"]["token"]
 
     def peak_memory(name):
         pid = output_or("", a.podman, "inspect", "--format={{.State.Pid}}", name)
@@ -536,7 +549,7 @@ def main():
     try:
         google = FakeGoogle(a.fake_google, root, ())
         for ws in services:
-            (google.root / f"scope-{ws}").write_text(" ".join(scopes[ws]))
+            _scratch_write_text(root, f"google/scope-{ws}", " ".join(scopes[ws]), mode=0o600)
         configure()
         for ws in names:
             command("add", ws, "--services", ",".join(services[ws]))
@@ -553,14 +566,14 @@ def main():
                 return all(results)
 
             # Renewed tokens are soon due again.
-            (google.root / "short").touch()
+            _scratch_touch(root, "google/short", mode=0o600)
             signed = list(pool.map(lambda ws: sign_in(a.binary, config, ws, scopes[ws]), names))
             checks["one_command_signs_in"] = all(s[0] for s in signed) and workers() == []
             if not checks["one_command_signs_in"]:
                 sys.exit(f"sign-in failed: {signed}")
             report["sign_in_address_ms"] = [s[2] for s in signed]
             modes = {(accounts / f"{ws}.json").stat().st_mode & 0o777 for ws in names}
-            stored = {ws: (accounts / f"{ws}.json").read_text() for ws in names}
+            stored = {ws: _scratch_read_text(root, f"accounts/{ws}.json") for ws in names}
             checks["logins_are_private_and_encrypted"] = (
                 modes == {0o600}
                 and len(set(stored.values())) == a.accounts
@@ -626,10 +639,10 @@ def main():
             checks["logins_survive_a_controller_restart"] = each(works)
 
             # An outage of the extension's service must not cost anyone the login.
-            (google.root / "down").touch()
+            _scratch_touch(root, "google/down", mode=0o600)
             time.sleep(DUE)
             outage = call_detailed(first, "calendar_list")
-            (google.root / "down").unlink()
+            _scratch_unlink(root, "google/down")
             checks["an_outage_keeps_the_login"] = (
                 outage.kind == "protocol_error"
                 and outage.error_code == -32001
@@ -640,19 +653,18 @@ def main():
             # A crash, with calls in progress. Initialize both clients before
             # holding requests, assert controller died by SIGKILL, and require
             # strictly permitted disconnect outcomes with bounded thread cleanup.
-            hold_flag = google.root / "hold"
-            arrived_files = [google.root / f"arrived-{ws}" for ws in names[:2]]
-            for marker in arrived_files:
-                marker.unlink(missing_ok=True)
+            arrived_rels = [f"google/arrived-{ws}" for ws in names[:2]]
+            for rel in arrived_rels:
+                _scratch_unlink(root, rel, missing_ok=True)
             for ws in names[:2]:
                 crash_clients[ws] = Client(root / "run", ws, timeout=12, raise_on_error=True)
-            hold_flag.touch()
+            _scratch_touch(root, "google/hold", mode=0o600)
             busy = [(ws, pool.submit(send_crash_call, crash_clients[ws])) for ws in names[:2]]
-            in_flight = wait_for(lambda: all(m.exists() for m in arrived_files), 15)
+            in_flight = wait_for(lambda: all(_scratch_exists(root, rel) for rel in arrived_rels), 15)
             still_outstanding = in_flight and all(not fut.done() for _, fut in busy)
             controller.kill()
             kill_exit = controller.wait(30)
-            hold_flag.unlink(missing_ok=True)
+            _scratch_unlink(root, "google/hold", missing_ok=True)
             sigkill_ok = kill_exit == -signal.SIGKILL
             crash_outcomes_ok = still_outstanding and sigkill_ok
             if not crash_outcomes_ok:
@@ -682,14 +694,14 @@ def main():
             for ws, cli in list(crash_clients.items()):
                 cli.close()
             crash_clients.clear()
-            for marker in arrived_files:
-                marker.unlink(missing_ok=True)
+            for rel in arrived_rels:
+                _scratch_unlink(root, rel, missing_ok=True)
             controller = serve()
             checks["a_crash_leaves_no_workers"] = crash_outcomes_ok and workers() == []
             checks["logins_survive_a_crash"] = each(works)
 
             # Google refuses one account from now on.
-            (google.root / f"revoked-{first}").touch()
+            _scratch_touch(root, f"google/revoked-{first}", mode=0o600)
             time.sleep(DUE)
             refused, later = call_detailed(first, "calendar_list"), call_detailed(first, "calendar_list")
             report["revoked_texts"] = [refused.text, later.text]
@@ -699,7 +711,7 @@ def main():
                 and each(works, others)
                 and wait_for(lambda: len(workers()) == a.accounts - 1)
             )
-            (google.root / f"revoked-{first}").unlink()
+            _scratch_unlink(root, f"google/revoked-{first}")
             again = sign_in(a.binary, config, first, scopes[first])
             checks["signing_in_again_restores_it"] = again[0] and each(works)
 
@@ -714,8 +726,8 @@ def main():
                 running = workers()
                 return len(running) == 1 and f"-{first}-" in running[0]
 
-            starts = log.read_text().count(" started (")
-            began = wait_for(lambda: log.read_text().count(" started (") > starts, 60)
+            starts = _scratch_read_text(root, "log").count(" started (")
+            began = wait_for(lambda: _scratch_read_text(root, "log").count(" started (") > starts, 60)
             kept = workers()
             checks["an_always_on_worker_starts_by_itself"] = began and only_first()
             checks["only_the_others_retire"] = each(works) and wait_for(only_first) and workers() == kept
@@ -737,12 +749,12 @@ def main():
             controller.send_signal(signal.SIGTERM)
             controller.wait(90)
             checks["nothing_is_left_running"] = workers() == []
-        log_text = log.read_text()
-        kept = [json.loads((accounts / f"{ws}.json").read_text())["files"] for ws in names]
+        log_text = _scratch_read_text(root, "log")
+        kept = [json.loads(_scratch_read_text(root, f"accounts/{ws}.json"))["files"] for ws in names]
         checks["logs_have_no_account_data"] = not re.search("access-|native-account|example.test", log_text) and not any(
             value in log_text for files in kept for value in files.values()
         )
-        asked = (google.root / "requests").read_text().splitlines()
+        asked = _scratch_read_text(root, "google/requests").splitlines()
         hosts = {line.split()[1].split("/")[0] for line in asked if line.startswith(("GET ", "POST "))}
         checks["only_expected_hosts"] = hosts == {"www.googleapis.com", "gmail.googleapis.com"}
         checks["no_anonymous_requests"] = not any(line.endswith(" nobody") for line in asked)
@@ -762,9 +774,10 @@ def main():
                 controller.wait(10)
         if google is not None:
             google.stop()
-        if log.exists() and not log_text:
+        if not log_text:
             try:
-                log_text = log.read_text()
+                if _scratch_exists(root, "log"):
+                    log_text = _scratch_read_text(root, "log")
             except OSError:
                 pass
         _remove_scratch(root)

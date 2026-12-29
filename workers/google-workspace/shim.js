@@ -301,7 +301,7 @@ function load() {
 function receive({ channel, id, payload }) {
   if (channel === 'control') {
     if (payload.type === 'init') start(payload);
-    else if (payload.type === 'saved') native.saved(id);
+    else if (payload.type === 'saved') native.saved(id, payload);
     else if (payload.type === 'callback') native.callback(payload.query);
     else process.exit(0);
   } else if (channel === 'relay') {
@@ -328,4 +328,7 @@ stdin.on('data', (chunk) => {
   }
   partial.push(chunk.subarray(from));
 });
-stdin.on('end', () => process.exit(0));
+stdin.on('end', () => {
+  native?.disconnect?.();
+  process.exit(0);
+});

@@ -26,6 +26,7 @@ import json
 import os
 import pathlib
 import re
+import shlex
 import signal
 import subprocess
 import sys
@@ -128,10 +129,19 @@ def make_resource_doc(
     exe_path="/evidence/bin/workspaces-mcp",
     cycles=100,
     workers_started=200,
-    disc_ns=1_100_000,
+    disc_ns=226_000_000_000,
 ):
+    sec = 1_000_000_000
     alpha_count = workers_started // 2
     beta_count = workers_started - alpha_count
+    cold_settle_start = 10 * sec
+    cold_settle_end = 40 * sec
+    cold_win_start = 40 * sec
+    cold_win_end = 220 * sec
+    post_settle_start = 410 * sec
+    post_settle_end = 440 * sec
+    post_win_start = 440 * sec
+    post_win_end = 620 * sec
     return {
         "commit": COMMIT,
         "uncommitted_changes": False,
@@ -153,8 +163,12 @@ def make_resource_doc(
         "executable_sha256": exe_sha,
         "executable_within_budget": True,
         "cold": {
-            "window_started_ns": 100_000,
-            "window_finished_ns": 900_000,
+            "settle_started_ns": cold_settle_start,
+            "settle_finished_ns": cold_settle_end,
+            "settle_elapsed_seconds": 30.0,
+            "window_started_ns": cold_win_start,
+            "window_finished_ns": cold_win_end,
+            "sample_timestamps_ns": [cold_win_start + n * sec for n in range(1, 181)],
             "sample_count": 180,
             "elapsed_seconds": 180.0,
             "cpu_delta_seconds": 0.0,
@@ -164,8 +178,12 @@ def make_resource_doc(
             "within_budget": True,
         },
         "after_cycles": {
-            "window_started_ns": 5_000_000,
-            "window_finished_ns": 5_900_000,
+            "settle_started_ns": post_settle_start,
+            "settle_finished_ns": post_settle_end,
+            "settle_elapsed_seconds": 30.0,
+            "window_started_ns": post_win_start,
+            "window_finished_ns": post_win_end,
+            "sample_timestamps_ns": [post_win_start + n * sec for n in range(1, 181)],
             "sample_count": 180,
             "elapsed_seconds": 180.0,
             "cpu_delta_seconds": 0.036,
@@ -174,7 +192,7 @@ def make_resource_doc(
             "cpu_percent_of_one_core": 0.02,
             "within_budget": True,
         },
-        "discovery_started_ns": disc_ns - 100_000,
+        "discovery_started_ns": disc_ns - sec,
         "discovery_finished_ns": disc_ns,
         "discovery_finished_utc": "2026-12-28T00:00:00.000000Z",
         "workers_started_during_discovery": 0,
@@ -1266,7 +1284,9 @@ class ResourceAndManifestTests(unittest.TestCase):
         (root / "g4-google-image.iid").write_text(IMG_GOOGLE + "\n")
         (root / "g2-mock-image-inspect.json").write_text(json.dumps([{"Id": IMG_MOCK, "Config": {"Labels": {"io.workspaces-mcp.commit": COMMIT, "io.workspaces-mcp.run": run_id}}}]))
         (root / "g4-google-image-inspect.json").write_text(json.dumps([{"Id": IMG_GOOGLE, "Config": {"Labels": {"io.workspaces-mcp.commit": COMMIT, "io.workspaces-mcp.run": run_id}}}]))
+        sec = 1_000_000_000
         (root / "image-provenance.json").write_text(json.dumps({
+            "run_id": run_id,
             "mock_image_tag": "localhost/mock:q1",
             "mock_image_id": IMG_MOCK,
             "mock_image_commit": COMMIT,
@@ -1276,6 +1296,7 @@ class ResourceAndManifestTests(unittest.TestCase):
         }))
         (root / "observer-status.json").write_text(json.dumps({
             "status": "PASS",
+            "run_id": run_id,
             "event_logger": "journald",
             "probe_container_id": CID_PROBE,
             "probe_barrier_seen": True,
@@ -1306,8 +1327,13 @@ class ResourceAndManifestTests(unittest.TestCase):
             "worktree_removed": True,
             "final_quiescence_verified": True,
             "final_quiescence_remaining_pids": 0,
+            "final_quiescence_verified_at_ns": 750 * sec,
+            "final_inventory_captured_at_ns": 751 * sec,
             "status": "PASS",
         }))
+        (root / "g0-worktree.stdout.log").write_text("Preparing worktree\n")
+        (root / "g0-worktree.stderr.log").write_text("")
+        (root / "g0-worktree.exitcode").write_text("0\n")
         (root / "g0-kvm.stdout.log").write_text("KVM functional: API version 12\n")
         (root / "g0-kvm.stderr.log").write_text("")
         (root / "g0-kvm.exitcode").write_text("0\n")
@@ -1315,7 +1341,13 @@ class ResourceAndManifestTests(unittest.TestCase):
         (root / "g0-probe-runtime.txt").write_text(f"probe_oci_runtime=krun\nprobe_container_id={CID_PROBE}\n")
         (root / "g0-probe-create.stdout.log").write_text(CID_PROBE + "\n")
         (root / "g0-probe-create.stderr.log").write_text("")
+        (root / "g0-probe-create.exitcode").write_text("0\n")
         (root / "observer-barrier-create.stdout.log").write_text(CID_BARRIER + "\n")
+        (root / "observer-barrier-create.stderr.log").write_text("")
+        (root / "observer-barrier-create.exitcode").write_text("0\n")
+        (root / "observer-barrier.stdout.log").write_text("")
+        (root / "observer-barrier.stderr.log").write_text("")
+        (root / "observer-barrier.exitcode").write_text("0\n")
         (root / "g0-probe.stdout.log").write_text("")
         (root / "g0-probe.stderr.log").write_text("synthetic worker diagnostics\n")
         (root / "g0-probe.exitcode").write_text("0\n")
@@ -1325,9 +1357,23 @@ class ResourceAndManifestTests(unittest.TestCase):
         (root / "g1-binary-size.validation.txt").write_text("PASS: size\n")
         (root / "cleanup-verification.validation.txt").write_text("PASS: cleanup verified\n")
 
+        cmd_vectors = dict(qv.EXPECTED_CMD_EXACT_ARGS)
+        cmd_vectors["g2-build-mock-image"] = [
+            "/usr/bin/podman", "build", "--pull=never",
+            "--iidfile", str(root / "worktree" / ".mock-image.iid"),
+            "--label", f"io.workspaces-mcp.commit={COMMIT}",
+            "--label", f"io.workspaces-mcp.run={run_id}",
+            "-t", "localhost/mock:q1", "-f", "examples/Containerfile", ".",
+        ]
+        cmd_vectors["g4-build-google-image"] = [
+            "/usr/bin/podman", "build",
+            "--iidfile", str(root / "worktree" / ".google-image.iid"),
+            "--label", f"io.workspaces-mcp.commit={COMMIT}",
+            "--label", f"io.workspaces-mcp.run={run_id}",
+            "-t", "localhost/google:q1", "-f", "workers/google-workspace/Containerfile", ".",
+        ]
         for g in qv.EXPECTED_CMD_GATES:
-            toks = " ".join(qv.EXPECTED_CMD_SUBSTRINGS[g])
-            (root / f"{g}.args.txt").write_text(f"cmd {toks}\n")
+            (root / f"{g}.args.txt").write_text(shlex.join(cmd_vectors[g]) + "\n")
             (root / f"{g}.stdout.log").write_text("ok\n")
             (root / f"{g}.stderr.log").write_text("")
             (root / f"{g}.exitcode").write_text("0\n")
@@ -1339,33 +1385,34 @@ class ResourceAndManifestTests(unittest.TestCase):
         plan = qv.build_canonical_plan(run_id, IMG_MOCK, IMG_GOOGLE, CID_PROBE, CID_BARRIER)
         (root / "gate-expectations.json").write_text(json.dumps(plan))
 
+        owned_lines = [f"{CID_PROBE} {run_id}-probe probe"]
         reg_lines = []
         ev_lines = [
-            json.dumps({"ID": CID_PROBE, "Status": "create", "TimeNano": 1_000_000, "Attributes": {"io.workspaces-mcp.instance": f"{run_id}-probe"}}),
-            json.dumps({"ID": CID_PROBE, "Status": "start", "TimeNano": 1_000_010, "Attributes": {"io.workspaces-mcp.instance": f"{run_id}-probe"}}),
-            json.dumps({"ID": CID_PROBE, "Status": "remove", "TimeNano": 1_000_020, "Attributes": {"io.workspaces-mcp.instance": f"{run_id}-probe"}}),
+            json.dumps({"ID": CID_PROBE, "Status": "create", "TimeNano": 1 * sec, "Attributes": {"io.workspaces-mcp.instance": f"{run_id}-probe"}}),
+            json.dumps({"ID": CID_PROBE, "Status": "start", "TimeNano": 1 * sec + 1000, "Attributes": {"io.workspaces-mcp.instance": f"{run_id}-probe"}}),
+            json.dumps({"ID": CID_PROBE, "Status": "remove", "TimeNano": 1 * sec + 2000, "Attributes": {"io.workspaces-mcp.instance": f"{run_id}-probe"}}),
         ]
         counter = 1
         for gate, kind, extra in qv.EXPECTED_JSON_GATES:
             spec = plan["gates"][gate]
             if gate == "g2-microvm":
                 doc = make_microvm_doc()
-                args_txt = f"python3 scripts/check_microvm.py --runtime krun --image {spec['image_id']} --instance {spec['instance']}\n"
+                args_txt = f"python3 scripts/check_microvm.py --binary {exe_file} --runtime krun --image {spec['image_id']} --instance {spec['instance']}\n"
             elif gate == "g3-idle-synthetic":
                 doc = make_resource_doc(spec["instance"], "synthetic-mock", exe_bytes=exe_bytes, exe_sha=exe_sha, exe_path=str(exe_file), cycles=100, workers_started=200)
-                args_txt = f"python3 scripts/measure_idle.py --runtime krun --image {spec['image_id']} --instance {spec['instance']}\n"
+                args_txt = f"python3 scripts/measure_idle.py --binary {exe_file} --runtime krun --image {spec['image_id']} --instance {spec['instance']} --cycles 100 --settle 30 --seconds 180\n"
             elif gate == "g4-google-worker":
                 doc = make_google_worker_doc()
-                args_txt = f"python3 scripts/check_google_worker.py --runtime krun --image {spec['image_id']} --instance {spec['instance']}\n"
+                args_txt = f"python3 scripts/check_google_worker.py --binary {exe_file} --runtime krun --image {spec['image_id']} --fake-google /ev/target/release/examples/fake_google --instance {spec['instance']}\n"
             elif gate == "g7-idle-native-mock":
                 doc = make_resource_doc(spec["instance"], "native-mock-relay", exe_bytes=exe_bytes, exe_sha=exe_sha, exe_path=str(exe_file), cycles=100, workers_started=200)
-                args_txt = f"python3 scripts/measure_idle.py --runtime krun --native --image {spec['image_id']} --instance {spec['instance']}\n"
+                args_txt = f"python3 scripts/measure_idle.py --binary {exe_file} --runtime krun --native --image {spec['image_id']} --instance {spec['instance']} --cycles 100 --settle 30 --seconds 180\n"
             elif kind == "native" and extra == 2:
                 doc = make_native_doc(2)
-                args_txt = f"python3 scripts/check_native.py --runtime krun --image {spec['image_id']} --accounts 2 --instance {spec['instance']}\n"
+                args_txt = f"python3 scripts/check_native.py --binary {exe_file} --runtime krun --image {spec['image_id']} --fake-google /ev/target/release/examples/fake_google --accounts 2 --instance {spec['instance']}\n"
             else:
                 doc = make_native_doc(6)
-                args_txt = f"python3 scripts/check_native.py --runtime krun --image {spec['image_id']} --accounts 6 --instance {spec['instance']}\n"
+                args_txt = f"python3 scripts/check_native.py --binary {exe_file} --runtime krun --image {spec['image_id']} --fake-google /ev/target/release/examples/fake_google --accounts 6 --instance {spec['instance']}\n"
 
             (root / f"{gate}.args.txt").write_text(args_txt)
             (root / f"{gate}.json").write_text(json.dumps(doc))
@@ -1378,10 +1425,11 @@ class ResourceAndManifestTests(unittest.TestCase):
                 cid = f"{counter:064x}"
                 counter += 1
                 ws = allowed_ws[j % 2] if gate in ("g3-idle-synthetic", "g7-idle-native-mock") else allowed_ws[0]
-                ts_ns = 1_200_000 + counter * 10
+                ts_ns = 240 * sec + counter * 1_000_000
+                owned_lines.append(f"{cid} {spec['instance']} {ws}")
                 reg_lines.append(json.dumps({
                     "action": "created",
-                    "create_started_ns": ts_ns - 5,
+                    "create_started_ns": ts_ns - 500,
                     "ts_ns": ts_ns,
                     "container_id": cid,
                     "image_id": spec["image_id"],
@@ -1395,15 +1443,17 @@ class ResourceAndManifestTests(unittest.TestCase):
                     ev_lines.append(json.dumps({
                         "ID": cid,
                         "Status": st,
-                        "TimeNano": ts_ns + offset,
+                        "TimeNano": ts_ns + offset * 100,
                         "Attributes": {"io.workspaces-mcp.instance": spec["instance"], "io.workspaces-mcp.workspace": ws},
                     }))
 
+        owned_lines.append(f"{CID_BARRIER} {run_id}-barrier probe")
         ev_lines.extend([
-            json.dumps({"ID": CID_BARRIER, "Status": "create", "TimeNano": 4_900_000, "Attributes": {"io.workspaces-mcp.instance": f"{run_id}-barrier"}}),
-            json.dumps({"ID": CID_BARRIER, "Status": "start", "TimeNano": 4_900_010, "Attributes": {"io.workspaces-mcp.instance": f"{run_id}-barrier"}}),
-            json.dumps({"ID": CID_BARRIER, "Status": "remove", "TimeNano": 4_900_020, "Attributes": {"io.workspaces-mcp.instance": f"{run_id}-barrier"}}),
+            json.dumps({"ID": CID_BARRIER, "Status": "create", "TimeNano": 700 * sec, "Attributes": {"io.workspaces-mcp.instance": f"{run_id}-barrier"}}),
+            json.dumps({"ID": CID_BARRIER, "Status": "start", "TimeNano": 700 * sec + 1000, "Attributes": {"io.workspaces-mcp.instance": f"{run_id}-barrier"}}),
+            json.dumps({"ID": CID_BARRIER, "Status": "remove", "TimeNano": 700 * sec + 2000, "Attributes": {"io.workspaces-mcp.instance": f"{run_id}-barrier"}}),
         ])
+        (root / "owned-containers.txt").write_text("\n".join(owned_lines) + "\n")
         (root / "worker-registry.jsonl").write_text("\n".join(reg_lines) + "\n")
         (root / "podman-events.jsonl").write_text("\n".join(ev_lines) + "\n")
         (root / "worker-runtime-reconciliation.validation.txt").write_text("PASS: workers\n")
@@ -1566,9 +1616,10 @@ class ResourceAndManifestTests(unittest.TestCase):
             self.assertEqual(run_validator("workers", str(reg), str(ev), str(exp), str(root)).returncode, 1)
 
     def test_resource_window_overlap_and_second_precision_rejected(self):
+        sec = 1_000_000_000
         with tempfile.TemporaryDirectory() as td:
             root = pathlib.Path(td)
-            res_doc = make_resource_doc("q12345678-g3", "synthetic-mock", cycles=100, workers_started=2, disc_ns=1_100_000)
+            res_doc = make_resource_doc("q12345678-g3", "synthetic-mock", cycles=100, workers_started=2, disc_ns=226 * sec)
             (root / "g3.json").write_text(json.dumps(res_doc))
             exp = {
                 "expected_runtime": "krun",
@@ -1585,26 +1636,26 @@ class ResourceAndManifestTests(unittest.TestCase):
             }
             (root / "exp.json").write_text(json.dumps(exp))
             reg_recs = [
-                {"action": "created", "create_started_ns": 2_000_000, "ts_ns": 2_000_010, "container_id": CID_A, "image_id": IMG_MOCK, "oci_runtime": "krun", "instance": "q12345678-g3", "workspace": "alpha", "gate": "g3", "repetition": "1"},
-                {"action": "created", "create_started_ns": 2_100_000, "ts_ns": 2_100_010, "container_id": CID_B, "image_id": IMG_MOCK, "oci_runtime": "krun", "instance": "q12345678-g3", "workspace": "beta", "gate": "g3", "repetition": "1"},
+                {"action": "created", "create_started_ns": 250 * sec, "ts_ns": 250 * sec + 10_000, "container_id": CID_A, "image_id": IMG_MOCK, "oci_runtime": "krun", "instance": "q12345678-g3", "workspace": "alpha", "gate": "g3", "repetition": "1"},
+                {"action": "created", "create_started_ns": 260 * sec, "ts_ns": 260 * sec + 10_000, "container_id": CID_B, "image_id": IMG_MOCK, "oci_runtime": "krun", "instance": "q12345678-g3", "workspace": "beta", "gate": "g3", "repetition": "1"},
             ]
             (root / "reg.jsonl").write_text("\n".join(json.dumps(r) for r in reg_recs) + "\n")
 
-            def write_evs(c_ts_a=2_000_005, r_ts_a=2_000_500, use_sec=False):
+            def write_evs(c_ts_a=250 * sec + 5_000, r_ts_a=250 * sec + 500_000, use_sec=False):
                 ev_list = [
-                    {"ID": CID_PROBE, "Status": "create", "TimeNano": 100},
-                    {"ID": CID_PROBE, "Status": "start", "TimeNano": 110},
-                    {"ID": CID_PROBE, "Status": "remove", "TimeNano": 120},
+                    {"ID": CID_PROBE, "Status": "create", "TimeNano": 1 * sec},
+                    {"ID": CID_PROBE, "Status": "start", "TimeNano": 1 * sec + 10_000},
+                    {"ID": CID_PROBE, "Status": "remove", "TimeNano": 1 * sec + 20_000},
                 ]
-                for cid, cts, rts in ((CID_A, c_ts_a, r_ts_a), (CID_B, 2_100_005, 2_100_500)):
+                for cid, cts, rts in ((CID_A, c_ts_a, r_ts_a), (CID_B, 260 * sec + 5_000, 260 * sec + 500_000)):
                     ts_key = "Time" if (use_sec and cid == CID_A) else "TimeNano"
-                    ev_list.append({"ID": cid, "Status": "create", ts_key: 2 if (use_sec and cid == CID_A) else cts})
-                    ev_list.append({"ID": cid, "Status": "start", "TimeNano": cts + 1})
+                    ev_list.append({"ID": cid, "Status": "create", ts_key: 250 if (use_sec and cid == CID_A) else cts})
+                    ev_list.append({"ID": cid, "Status": "start", "TimeNano": cts + 100})
                     ev_list.append({"ID": cid, "Status": "remove", "TimeNano": rts})
                 ev_list.extend([
-                    {"ID": CID_BARRIER, "Status": "create", "TimeNano": 6_000_000},
-                    {"ID": CID_BARRIER, "Status": "start", "TimeNano": 6_000_010},
-                    {"ID": CID_BARRIER, "Status": "remove", "TimeNano": 6_000_020},
+                    {"ID": CID_BARRIER, "Status": "create", "TimeNano": 700 * sec},
+                    {"ID": CID_BARRIER, "Status": "start", "TimeNano": 700 * sec + 10_000},
+                    {"ID": CID_BARRIER, "Status": "remove", "TimeNano": 700 * sec + 20_000},
                 ])
                 (root / "ev.jsonl").write_text("\n".join(json.dumps(e) for e in ev_list) + "\n")
 
@@ -1615,12 +1666,16 @@ class ResourceAndManifestTests(unittest.TestCase):
             write_evs(use_sec=True)
             self.assertEqual(run_validator("workers", str(root / "reg.jsonl"), str(root / "ev.jsonl"), str(root / "exp.json"), str(root)).returncode, 2)
 
+            # Overlap with cold_settle window
+            write_evs(c_ts_a=20 * sec, r_ts_a=250 * sec + 500_000)
+            self.assertEqual(run_validator("workers", str(root / "reg.jsonl"), str(root / "ev.jsonl"), str(root / "exp.json"), str(root)).returncode, 1)
+
             # Overlap with cold window
-            write_evs(c_ts_a=500_000, r_ts_a=2_000_500)
+            write_evs(c_ts_a=100 * sec, r_ts_a=250 * sec + 500_000)
             self.assertEqual(run_validator("workers", str(root / "reg.jsonl"), str(root / "ev.jsonl"), str(root / "exp.json"), str(root)).returncode, 1)
 
             # Overlap with after_cycles window
-            write_evs(c_ts_a=2_000_005, r_ts_a=5_100_000)
+            write_evs(c_ts_a=250 * sec + 5_000, r_ts_a=450 * sec)
             self.assertEqual(run_validator("workers", str(root / "reg.jsonl"), str(root / "ev.jsonl"), str(root / "exp.json"), str(root)).returncode, 1)
 
 
@@ -2903,6 +2958,958 @@ exit 0
             sroot3.rmdir()
             os.rename(moved_leaf, sroot3)
             self.assertTrue(measure_idle._remove_scratch(sroot3))
+
+
+class TestS2InventoryStrictHardening(unittest.TestCase):
+    def test_s2_duplicate_json_members_and_duplicate_ownership_keys_rejected(self):
+        # Duplicate top-level Id member (owned overwritten by foreign).
+        dup_id = (
+            '[{"Id": "' + CID_OWNED + '", "Id": "' + CID_UNREL_PLAIN + '", '
+            '"Names": ["wsmcp-foreign"], "Labels": {}}]'
+        )
+        rc, msg, matched = qv.reconcile_inventory_strict(
+            dup_id, "final-inventory", forbidden_instances={"q1-g2"}, forbidden_cids={CID_OWNED}
+        )
+        self.assertEqual(rc, 1)
+        self.assertIsNone(matched)
+        self.assertIn("duplicate JSON key", msg)
+
+        # Duplicate Labels member.
+        dup_labels_member = (
+            '[{"Id": "' + CID_UNREL_PLAIN + '", "Names": ["w"], '
+            '"Labels": {"io.workspaces-mcp.instance": "q1-g2"}, "Labels": {}}]'
+        )
+        rc2, msg2, matched2 = qv.reconcile_inventory_strict(
+            dup_labels_member, "final-inventory", forbidden_instances={"q1-g2"}
+        )
+        self.assertEqual(rc2, 1)
+        self.assertIsNone(matched2)
+        self.assertIn("duplicate JSON key", msg2)
+
+        # Duplicate ownership keys in both orders.
+        for pair in (
+            '"io.workspaces-mcp.instance": "q1-g2", "io.workspaces-mcp.instance": "foreign"',
+            '"io.workspaces-mcp.instance": "foreign", "io.workspaces-mcp.instance": "q1-g2"',
+        ):
+            raw = '[{"Id": "' + CID_UNREL_PLAIN + '", "Names": ["w"], "Labels": {' + pair + '}}]'
+            rc3, msg3, matched3 = qv.reconcile_inventory_strict(
+                raw, "final-inventory", forbidden_instances={"q1-g2"}
+            )
+            self.assertEqual(rc3, 1)
+            self.assertIsNone(matched3)
+            self.assertIn("duplicate JSON key", msg3)
+
+    def test_s2_truncated_missing_malformed_and_late_containers(self):
+        # Truncated JSON mid-name, mid-label, incomplete array.
+        for bad in (
+            '[{"Id": "' + CID_OWNED + '", "Names": ["wsmcp-tru',
+            '[{"Id": "' + CID_OWNED + '", "Names": ["w"], "Labels": {"io.worksp',
+            '[{"Id": "' + CID_UNREL_PLAIN + '", "Names": ["w"], "Labels": {}}',
+            "",
+        ):
+            rc, _, matched = qv.reconcile_inventory_strict(bad, "final-inventory", forbidden_instances={"q1-g2"})
+            self.assertEqual(rc, 1)
+            self.assertIsNone(matched)
+
+        # Missing Labels field rejected.
+        missing_labels = json.dumps([{"Id": CID_UNREL_PLAIN, "Names": ["w"]}])
+        rc, msg, matched = qv.reconcile_inventory_strict(missing_labels, "final-inventory", forbidden_instances={"q1-g2"})
+        self.assertEqual(rc, 1)
+        self.assertIsNone(matched)
+        self.assertIn("Labels", msg)
+
+        # Registered CID carrying empty, null, or foreign labels still rejected.
+        for labels in ({}, None, {"io.workspaces-mcp.instance": "foreign-run"}):
+            raw = json.dumps([{"Id": CID_OWNED, "Names": ["renamed"], "Labels": labels}])
+            rc, _, matched = qv.reconcile_inventory_strict(
+                raw, "final-inventory", forbidden_instances={"q1-g2"}, forbidden_cids={CID_OWNED}
+            )
+            self.assertEqual(rc, 1)
+            self.assertEqual(matched, {CID_OWNED})
+
+        # Late-arriving owned container (unregistered CID with matching instance).
+        late = json.dumps([{
+            "Id": CID_LATE,
+            "Names": ["late-worker"],
+            "Labels": {"io.workspaces-mcp.instance": "q1-g2", "io.workspaces-mcp.workspace": "alpha"},
+        }])
+        rc, _, matched = qv.reconcile_inventory_strict(
+            late, "final-inventory", forbidden_instances={"q1-g2"}, forbidden_cids={CID_OWNED}
+        )
+        self.assertEqual(rc, 1)
+        self.assertEqual(matched, {CID_LATE})
+
+        # Ownership-key lookalikes rejected; benign prefixed foreign key allowed and preserved.
+        for lookalike in (
+            "IO.WORKSPACES-MCP.INSTANCE",
+            "io.workspaces-mcp.instance ",
+            "io.workspaces-mcp.instance\u200b",
+            "Io.Workspaces-Mcp.Workspace",
+            "io.workspaces-mcp.worker\t",
+        ):
+            raw = json.dumps([{"Id": CID_UNREL_PLAIN, "Names": ["w"], "Labels": {lookalike: "q1-g2"}}])
+            rc, msg, matched = qv.reconcile_inventory_strict(raw, "final-inventory", forbidden_instances={"q1-g2"})
+            self.assertEqual(rc, 1, lookalike)
+            self.assertIsNone(matched, lookalike)
+            self.assertIn("lookalike", msg)
+
+        benign = json.dumps([{
+            "Id": CID_UNREL_PLAIN,
+            "Names": ["unrelated"],
+            "Labels": {"com.example.io.workspaces-mcp.instance": "q1-g2", "io.workspaces-mcp.instance-note": "q1-g2"},
+        }])
+        rc, msg, matched = qv.reconcile_inventory_strict(benign, "final-inventory", forbidden_instances={"q1-g2"})
+        self.assertEqual(rc, 0, msg)
+        self.assertEqual(matched, set())
+
+        # Malformed inventory records (non-array, non-object, bad Id, bad Names, non-string label value, NaN).
+        for raw in (
+            "{}",
+            '["not-an-obj"]',
+            json.dumps([{"Id": "short", "Names": ["w"], "Labels": {}}]),
+            json.dumps([{"Id": CID_UNREL_PLAIN, "Names": ["has space"], "Labels": {}}]),
+            json.dumps([{"Id": CID_UNREL_PLAIN, "Names": [], "Labels": {}}]),
+            json.dumps([{"Id": CID_UNREL_PLAIN, "Names": ["w"], "Labels": {"k": 123}}]),
+            '[{"Id": "' + CID_UNREL_PLAIN + '", "Names": ["w"], "Labels": {}, "Extra": NaN}]',
+            '[{"Id": "' + CID_UNREL_PLAIN + '", "Names": ["w"], "Labels": {}, "Extra": Infinity}]',
+        ):
+            rc, _, matched = qv.reconcile_inventory_strict(raw, "final-inventory", forbidden_instances={"q1-g2"})
+            self.assertEqual(rc, 1, raw)
+            self.assertIsNone(matched, raw)
+
+    def test_s2_duplicate_keys_rejected_by_load_json_and_jsonl_strict(self):
+        with tempfile.TemporaryDirectory(prefix="wsmcp-s2-dup-") as td:
+            p = pathlib.Path(td) / "dup.json"
+            p.write_text('{"a": 1, "a": 2}\n')
+            data, err = qv.load_json_result(p)
+            self.assertIsNone(data)
+            self.assertEqual(err[0], 1)
+            self.assertIn("duplicate JSON key", err[1])
+
+            pl = pathlib.Path(td) / "dup.jsonl"
+            pl.write_text('{"ok": true}\n{"k": 1, "k": 2}\n')
+            rows, err = qv.load_jsonl_strict(pl)
+            self.assertIsNone(rows)
+            self.assertEqual(err[0], 1)
+            self.assertIn("duplicate JSON key", err[1])
+
+
+class TestS3ObserverAndGateShutdown(unittest.TestCase):
+    def _setup_ev_and_podman(self, base):
+        ev = base / "ev"
+        write_test_evidence_identity(ev)
+        (ev / "owned-instances.txt").write_text("q12345678-g2\n")
+        (ev / "auxiliary-instances.txt").write_text("q12345678-probe\n")
+        (ev / "owned-containers.txt").write_text("")
+        (ev / "active-procs.jsonl").write_text("")
+        state = base / "state.json"
+        state.write_text("[]")
+        mock_podman = base / "mock-podman"
+        mock_podman.write_text(MOCK_PODMAN)
+        mock_podman.chmod(0o700)
+        return ev, state, mock_podman
+
+    def test_s3_registration_failure_fails_closed(self):
+        with tempfile.TemporaryDirectory(prefix="wsmcp-s3-reg-") as td:
+            base = pathlib.Path(td)
+            ev, _, _ = self._setup_ev_and_podman(base)
+            marker = base / "should-not-exist"
+            # (a) Mismatched run token in exec-observer.
+            res = run_validator(
+                "exec-observer", str(ev), "obs.out", "obs.err", "expected-tok",
+                "--", sys.executable, "-c", f"open({str(marker)!r}, 'w').write('bad')",
+                env={**os.environ, "WSMCP_QUAL_RUN_TOKEN": "wrong-tok"},
+            )
+            self.assertEqual(res.returncode, 125)
+            self.assertFalse(marker.exists())
+            self.assertFalse((ev / "observer-ready.txt").exists())
+
+            # (b) Missing observer executable fails before writing observer-ready.txt.
+            res2 = run_validator(
+                "exec-observer", str(ev), "obs.out", "obs.err", "expected-tok",
+                "--", str(base / "nonexistent-binary"),
+                env={**os.environ, "WSMCP_QUAL_RUN_TOKEN": "expected-tok"},
+            )
+            self.assertEqual(res2.returncode, 125)
+            self.assertFalse((ev / "observer-ready.txt").exists())
+
+            # (c) run-supervised registration failure terminates launched child and exits 125.
+            pid_file = base / "child.pid"
+            res3 = run_validator(
+                "run-supervised", str(ev), "5", "g.out", "g.err", "g.rc", "gate",
+                "--", sys.executable, "-c",
+                f"import os,time; open({str(pid_file)!r},'w').write(str(os.getpid())); time.sleep(30)",
+                env={**os.environ, "WSMCP_TEST_FAIL_ACTIVE_PROC_ADD": "1"},
+            )
+            self.assertEqual(res3.returncode, 125)
+            if pid_file.exists():
+                cpid = int(pid_file.read_text().strip())
+                deadline = time.monotonic() + 2.0
+                while time.monotonic() < deadline:
+                    try:
+                        os.kill(cpid, 0)
+                        time.sleep(0.02)
+                    except ProcessLookupError:
+                        break
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(cpid, 0)
+
+    def test_s3_pidfd_open_failure_fails_closed_and_cleans_up(self):
+        import errno as _errno
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory(prefix="wsmcp-s3-pidfd-") as td:
+            base = pathlib.Path(td)
+            ev, _, _ = self._setup_ev_and_podman(base)
+            orig_pidfd = os.pidfd_open
+
+            def fail_pidfd(_pid, _flags=0):
+                raise OSError(_errno.EMFILE, "injected pidfd failure")
+
+            with mock.patch.object(os, "pidfd_open", side_effect=fail_pidfd):
+                rc = qv.cmd_run_supervised([
+                    str(ev), "5", "g.out", "g.err", "g.rc", "gate", "--", "sleep", "30",
+                ])
+            self.assertEqual(rc, 125)
+            self.assertIs(os.pidfd_open, orig_pidfd)
+
+    def test_s3_interrupted_launch_terminates_unready_observer(self):
+        with tempfile.TemporaryDirectory(prefix="wsmcp-s3-int-") as td:
+            base = pathlib.Path(td)
+            ev, _, _ = self._setup_ev_and_podman(base)
+            obs_env = {**os.environ, "WSMCP_QUAL_RUN_TOKEN": "tok-int"}
+            obs = subprocess.Popen(
+                [sys.executable, "-c", "import time; time.sleep(30)"],
+                env=obs_env,
+                start_new_session=True,
+            )
+            try:
+                waiter = subprocess.Popen(
+                    [sys.executable, str(VALIDATOR), "wait-observer-ready", str(ev), str(obs.pid), "tok-int", "10"],
+                    env=obs_env,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+                deadline = time.monotonic() + 5.0
+                sigterm_bit = 1 << (signal.SIGTERM - 1)
+                caught = False
+                while time.monotonic() < deadline:
+                    try:
+                        status_txt = pathlib.Path(f"/proc/{waiter.pid}/status").read_text()
+                        for ln in status_txt.splitlines():
+                            if ln.startswith("SigCgt:"):
+                                if int(ln.split(":", 1)[1].strip(), 16) & sigterm_bit:
+                                    caught = True
+                                break
+                    except OSError:
+                        break
+                    if caught:
+                        break
+                    time.sleep(0.01)
+                self.assertTrue(caught, "wait-observer-ready did not install SIGTERM handler")
+                waiter.send_signal(signal.SIGTERM)
+                w_rc = waiter.wait(timeout=5)
+                self.assertEqual(w_rc, 128 + signal.SIGTERM)
+                obs_rc = obs.wait(timeout=5)
+                self.assertNotEqual(obs_rc, 0)
+            finally:
+                for stream in (waiter.stdout, waiter.stderr):
+                    if stream is not None:
+                        stream.close()
+                if obs.poll() is None:
+                    obs.kill()
+                    obs.wait(timeout=2)
+
+    def test_s3_exhausted_shutdown_deadline_fails_closed_promptly(self):
+        with tempfile.TemporaryDirectory(prefix="wsmcp-s3-dl-") as td:
+            base = pathlib.Path(td)
+            ev, state, mock_podman = self._setup_ev_and_podman(base)
+            began = time.monotonic()
+            res = run_validator(
+                "cleanup", str(ev), str(mock_podman), str(REPO), "",
+                "q12345678", "tok-dl", str(os.getpid()), str(ev / "events-pid.txt"),
+                env={
+                    **os.environ,
+                    "MOCK_PODMAN_STATE": str(state),
+                    "WSMCP_CLEANUP_DEADLINE_MONO": str(time.monotonic() - 1.0),
+                    "WSMCP_CLEANUP_STABILITY_SEC": "0.05",
+                },
+            )
+            elapsed = time.monotonic() - began
+            self.assertNotEqual(res.returncode, 0)
+            self.assertLess(elapsed, 2.0)
+            doc = json.loads((ev / "cleanup-status.json").read_text())
+            self.assertEqual(doc["status"], "FAIL")
+            self.assertIs(doc["cleanup_timed_out"], True)
+
+    def test_s3_child_surviving_termination_retains_active_procs_entry(self):
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory(prefix="wsmcp-s3-surv-") as td:
+            base = pathlib.Path(td)
+            ev, _, _ = self._setup_ev_and_podman(base)
+            spawned = []
+            orig_terminate = qv._terminate_via_pidfd
+
+            def pretend_unconfirmed(pidfd, proc, expected_start, overall_dl):
+                spawned.append(proc)
+                return False
+
+            try:
+                with mock.patch.object(qv, "_terminate_via_pidfd", side_effect=pretend_unconfirmed):
+                    rc = qv.cmd_run_supervised([
+                        str(ev), "0.1", "g.out", "g.err", "g.rc", "gate", "--", "sleep", "30",
+                    ])
+                self.assertEqual(rc, 125)
+                self.assertEqual((ev / "g.rc").read_text().strip(), "125")
+                self.assertEqual(len(spawned), 1)
+                proc = spawned[0]
+                self.assertIsNone(proc.poll())
+                rows, err = qv.load_jsonl_strict(ev / "active-procs.jsonl")
+                self.assertIsNone(err)
+                self.assertTrue(any(r.get("pid") == proc.pid for r in rows))
+            finally:
+                self.assertIs(qv._terminate_via_pidfd, orig_terminate)
+                for p in spawned:
+                    if p.poll() is None:
+                        p.kill()
+                        p.wait(timeout=2)
+
+    def test_s3_registry_lock_contention_times_out_bounded(self):
+        import fcntl as _fcntl
+
+        with tempfile.TemporaryDirectory(prefix="wsmcp-s3-lock-") as td:
+            base = pathlib.Path(td)
+            ev, _, _ = self._setup_ev_and_podman(base)
+            lock_path = ev / "active-procs.jsonl.lock"
+            with open(lock_path, "a") as held:
+                _fcntl.flock(held.fileno(), _fcntl.LOCK_EX)
+                began = time.monotonic()
+                res = run_validator(
+                    "active-proc-add", str(ev / "active-procs.jsonl"), str(os.getpid()), "gate",
+                    env={**os.environ, "WSMCP_CLEANUP_DEADLINE_MONO": str(time.monotonic() + 0.25)},
+                )
+                elapsed = time.monotonic() - began
+                self.assertEqual(res.returncode, 125)
+                self.assertLess(elapsed, 2.0)
+                self.assertIn("lock timed out", res.stderr)
+
+    def test_s3_creator_exits_after_late_container_quiescence_before_inventory(self):
+        with tempfile.TemporaryDirectory(prefix="wsmcp-s3-late-") as td:
+            base = pathlib.Path(td)
+            ev, state, mock_podman = self._setup_ev_and_podman(base)
+            creator = subprocess.run(
+                [
+                    sys.executable, "-c",
+                    "import json, pathlib, sys; "
+                    "p = pathlib.Path(sys.argv[1]); "
+                    "p.write_text(json.dumps([{'id': sys.argv[2], 'name': 'late-c', 'instance': 'q12345678-g2', 'workspace': 'alpha'}]))",
+                    str(state), CID_LATE,
+                ],
+                env={**os.environ, "WSMCP_QUAL_RUN_TOKEN": "tok-late"},
+                check=True,
+            )
+            self.assertEqual(creator.returncode, 0)
+            res = run_validator(
+                "cleanup", str(ev), str(mock_podman), str(REPO), "",
+                "q12345678", "tok-late", str(os.getpid()), str(ev / "events-pid.txt"),
+                env={**os.environ, "MOCK_PODMAN_STATE": str(state), "WSMCP_CLEANUP_STABILITY_SEC": "0.05"},
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            doc = json.loads((ev / "cleanup-status.json").read_text())
+            self.assertEqual(doc["status"], "PASS")
+            self.assertIs(doc["final_quiescence_verified"], True)
+            self.assertGreaterEqual(doc["final_inventory_captured_at_ns"], doc["final_quiescence_verified_at_ns"])
+            self.assertGreaterEqual(doc["removed_owned_containers_count"], 1)
+            self.assertEqual(doc["final_inventory_owned_containers_count"], 0)
+            self.assertEqual(json.loads(state.read_text()), [])
+
+    def test_s3_failed_termination_followed_by_successful_cleanup_retry(self):
+        with tempfile.TemporaryDirectory(prefix="wsmcp-s3-retry-") as td:
+            base = pathlib.Path(td)
+            ev, state, mock_podman = self._setup_ev_and_podman(base)
+            tok = "tok-retry-s3"
+            child = subprocess.Popen(
+                [sys.executable, "-c", "import time; time.sleep(30)"],
+                env={**os.environ, "WSMCP_QUAL_RUN_TOKEN": tok},
+                start_new_session=True,
+            )
+            try:
+                add_res = run_validator(
+                    "active-proc-add", str(ev / "active-procs.jsonl"), str(child.pid), "gate",
+                )
+                self.assertEqual(add_res.returncode, 0, add_res.stderr)
+
+                # First cleanup has an exhausted deadline: fails closed and retains active-procs.jsonl.
+                res1 = run_validator(
+                    "cleanup", str(ev), str(mock_podman), str(REPO), "",
+                    "q12345678", tok, str(os.getpid()), str(ev / "events-pid.txt"),
+                    env={
+                        **os.environ,
+                        "MOCK_PODMAN_STATE": str(state),
+                        "WSMCP_CLEANUP_DEADLINE_MONO": str(time.monotonic() - 1.0),
+                        "WSMCP_CLEANUP_STABILITY_SEC": "0.05",
+                    },
+                )
+                self.assertNotEqual(res1.returncode, 0)
+                doc1 = json.loads((ev / "cleanup-status.json").read_text())
+                self.assertEqual(doc1["status"], "FAIL")
+                self.assertIsNone(child.poll())
+                rows1, err1 = qv.load_jsonl_strict(ev / "active-procs.jsonl")
+                self.assertIsNone(err1)
+                self.assertTrue(any(r.get("pid") == child.pid for r in rows1))
+
+                # Retry cleanup with fresh budget: terminates retained child, prunes entry, and passes.
+                clean_env = {k: v for k, v in os.environ.items() if k != "WSMCP_CLEANUP_DEADLINE_MONO"}
+                clean_env.update({"MOCK_PODMAN_STATE": str(state), "WSMCP_CLEANUP_STABILITY_SEC": "0.05"})
+                res2 = run_validator(
+                    "cleanup", str(ev), str(mock_podman), str(REPO), "",
+                    "q12345678", tok, str(os.getpid()), str(ev / "events-pid.txt"),
+                    env=clean_env,
+                )
+                self.assertEqual(res2.returncode, 0, res2.stderr)
+                doc2 = json.loads((ev / "cleanup-status.json").read_text())
+                self.assertEqual(doc2["status"], "PASS")
+                self.assertEqual(doc2["remaining_owned_pids_count"], 0)
+                self.assertIs(doc2["final_quiescence_verified"], True)
+                self.assertNotEqual(child.wait(timeout=5), None)
+                rows2, err2 = qv.load_jsonl_strict(ev / "active-procs.jsonl")
+                self.assertIsNone(err2)
+                self.assertEqual(rows2, [])
+            finally:
+                if child.poll() is None:
+                    child.kill()
+                    child.wait(timeout=2)
+
+
+class TestS4EvidenceContainmentHardening(unittest.TestCase):
+    def test_s4_no_worktree_prune_in_validator(self):
+        code_lines = [ln for ln in VALIDATOR.read_text().splitlines() if not ln.lstrip().startswith("#")]
+        code = "\n".join(code_lines)
+        self.assertNotIn("worktree prune", code)
+        self.assertNotIn('"prune"', code)
+
+    def test_s4_replacement_before_artifact_creation_and_copying(self):
+        with tempfile.TemporaryDirectory(prefix="wsmcp-s4-art-") as td:
+            base = pathlib.Path(td)
+            anc = base / "anc"
+            anc.mkdir(mode=0o700)
+            ev = anc / "evidence"
+            write_test_evidence_identity(ev)
+            (ev / "bin" / "mock_worker").write_bytes(b"mock-elf")
+            wt = ev / "worktree"
+            wt.mkdir(mode=0o700)
+            (wt / ".git").write_text("gitdir: /nonexistent/worktrees/run\n")
+            (wt / ".mock-image.iid").write_text(IMG_MOCK + "\n")
+            self.assertEqual(run_validator("record-worktree-identity", str(ev), "worktree").returncode, 0)
+
+            # Build decoy tree with external canary files.
+            decoy = base / "decoy"
+            decoy_ev = decoy / "evidence"
+            decoy_dest = decoy_ev / "worktree" / "target" / "x86_64-unknown-linux-musl" / "release" / "examples"
+            decoy_dest.mkdir(parents=True)
+            (decoy_ev / "bin").mkdir(parents=True)
+            canary_art = decoy_ev / "g2-mock-image.iid"
+            canary_art.write_text("CANARY-IID\n")
+            canary_mock = decoy_dest / "mock_worker"
+            canary_mock.write_bytes(b"CANARY-MOCK")
+            canary_iid = decoy_ev / "worktree" / ".mock-image.iid"
+            canary_iid.write_text("CANARY-SRC-IID\n")
+
+            anc_moved = base / "anc-moved"
+            os.rename(anc, anc_moved)
+            os.symlink(decoy, anc)
+            try:
+                self.assertNotEqual(run_validator("write-ev", str(ev), "g2-mock-image.iid").returncode, 0)
+                self.assertNotEqual(run_validator("stage-worktree-mock", str(ev), "worktree").returncode, 0)
+                self.assertNotEqual(
+                    run_validator("capture-worktree-iid", str(ev), "worktree", ".mock-image.iid", "g2-mock-image.iid").returncode,
+                    0,
+                )
+                self.assertNotEqual(run_validator("unstage-worktree-mock", str(ev), "worktree").returncode, 0)
+                self.assertEqual(canary_art.read_text(), "CANARY-IID\n")
+                self.assertEqual(canary_mock.read_bytes(), b"CANARY-MOCK")
+                self.assertEqual(canary_iid.read_text(), "CANARY-SRC-IID\n")
+            finally:
+                os.unlink(anc)
+                os.rename(anc_moved, anc)
+
+            # Verify valid dirfd-anchored artifact staging, iid capture, and unstaging succeed cleanly.
+            self.assertEqual(run_validator("stage-worktree-mock", str(ev), "worktree").returncode, 0)
+            self.assertEqual(
+                (wt / "target" / "x86_64-unknown-linux-musl" / "release" / "examples" / "mock_worker").read_bytes(),
+                b"mock-elf",
+            )
+            self.assertEqual(
+                run_validator("capture-worktree-iid", str(ev), "worktree", ".mock-image.iid", "g2-mock-image.iid").returncode,
+                0,
+            )
+            self.assertEqual((ev / "g2-mock-image.iid").read_text().strip(), IMG_MOCK)
+            self.assertFalse((wt / ".mock-image.iid").exists())
+            self.assertEqual(run_validator("unstage-worktree-mock", str(ev), "worktree").returncode, 0)
+            self.assertFalse(
+                (wt / "target" / "x86_64-unknown-linux-musl" / "release" / "examples" / "mock_worker").exists()
+            )
+
+    def test_s4_replacement_before_producer_scratch_ops_and_deletion(self):
+        import measure_idle
+
+        with tempfile.TemporaryDirectory(prefix="wsmcp-s4-prod-") as td:
+            base = pathlib.Path(td)
+            sbase = base / "sbase"
+            sroot = measure_idle._make_scratch(str(sbase), "wsmcp-p-")
+            measure_idle._scratch_mkdir(sroot, "google", mode=0o700)
+            measure_idle._scratch_write_text(sroot, "google/flag", "orig", mode=0o600)
+
+            decoy_base = base / "decoy-sbase"
+            decoy_leaf = decoy_base / sroot.name / "google"
+            decoy_leaf.mkdir(parents=True)
+            canary = decoy_leaf / "flag"
+            canary.write_text("CANARY-KEEP")
+
+            moved = base / "sbase-moved"
+            os.rename(sbase, moved)
+            os.symlink(decoy_base, sbase)
+            try:
+                with self.assertRaises(OSError):
+                    measure_idle._scratch_write_text(sroot, "google/flag", "overwrite")
+                with self.assertRaises(OSError):
+                    measure_idle._scratch_open_write(sroot, "log")
+                with self.assertRaises(OSError):
+                    measure_idle._scratch_mkdir(sroot, "sub")
+                with self.assertRaises(OSError):
+                    measure_idle._scratch_touch(sroot, "google/newflag")
+                with self.assertRaises(OSError):
+                    measure_idle._scratch_unlink(sroot, "google/flag")
+                with self.assertRaises(OSError):
+                    measure_idle._scratch_read_text(sroot, "google/flag")
+                self.assertFalse(measure_idle._remove_scratch(sroot))
+                self.assertEqual(canary.read_text(), "CANARY-KEEP")
+                self.assertFalse((decoy_base / sroot.name / "log").exists())
+                self.assertFalse((decoy_base / sroot.name / "google" / "newflag").exists())
+            finally:
+                os.unlink(sbase)
+                os.rename(moved, sbase)
+                self.assertTrue(measure_idle._remove_scratch(sroot))
+
+    def test_s4_targeted_worktree_cleanup_preserves_unrelated_stale_registration_and_canaries(self):
+        with tempfile.TemporaryDirectory(prefix="wsmcp-s4-gitwt-") as td:
+            base = pathlib.Path(td)
+            repo = base / "repo"
+            repo.mkdir(mode=0o700)
+            subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+            subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@example.test"], check=True)
+            subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True)
+            (repo / "README.md").write_text("hi\n")
+            subprocess.run(["git", "-C", str(repo), "add", "README.md"], check=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "init"], check=True)
+            sha = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+
+            # Create an unrelated stale worktree registration that MUST survive cleanup.
+            stale_reg = repo / ".git" / "worktrees" / "unrelated-stale"
+            stale_reg.mkdir(parents=True)
+            (stale_reg / "gitdir").write_text("/nonexistent/other-session/worktree/.git\n")
+
+            ev = base / "evidence"
+            write_test_evidence_identity(ev)
+            (ev / "owned-instances.txt").write_text("")
+            (ev / "auxiliary-instances.txt").write_text("")
+            (ev / "owned-containers.txt").write_text("")
+            (ev / "active-procs.jsonl").write_text("")
+            (ev / "events-pid.txt").write_text("")
+            state = base / "state.json"
+            state.write_text("[]")
+            mock_podman = base / "mock-podman"
+            mock_podman.write_text(MOCK_PODMAN)
+            mock_podman.chmod(0o700)
+
+            wt = ev / "worktree"
+            subprocess.run(["git", "-C", str(repo), "worktree", "add", "--detach", "-q", str(wt), sha], check=True)
+            self.assertEqual(run_validator("record-worktree-identity", str(ev), "worktree").returncode, 0)
+            orig_gitdir_line = (wt / ".git").read_text().strip()
+            run_reg = pathlib.Path(orig_gitdir_line[len("gitdir: "):])
+            self.assertTrue(run_reg.is_dir())
+
+            # (a) Forged .git pointer pointing at unrelated-stale must be refused without deleting either.
+            canary_file = base / "canary.txt"
+            canary_file.write_text("KEEP-ME")
+            (wt / ".git").write_text(f"gitdir: {stale_reg}\n")
+            res_bad = run_validator(
+                "cleanup", str(ev), str(mock_podman), str(repo), str(wt),
+                "q12345678", "tok-wt2", str(os.getpid()), str(ev / "events-pid.txt"),
+                env={**os.environ, "MOCK_PODMAN_STATE": str(state), "WSMCP_CLEANUP_STABILITY_SEC": "0.05"},
+            )
+            self.assertNotEqual(res_bad.returncode, 0)
+            bad_doc = json.loads((ev / "cleanup-status.json").read_text())
+            self.assertIs(bad_doc["worktree_removed"], False)
+            self.assertTrue(wt.is_dir())
+            self.assertTrue(stale_reg.is_dir())
+            self.assertEqual(canary_file.read_text(), "KEEP-ME")
+
+            # (b) Restore real pointer: cleanup removes ONLY run's worktree + registration; unrelated-stale survives.
+            (wt / ".git").write_text(orig_gitdir_line + "\n")
+            res_ok = run_validator(
+                "cleanup", str(ev), str(mock_podman), str(repo), str(wt),
+                "q12345678", "tok-wt2", str(os.getpid()), str(ev / "events-pid.txt"),
+                env={**os.environ, "MOCK_PODMAN_STATE": str(state), "WSMCP_CLEANUP_STABILITY_SEC": "0.05"},
+            )
+            self.assertEqual(res_ok.returncode, 0, res_ok.stderr)
+            ok_doc = json.loads((ev / "cleanup-status.json").read_text())
+            self.assertEqual(ok_doc["status"], "PASS")
+            self.assertIs(ok_doc["worktree_removed"], True)
+            self.assertFalse(wt.exists())
+            self.assertFalse(run_reg.exists())
+            self.assertTrue(stale_reg.is_dir())
+            self.assertEqual((stale_reg / "gitdir").read_text(), "/nonexistent/other-session/worktree/.git\n")
+            self.assertEqual(canary_file.read_text(), "KEEP-ME")
+
+
+class TestS5NativeRecoveryCoverage(unittest.TestCase):
+    def test_s5_recovery_scenarios_and_replacement_call(self):
+        with tempfile.TemporaryDirectory(prefix="wsmcp-s5-rec-") as td:
+            root = pathlib.Path(td)
+            state_path = root / "state.json"
+            rm_log = root / "rm.log"
+            mock = root / "mock-podman"
+            mock.write_text(f"""#!/usr/bin/env python3
+import json, os, pathlib, sys
+state_file = pathlib.Path({str(state_path)!r})
+rm_log = pathlib.Path({str(rm_log)!r})
+args = sys.argv[1:]
+items = json.loads(state_file.read_text())
+if args[0] == "ps":
+    filters = [a.split("=", 1)[1] for a in args if a.startswith("--filter=")]
+    for c in items:
+        ok = True
+        for f in filters:
+            _, kv = f.split("=", 1)
+            k, v = kv.split("=", 1)
+            if k == "io.workspaces-mcp.instance" and c["ps_instance"] != v: ok = False
+            if k == "io.workspaces-mcp.workspace" and c["ps_workspace"] != v: ok = False
+            if k == "io.workspaces-mcp.worker" and c["ps_worker"] != v: ok = False
+        if ok:
+            print(c["id"])
+    sys.exit(0)
+if args[0] == "inspect":
+    t = args[-1]
+    if os.environ.get("MOCK_VANISH_BEFORE_INSPECT") == "1":
+        state_file.write_text(json.dumps([c for c in items if c["id"] != t]))
+        sys.exit(1)
+    for c in items:
+        if c["id"] == t:
+            labels = {{
+                "io.workspaces-mcp.instance": c["inspect_instance"],
+                "io.workspaces-mcp.workspace": c["inspect_workspace"],
+                "io.workspaces-mcp.worker": c["inspect_worker"],
+            }}
+            print(json.dumps([{{
+                "Id": c["id"],
+                "Name": "/" + c["inspect_name"],
+                "Config": {{"Labels": labels}},
+            }}]))
+            sys.exit(0)
+    sys.exit(1)
+if args[0] == "rm":
+    t = args[-1]
+    with open(rm_log, "a") as fh:
+        fh.write(t + "\\n")
+    if os.environ.get("MOCK_VANISH_BEFORE_RM") == "1":
+        state_file.write_text(json.dumps([c for c in items if c["id"] != t]))
+        sys.exit(1)
+    new_items = [c for c in items if c["id"] != t]
+    state_file.write_text(json.dumps(new_items))
+    sys.exit(0 if len(new_items) < len(items) else 1)
+if args[0] == "container" and args[1] == "exists":
+    t = args[2]
+    sys.exit(0 if any(c["id"] == t for c in items) else 1)
+sys.exit(2)
+""")
+            mock.chmod(0o700)
+
+            def mk_item(cid, name, inst, ws, wname, ins_inst=None, ins_ws=None, ins_wname=None, ins_name=None):
+                return {
+                    "id": cid,
+                    "ps_instance": inst,
+                    "ps_workspace": ws,
+                    "ps_worker": wname,
+                    "inspect_instance": inst if ins_inst is None else ins_inst,
+                    "inspect_workspace": ws if ins_ws is None else ins_ws,
+                    "inspect_worker": wname if ins_wname is None else ins_wname,
+                    "inspect_name": name if ins_name is None else ins_name,
+                }
+
+            # (1) Same-name foreign container replacement refused; container untouched.
+            foreign = mk_item(CID_UNREL_LABELED, "wsmcp-inst-account-1-a", "other-inst", "account-1", "wsmcp-inst-account-1-a")
+            state_path.write_text(json.dumps([foreign]))
+            ok, msg = check_native.remove_verified_worker_by_id(str(mock), "inst", "account-1", "wsmcp-inst-account-1-a")
+            self.assertFalse(ok)
+            self.assertIn("found 0", msg)
+            self.assertFalse(rm_log.exists())
+
+            # (2) Mismatched ownership labels (instance, workspace, worker) refused; container untouched.
+            for field, val in (("ins_inst", "other"), ("ins_ws", "other-ws"), ("ins_wname", "other-worker")):
+                kwargs = {field: val}
+                bad = mk_item(CID_A, "wsmcp-inst-account-1-a", "inst", "account-1", "wsmcp-inst-account-1-a", **kwargs)
+                state_path.write_text(json.dumps([bad]))
+                ok, _ = check_native.remove_verified_worker_by_id(str(mock), "inst", "account-1", "wsmcp-inst-account-1-a")
+                self.assertFalse(ok, field)
+                self.assertFalse(rm_log.exists())
+
+            # (3) Container disappearance during removal (vanish before inspect and before rm) fails without name rm.
+            vanish = mk_item(CID_A, "wsmcp-inst-account-1-a", "inst", "account-1", "wsmcp-inst-account-1-a")
+            state_path.write_text(json.dumps([vanish]))
+            old_env = os.environ.get("MOCK_VANISH_BEFORE_INSPECT")
+            os.environ["MOCK_VANISH_BEFORE_INSPECT"] = "1"
+            try:
+                ok, _ = check_native.remove_verified_worker_by_id(str(mock), "inst", "account-1", "wsmcp-inst-account-1-a")
+                self.assertFalse(ok)
+            finally:
+                if old_env is None:
+                    os.environ.pop("MOCK_VANISH_BEFORE_INSPECT", None)
+                else:
+                    os.environ["MOCK_VANISH_BEFORE_INSPECT"] = old_env
+            self.assertFalse(rm_log.exists())
+
+            state_path.write_text(json.dumps([vanish]))
+            old_env2 = os.environ.get("MOCK_VANISH_BEFORE_RM")
+            os.environ["MOCK_VANISH_BEFORE_RM"] = "1"
+            try:
+                ok, _ = check_native.remove_verified_worker_by_id(str(mock), "inst", "account-1", "wsmcp-inst-account-1-a")
+                self.assertFalse(ok)
+            finally:
+                if old_env2 is None:
+                    os.environ.pop("MOCK_VANISH_BEFORE_RM", None)
+                else:
+                    os.environ["MOCK_VANISH_BEFORE_RM"] = old_env2
+            self.assertEqual(rm_log.read_text(), f"{CID_A}\n")
+
+            # (4) Successful recovery removal followed by a replacement worker call (new CID & name) leaves foreign untouched.
+            old_w = mk_item(CID_A, "wsmcp-inst-account-1-old", "inst", "account-1", "wsmcp-inst-account-1-old")
+            unrelated = mk_item(CID_UNREL_PLAIN, "unrelated-svc", "other-inst", "other", "unrelated-svc")
+            state_path.write_text(json.dumps([old_w, unrelated]))
+            ok1, det1 = check_native.remove_verified_worker_by_id(str(mock), "inst", "account-1", "wsmcp-inst-account-1-old")
+            self.assertTrue(ok1, det1)
+            self.assertEqual(det1, CID_A)
+            # Replacement worker starts with a distinct CID and name.
+            repl_w = mk_item(CID_B, "wsmcp-inst-account-1-new", "inst", "account-1", "wsmcp-inst-account-1-new")
+            cur = json.loads(state_path.read_text())
+            cur.append(repl_w)
+            state_path.write_text(json.dumps(cur))
+            ok2, det2 = check_native.remove_verified_worker_by_id(str(mock), "inst", "account-1", "wsmcp-inst-account-1-new")
+            self.assertTrue(ok2, det2)
+            self.assertEqual(det2, CID_B)
+            remaining = json.loads(state_path.read_text())
+            self.assertEqual([c["id"] for c in remaining], [CID_UNREL_PLAIN])
+
+
+class TestS6EvidenceIntegrity(unittest.TestCase):
+    def _manifest_rc(self, mutate_fn):
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            ResourceAndManifestTests()._build_valid_evidence_dir(root)
+            mutate_fn(root)
+            return run_validator("manifest", str(root), COMMIT, SCRIPT_SHA, VALIDATOR_SHA)
+
+    def test_s6_1_timing_sampling_and_numeric_rejection(self):
+        sec = 1_000_000_000
+        with tempfile.TemporaryDirectory() as td:
+            p = pathlib.Path(td) / "res.json"
+            valid = make_resource_doc("q12345678-g3", "synthetic-mock")
+            args = (
+                "resource", str(p), COMMIT, "3" * 64, "3000000", "krun",
+                IMG_MOCK, "synthetic-mock", "q12345678-g3", "/evidence/bin/workspaces-mcp",
+            )
+            p.write_text(json.dumps(valid))
+            self.assertEqual(run_validator(*args).returncode, 0)
+
+            def write_mut(fn, want_rc, label):
+                doc = json.loads(json.dumps(valid))
+                fn(doc)
+                p.write_text(json.dumps(doc))
+                res = run_validator(*args)
+                self.assertEqual(res.returncode, want_rc, f"{label}: {res.stdout}")
+
+            # Missing sample_timestamps_ns -> PARTIAL (2)
+            write_mut(lambda d: d["cold"].pop("sample_timestamps_ns"), 2, "missing_sample_ts")
+            # Forged short wall-clock window
+            write_mut(
+                lambda d: d["cold"].update(window_finished_ns=d["cold"]["window_started_ns"] + 800_000),
+                1,
+                "forged_short_window",
+            )
+            # Duplicate sample timestamps
+            write_mut(
+                lambda d: d["cold"]["sample_timestamps_ns"].__setitem__(5, d["cold"]["sample_timestamps_ns"][4]),
+                1,
+                "duplicate_sample_ts",
+            )
+            # Reversed/non-monotonic sample timestamps
+            write_mut(
+                lambda d: d["cold"]["sample_timestamps_ns"].__setitem__(5, d["cold"]["sample_timestamps_ns"][3]),
+                1,
+                "reversed_sample_ts",
+            )
+            # Bunched samples (span < 165s)
+            write_mut(
+                lambda d: d["cold"].update(
+                    sample_timestamps_ns=[d["cold"]["window_started_ns"] + i * 500_000_000 for i in range(1, 181)]
+                ),
+                1,
+                "bunched_samples",
+            )
+            # Large sampling gap (> 15s)
+            def make_gap(d):
+                ts = list(d["cold"]["sample_timestamps_ns"])
+                ts[100:] = [t + 16 * sec for t in ts[100:]]
+                d["cold"]["sample_timestamps_ns"] = ts
+                d["cold"]["window_finished_ns"] = ts[-1] + sec
+                d["cold"]["elapsed_seconds"] = 196.0
+                d["cold"]["cpu_percent_of_one_core"] = 0.0
+            write_mut(make_gap, 1, "large_sample_gap")
+            # Insufficient sample count
+            write_mut(
+                lambda d: d["cold"].update(
+                    sample_count=179,
+                    sample_timestamps_ns=d["cold"]["sample_timestamps_ns"][:179],
+                ),
+                1,
+                "insufficient_samples",
+            )
+            # Short settle duration (< 28.5s)
+            write_mut(
+                lambda d: d["cold"].update(
+                    settle_elapsed_seconds=5.0,
+                    settle_finished_ns=d["cold"]["settle_started_ns"] + 5 * sec,
+                ),
+                1,
+                "short_settle",
+            )
+            # Negative duration & boolean numeric field
+            write_mut(lambda d: d.update(shutdown_duration_ms=-1.0), 1, "negative_duration")
+            write_mut(lambda d: d["cold"].update(settle_elapsed_seconds=True), 1, "bool_settle")
+
+            # Raw non-finite numeric literals (NaN, Infinity, -Infinity)
+            for token in ("NaN", "Infinity", "-Infinity"):
+                raw = json.dumps(valid).replace('"elapsed_seconds": 180.0', f'"elapsed_seconds": {token}', 1)
+                p.write_text(raw)
+                self.assertEqual(run_validator(*args).returncode, 1, token)
+
+    def test_s6_1_measure_idle_sample_emits_required_fields(self):
+        import measure_idle
+        res = measure_idle.sample(os.getpid(), 0, 2)
+        for key in ("settle_started_ns", "settle_finished_ns", "settle_elapsed_seconds", "sample_timestamps_ns"):
+            self.assertIn(key, res)
+        self.assertGreaterEqual(res["settle_finished_ns"], res["settle_started_ns"])
+        self.assertGreaterEqual(res["settle_elapsed_seconds"], 0.0)
+        ts = res["sample_timestamps_ns"]
+        self.assertEqual(len(ts), 2)
+        self.assertLess(ts[0], ts[1])
+        self.assertGreaterEqual(ts[0], res["window_started_ns"])
+        self.assertLessEqual(ts[1], res["window_finished_ns"])
+
+    def test_s6_2_and_s6_3_manifest_rejects_integrity_violations(self):
+        def dup_json_key(path, k, v):
+            text = path.read_text().strip()
+            assert_prefix = text[:-1]
+            path.write_text(f'{assert_prefix}, "{k}": {json.dumps(v)}}}\n')
+
+        cases = [
+            ("dup_key_provenance", lambda r: dup_json_key(r / "g0-provenance.json", "commit", COMMIT)),
+            ("dup_key_resource", lambda r: dup_json_key(r / "g3-idle-synthetic.json", "cycles", 100)),
+            ("dup_key_cleanup", lambda r: dup_json_key(r / "cleanup-status.json", "status", "PASS")),
+            ("nonzero_worktree_exit", lambda r: (r / "g0-worktree.exitcode").write_text("128\n")),
+            ("nonzero_probe_create_exit", lambda r: (r / "g0-probe-create.exitcode").write_text("1\n")),
+            ("nonzero_barrier_exit", lambda r: (r / "observer-barrier.exitcode").write_text("1\n")),
+            ("nonzero_g1_test_exit", lambda r: (r / "g1-test.exitcode").write_text("101\n")),
+            ("missing_worktree_exit", lambda r: (r / "g0-worktree.exitcode").unlink()),
+            ("missing_barrier_stderr", lambda r: (r / "observer-barrier.stderr.log").unlink()),
+            ("missing_barrier_exit", lambda r: (r / "observer-barrier.exitcode").unlink()),
+            ("missing_probe_create_exit", lambda r: (r / "g0-probe-create.exitcode").unlink()),
+            ("missing_g1_build_stderr", lambda r: (r / "g1-build.stderr.log").unlink()),
+            (
+                "g1_build_metadata_mismatch",
+                lambda r: (lambda d: (d.update(build_command="cargo build"), (r / "g1-binary-metadata.json").write_text(json.dumps(d))))(
+                    json.loads((r / "g1-binary-metadata.json").read_text())
+                ),
+            ),
+            (
+                "mock_image_missing_pull_never",
+                lambda r: (r / "g2-build-mock-image.args.txt").write_text(
+                    (r / "g2-build-mock-image.args.txt").read_text().replace("--pull=never ", "")
+                ),
+            ),
+            (
+                "mock_worker_missing_musl",
+                lambda r: (r / "g2-build-mock-worker.args.txt").write_text(
+                    "cargo build --release --locked --example mock_worker\n"
+                ),
+            ),
+            (
+                "g3_wrong_binary_arg",
+                lambda r: (r / "g3-idle-synthetic.args.txt").write_text(
+                    (r / "g3-idle-synthetic.args.txt").read_text().replace(str(r / "bin" / "workspaces-mcp"), "/wrong/bin")
+                ),
+            ),
+            (
+                "g3_wrong_cycles_arg",
+                lambda r: (r / "g3-idle-synthetic.args.txt").write_text(
+                    (r / "g3-idle-synthetic.args.txt").read_text().replace("--cycles 100", "--cycles 10")
+                ),
+            ),
+            ("inconsistent_mock_iid", lambda r: (r / "g2-mock-image.iid").write_text(IMG_WRONG + "\n")),
+            (
+                "missing_cleanup_timestamps",
+                lambda r: (lambda d: (d.pop("final_quiescence_verified_at_ns"), (r / "cleanup-status.json").write_text(json.dumps(d))))(
+                    json.loads((r / "cleanup-status.json").read_text())
+                ),
+            ),
+            (
+                "reversed_quiescence_inventory_timestamps",
+                lambda r: (lambda d: (d.update(final_inventory_captured_at_ns=d["final_quiescence_verified_at_ns"] - 1), (r / "cleanup-status.json").write_text(json.dumps(d))))(
+                    json.loads((r / "cleanup-status.json").read_text())
+                ),
+            ),
+            (
+                "contradictory_cleanup_quiescence",
+                lambda r: (lambda d: (d.update(final_quiescence_verified=False), (r / "cleanup-status.json").write_text(json.dumps(d))))(
+                    json.loads((r / "cleanup-status.json").read_text())
+                ),
+            ),
+            (
+                "contradictory_cleanup_final_count",
+                lambda r: (lambda d: (d.update(final_inventory_owned_containers_count=1), (r / "cleanup-status.json").write_text(json.dumps(d))))(
+                    json.loads((r / "cleanup-status.json").read_text())
+                ),
+            ),
+            (
+                "foreign_img_prov_run_id",
+                lambda r: (lambda d: (d.update(run_id="q99999999"), (r / "image-provenance.json").write_text(json.dumps(d))))(
+                    json.loads((r / "image-provenance.json").read_text())
+                ),
+            ),
+            (
+                "foreign_observer_run_id",
+                lambda r: (lambda d: (d.update(run_id="q99999999"), (r / "observer-status.json").write_text(json.dumps(d))))(
+                    json.loads((r / "observer-status.json").read_text())
+                ),
+            ),
+            (
+                "foreign_cleanup_run_id",
+                lambda r: (lambda d: (d.update(run_id="q99999999"), (r / "cleanup-status.json").write_text(json.dumps(d))))(
+                    json.loads((r / "cleanup-status.json").read_text())
+                ),
+            ),
+            (
+                "foreign_owned_containers_instance",
+                lambda r: (r / "owned-containers.txt").write_text(
+                    (r / "owned-containers.txt").read_text() + f"{CID_UNREL_PLAIN} foreign-inst other\n"
+                ),
+            ),
+        ]
+        for label, mutate in cases:
+            res = self._manifest_rc(mutate)
+            self.assertNotEqual(res.returncode, 0, f"manifest must reject {label}: {res.stdout}")
 
 
 if __name__ == "__main__":

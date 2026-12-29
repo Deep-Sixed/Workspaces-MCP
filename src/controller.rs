@@ -657,6 +657,7 @@ impl Controller {
         };
         slot.start_at = None;
         drop(state);
+        let _ = crate::podman::reap_management_children();
         let removed = dirty.worker.cleanup_retry(&self.config);
         let mut state = self.state.lock().unwrap();
         self.changed.notify_all();
@@ -971,6 +972,7 @@ impl Controller {
                 )
             });
             if !busy || Instant::now() >= deadline {
+                let _ = crate::podman::reap_management_children();
                 return state.workers == 0;
             }
             state = self
@@ -1817,16 +1819,18 @@ sys.exit(2)
         }
         assert!(!creator_exited_flag.exists());
 
-        // Retry clean() while inventory is empty for alpha/unconf-test and creator is still alive:
+        // Retry clean() repeatedly while inventory is empty for alpha/unconf-test and creator is still alive:
         // clean() MUST refuse to release capacity and MUST NOT touch Podman inventory.
         let ps_before = fs::read_to_string(&ps_calls_path).unwrap();
-        let st = controller.state.lock().unwrap();
-        let (st, cleaned_early) = controller.clean(st, alpha_index);
-        assert!(!cleaned_early);
-        assert_eq!(st.workers, 1);
-        assert!(matches!(st.slots[&alpha_index].phase, Phase::Dirty(_)));
-        drop(st);
-        assert_eq!(fs::read_to_string(&ps_calls_path).unwrap(), ps_before);
+        for _attempt in 0..2 {
+            let st = controller.state.lock().unwrap();
+            let (st, cleaned_early) = controller.clean(st, alpha_index);
+            assert!(!cleaned_early);
+            assert_eq!(st.workers, 1);
+            assert!(matches!(st.slots[&alpha_index].phase, Phase::Dirty(_)));
+            drop(st);
+            assert_eq!(fs::read_to_string(&ps_calls_path).unwrap(), ps_before);
+        }
 
         // Beta remains blocked because max_workers=1 capacity is still held.
         let beta_res = controller.acquire(

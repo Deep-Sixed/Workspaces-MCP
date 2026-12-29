@@ -71,13 +71,19 @@ def cpu_seconds(pid):
 
 
 def sample(pid, settle, seconds):
+    settle_started_ns = time.time_ns()
+    settle_began = time.monotonic()
     time.sleep(settle)
+    settle_elapsed = time.monotonic() - settle_began
+    settle_finished_ns = time.time_ns()
     total_began, idle_began = host_cpu()
     window_started_ns = time.time_ns()
     began, cpu_began = time.monotonic(), cpu_seconds(pid)
     samples = []
+    sample_timestamps_ns = []
     for n in range(1, seconds + 1):
         time.sleep(max(0, began + n - time.monotonic()))
+        sample_timestamps_ns.append(time.time_ns())
         samples.append(rss(pid))
     elapsed = time.monotonic() - began
     cpu_delta = cpu_seconds(pid) - cpu_began
@@ -89,8 +95,12 @@ def sample(pid, settle, seconds):
     percent = (100 * cpu_delta / elapsed) if elapsed > 0 else 0.0
     busy = 100 * (1 - idle_delta / max(total_delta, 1))
     return {
+        "settle_started_ns": settle_started_ns,
+        "settle_finished_ns": settle_finished_ns,
+        "settle_elapsed_seconds": round(settle_elapsed, 4),
         "window_started_ns": window_started_ns,
         "window_finished_ns": window_finished_ns,
+        "sample_timestamps_ns": sample_timestamps_ns,
         "sample_count": len(samples),
         "elapsed_seconds": round(elapsed, 4),
         "cpu_delta_seconds": round(cpu_delta, 6),
@@ -305,36 +315,246 @@ def _remove_scratch(root):
         return False
 
 
+def _verify_scratch_rec(root):
+    key = os.path.abspath(str(root))
+    rec = _SCRATCH_REGISTRY.get(key)
+    if rec is None or rec["removed"]:
+        raise OSError(errno.ESTALE, f"scratch directory not active: {key}")
+    parent_fd = rec["parent_fd"]
+    dir_fd = rec["dir_fd"]
+    if parent_fd is None or dir_fd is None:
+        raise OSError(errno.ESTALE, f"scratch directory handles closed: {key}")
+    my_uid = os.getuid()
+    if os.readlink(f"/proc/self/fd/{parent_fd}") != rec["parent_path"]:
+        raise OSError(errno.ESTALE, "scratch parent directory moved or replaced")
+    if os.readlink(f"/proc/self/fd/{dir_fd}") != rec["canonical_path"]:
+        raise OSError(errno.ESTALE, "scratch directory moved or replaced")
+    pst = os.fstat(parent_fd)
+    dst = os.fstat(dir_fd)
+    if pst.st_dev != rec["parent_dev"] or pst.st_ino != rec["parent_ino"]:
+        raise OSError(errno.ESTALE, "scratch parent device/inode mismatch")
+    if dst.st_dev != rec["dev"] or dst.st_ino != rec["ino"] or dst.st_uid != my_uid:
+        raise OSError(errno.ESTALE, "scratch directory device/inode/owner mismatch")
+    lst = os.lstat(rec["leaf"], dir_fd=parent_fd)
+    if not stat.S_ISDIR(lst.st_mode) or lst.st_dev != rec["dev"] or lst.st_ino != rec["ino"]:
+        raise OSError(errno.ESTALE, "scratch directory leaf replaced")
+    return rec
+
+
+def _split_scratch_rel(rel_path):
+    raw = str(rel_path)
+    if not raw or raw.startswith("/") or "\x00" in raw:
+        raise OSError(errno.EINVAL, f"invalid scratch relative path: {raw!r}")
+    parts = raw.split("/")
+    if any(p in ("", ".", "..") for p in parts):
+        raise OSError(errno.EINVAL, f"invalid scratch relative path component: {raw!r}")
+    return parts[:-1], parts[-1]
+
+
+def _open_scratch_dir(rec, parts, create=False, mode=0o700):
+    cur_fd = os.dup(rec["dir_fd"])
+    cur_path = rec["canonical_path"]
+    try:
+        for part in parts:
+            if create:
+                try:
+                    os.mkdir(part, mode, dir_fd=cur_fd)
+                except FileExistsError:
+                    pass
+            next_fd = os.open(part, _DIR_OPEN_FLAGS, dir_fd=cur_fd)
+            os.close(cur_fd)
+            cur_fd = next_fd
+            cur_path = os.path.join(cur_path, part)
+            if os.readlink(f"/proc/self/fd/{cur_fd}") != cur_path:
+                raise OSError(errno.ESTALE, f"scratch subdirectory moved: {cur_path}")
+            st = os.fstat(cur_fd)
+            if st.st_uid != os.getuid():
+                raise OSError(errno.EPERM, f"scratch subdirectory owner mismatch: {cur_path}")
+        return cur_fd, cur_path
+    except Exception:
+        os.close(cur_fd)
+        raise
+
+
+def _scratch_mkdir(root, rel_path, mode=0o700):
+    rec = _verify_scratch_rec(root)
+    parent_parts, leaf = _split_scratch_rel(rel_path)
+    fd, _ = _open_scratch_dir(rec, [*parent_parts, leaf], create=True, mode=mode)
+    os.close(fd)
+
+
+def _scratch_write_text(root, rel_path, text, mode=0o600):
+    rec = _verify_scratch_rec(root)
+    parent_parts, leaf = _split_scratch_rel(rel_path)
+    pfd, ppath = _open_scratch_dir(rec, parent_parts, create=False)
+    tmp_name = f".{leaf}.tmp.{os.getpid()}.{time.time_ns()}"
+    tmp_fd = None
+    try:
+        try:
+            existing = os.lstat(leaf, dir_fd=pfd)
+        except FileNotFoundError:
+            existing = None
+        if existing is not None and not stat.S_ISREG(existing.st_mode):
+            raise OSError(errno.ELOOP, f"refusing to replace non-regular scratch entry: {rel_path}")
+        _verify_scratch_rec(root)
+        if os.readlink(f"/proc/self/fd/{pfd}") != ppath:
+            raise OSError(errno.ESTALE, f"scratch parent moved before write: {rel_path}")
+        tmp_fd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0), mode, dir_fd=pfd)
+        with os.fdopen(tmp_fd, "w", encoding="utf-8") as fh:
+            tmp_fd = None
+            fh.write(text)
+            fh.flush()
+            os.fchmod(fh.fileno(), mode)
+            os.fsync(fh.fileno())
+        _verify_scratch_rec(root)
+        if os.readlink(f"/proc/self/fd/{pfd}") != ppath:
+            raise OSError(errno.ESTALE, f"scratch parent moved before replace: {rel_path}")
+        os.replace(tmp_name, leaf, src_dir_fd=pfd, dst_dir_fd=pfd)
+    except Exception:
+        if tmp_fd is not None:
+            os.close(tmp_fd)
+        try:
+            os.unlink(tmp_name, dir_fd=pfd)
+        except OSError:
+            pass
+        raise
+    finally:
+        os.close(pfd)
+
+
+def _scratch_touch(root, rel_path, mode=0o600):
+    rec = _verify_scratch_rec(root)
+    parent_parts, leaf = _split_scratch_rel(rel_path)
+    pfd, ppath = _open_scratch_dir(rec, parent_parts, create=False)
+    fd = None
+    try:
+        _verify_scratch_rec(root)
+        if os.readlink(f"/proc/self/fd/{pfd}") != ppath:
+            raise OSError(errno.ESTALE, f"scratch parent moved before touch: {rel_path}")
+        fd = os.open(leaf, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0), mode, dir_fd=pfd)
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(errno.ELOOP, f"scratch touch target is not regular: {rel_path}")
+        os.fchmod(fd, mode)
+    finally:
+        if fd is not None:
+            os.close(fd)
+        os.close(pfd)
+
+
+def _scratch_unlink(root, rel_path, missing_ok=False):
+    rec = _verify_scratch_rec(root)
+    parent_parts, leaf = _split_scratch_rel(rel_path)
+    pfd, ppath = _open_scratch_dir(rec, parent_parts, create=False)
+    try:
+        _verify_scratch_rec(root)
+        if os.readlink(f"/proc/self/fd/{pfd}") != ppath:
+            raise OSError(errno.ESTALE, f"scratch parent moved before unlink: {rel_path}")
+        try:
+            st = os.lstat(leaf, dir_fd=pfd)
+        except FileNotFoundError:
+            if missing_ok:
+                return
+            raise
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(errno.ELOOP, f"refusing to unlink non-regular scratch entry: {rel_path}")
+        os.unlink(leaf, dir_fd=pfd)
+    finally:
+        os.close(pfd)
+
+
+def _scratch_read_text(root, rel_path):
+    rec = _verify_scratch_rec(root)
+    parent_parts, leaf = _split_scratch_rel(rel_path)
+    pfd, ppath = _open_scratch_dir(rec, parent_parts, create=False)
+    fd = None
+    try:
+        _verify_scratch_rec(root)
+        if os.readlink(f"/proc/self/fd/{pfd}") != ppath:
+            raise OSError(errno.ESTALE, f"scratch parent moved before read: {rel_path}")
+        fd = os.open(leaf, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0), dir_fd=pfd)
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(errno.ELOOP, f"scratch read target is not regular: {rel_path}")
+        with os.fdopen(fd, "r", encoding="utf-8") as fh:
+            fd = None
+            return fh.read()
+    finally:
+        if fd is not None:
+            os.close(fd)
+        os.close(pfd)
+
+
+def _scratch_exists(root, rel_path):
+    rec = _verify_scratch_rec(root)
+    parent_parts, leaf = _split_scratch_rel(rel_path)
+    try:
+        pfd, _ = _open_scratch_dir(rec, parent_parts, create=False)
+    except FileNotFoundError:
+        return False
+    try:
+        os.lstat(leaf, dir_fd=pfd)
+        return True
+    except FileNotFoundError:
+        return False
+    finally:
+        os.close(pfd)
+
+
+def _scratch_open_write(root, rel_path, append=False, mode=0o600):
+    rec = _verify_scratch_rec(root)
+    parent_parts, leaf = _split_scratch_rel(rel_path)
+    pfd, ppath = _open_scratch_dir(rec, parent_parts, create=False)
+    fd = None
+    try:
+        _verify_scratch_rec(root)
+        if os.readlink(f"/proc/self/fd/{pfd}") != ppath:
+            raise OSError(errno.ESTALE, f"scratch parent moved before open: {rel_path}")
+        flags = os.O_WRONLY | os.O_CREAT | (os.O_APPEND if append else os.O_TRUNC) | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+        fd = os.open(leaf, flags, mode, dir_fd=pfd)
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(errno.ELOOP, f"scratch log target is not regular: {rel_path}")
+        os.fchmod(fd, mode)
+        fh = os.fdopen(fd, "a" if append else "w", encoding="utf-8")
+        fd = None
+        return fh
+    finally:
+        if fd is not None:
+            os.close(fd)
+        os.close(pfd)
+
+
 class FakeGoogle:
     """The fake_google example, with one made-up login per workspace."""
 
     def __init__(self, binary, root, workspaces):
+        self.scratch_root = root
         self.root = root / "google"
-        self.root.mkdir()
+        _scratch_mkdir(root, "google", mode=0o700)
         for ws in workspaces:
             login = {
                 "type": "authorized_user", "client_id": "test-client",
                 "client_secret": "test-secret", "refresh_token": f"refresh-{ws}",
             }
-            path = self.root / f"{ws}.json"
-            path.write_text(json.dumps(login))
-            path.chmod(0o600)
+            _scratch_write_text(root, f"google/{ws}.json", json.dumps(login), mode=0o600)
         self.process = subprocess.Popen([binary, str(self.root)], stderr=subprocess.DEVNULL)
         deadline = time.monotonic() + 10
-        while not (self.root / "port").exists():
+        while not _scratch_exists(root, "google/port"):
             if self.process.poll() is not None or time.monotonic() > deadline:
                 self.process.kill()
                 sys.exit("the fake Google did not start")
             time.sleep(0.05)
-        port = (self.root / "port").read_text()
+        port = _scratch_read_text(root, "google/port")
         self.settings = f"[google]\ntest_server = '127.0.0.1:{port}'\ntest_ca = '{self.root}/ca.pem'\n"
 
     def provider(self, ws):
         return f"provider = 'google'\ncredentials = '{self.root}/{ws}.json'\n"
 
     def data_requests(self):
-        path = self.root / "requests"
-        return sum(" www.googleapis.com/" in r for r in path.read_text().splitlines()) if path.exists() else 0
+        if not _scratch_exists(self.scratch_root, "google/requests"):
+            return 0
+        return sum(" www.googleapis.com/" in r for r in _scratch_read_text(self.scratch_root, "google/requests").splitlines())
 
     def stop(self):
         if self.process.poll() is None:
@@ -353,16 +573,14 @@ class Echo:
         self.count = 0
         self.listener = socket.create_server(("127.0.0.1", 0))
         threading.Thread(target=self.accept, daemon=True).start()
-        (root / "ca.pem").write_text("unused by the synthetic worker")
+        _scratch_write_text(root, "ca.pem", "unused by the synthetic worker", mode=0o600)
         for ws in workspaces:
             login = {
                 "type": "native_extension", "generation": "idle",
                 "scopes": ["https://www.googleapis.com/auth/calendar.readonly"],
                 "files": {"key": "a2V5", "token": "dG9rZW4="},
             }
-            path = root / f"{ws}.json"
-            path.write_text(json.dumps(login))
-            path.chmod(0o600)
+            _scratch_write_text(root, f"{ws}.json", json.dumps(login), mode=0o600)
         port = self.listener.getsockname()[1]
         self.settings = f"[google]\ntest_server = '127.0.0.1:{port}'\ntest_ca = '{root}/ca.pem'\n"
 
@@ -514,15 +732,14 @@ def main():
                 f"[[workspace]]\nid = '{ws}'\nenabled = true\nadapter = 'mock'\nadapter_version = '1'\n"
                 f"image = '{a.image}'\n{provider}operations = ['calendar.events.list']\n"
             )
-        config.write_text(text)
-        config.chmod(0o600)
+        _scratch_write_text(root, "workspaces.toml", text, mode=0o600)
 
-        log = open(root / "log", "w")
+        log = _scratch_open_write(root, "log", append=False, mode=0o600)
         controller = subprocess.Popen([a.binary, "serve", "--config", str(config)], stderr=log)
         deadline = time.monotonic() + 30
-        while "ready" not in (root / "log").read_text():
+        while "ready" not in _scratch_read_text(root, "log"):
             if controller.poll() is not None or time.monotonic() > deadline:
-                sys.exit("controller did not start:\n" + (root / "log").read_text())
+                sys.exit("controller did not start:\n" + _scratch_read_text(root, "log"))
             time.sleep(0.05)
 
         size = os.path.getsize(a.binary)
@@ -558,7 +775,7 @@ def main():
         report["discovery_started_ns"] = discovery_started_ns
         report["discovery_finished_ns"] = discovery_finished_ns
         report["discovery_finished_utc"] = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
-        report["workers_started_during_discovery"] = (root / "log").read_text().count(" started (")
+        report["workers_started_during_discovery"] = _scratch_read_text(root, "log").count(" started (")
         report["workers_after_discovery"] = workers()
         first_call = []
         calls = [("calendar_list_events", {}, {"status": 200})]
@@ -582,7 +799,7 @@ def main():
                     sys.exit("workers did not retire")
                 time.sleep(0.02)
             cycles_completed += 1
-        log_text = (root / "log").read_text()
+        log_text = _scratch_read_text(root, "log")
         start_ms = [int(m) for m in _re.findall(r" started \((\d+) ms\)", log_text)]
         started = len(start_ms)
         by_ws = {"alpha": 0, "beta": 0}
