@@ -972,8 +972,12 @@ impl Controller {
                 )
             });
             if !busy || Instant::now() >= deadline {
-                let _ = crate::podman::reap_management_children();
-                return state.workers == 0;
+                let workers_stopped = state.workers == 0;
+                drop(state);
+                return drain_management_children(
+                    deadline,
+                    crate::podman::management_children_stopped,
+                ) && workers_stopped;
             }
             state = self
                 .changed
@@ -982,6 +986,16 @@ impl Controller {
                 .0;
         }
     }
+}
+
+fn drain_management_children(deadline: Instant, mut stopped: impl FnMut() -> bool) -> bool {
+    while Instant::now() < deadline {
+        if stopped() {
+            return Instant::now() < deadline;
+        }
+        std::thread::sleep(remaining(deadline).min(Duration::from_millis(50)));
+    }
+    false
 }
 
 fn pause(failures: u32) -> Duration {
@@ -1001,6 +1015,21 @@ mod tests {
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
     use std::sync::mpsc::channel;
+
+    #[test]
+    fn shutdown_rejects_management_survivors_at_deadline() {
+        assert!(!drain_management_children(Instant::now(), || panic!(
+            "expired deadline"
+        )));
+        assert!(!drain_management_children(
+            Instant::now() + Duration::from_millis(10),
+            || false
+        ));
+        assert!(drain_management_children(
+            Instant::now() + Duration::from_secs(1),
+            || true
+        ));
+    }
 
     /// An earlier reload that read disk before a newer mutation must not
     /// overwrite the controller's state after the newer reload completes.

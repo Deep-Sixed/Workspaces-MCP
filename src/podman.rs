@@ -17,6 +17,14 @@ const MAX_OUTPUT: u64 = 256 * 1024;
 
 static SURVIVING_MANAGEMENT_CHILDREN: Mutex<Vec<Child>> = Mutex::new(Vec::new());
 
+/// Shutdown only observes the supervisor. Contention means cleanup
+/// is not confirmed yet, so never wait for the queue lock here.
+pub(crate) fn management_children_stopped() -> bool {
+    SURVIVING_MANAGEMENT_CHILDREN
+        .try_lock()
+        .is_ok_and(|children| children.is_empty())
+}
+
 /// Signal and reap any management-command child processes retained after
 /// surviving their initial termination deadline. Returns the count still alive.
 pub(crate) fn reap_management_children() -> usize {
@@ -25,7 +33,7 @@ pub(crate) fn reap_management_children() -> usize {
         .unwrap_or_else(|e| e.into_inner());
     children.retain_mut(|child| {
         let _ = child.kill();
-        !matches!(child.try_wait(), Ok(Some(_)) | Err(_))
+        !matches!(child.try_wait(), Ok(Some(_)))
     });
     children.len()
 }
@@ -34,11 +42,31 @@ fn retain_surviving_management_child(child: Child) {
     let mut children = SURVIVING_MANAGEMENT_CHILDREN
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    children.retain_mut(|existing| {
-        let _ = existing.kill();
-        !matches!(existing.try_wait(), Ok(Some(_)) | Err(_))
-    });
     children.push(child);
+    drop(children);
+    // One process-wide supervisor, started only on the first timeout.
+    // Sleep indefinitely with an empty queue. The mutex protects the
+    // predicate across notification, including the first startup.
+    static START: std::sync::Once = std::sync::Once::new();
+    static READY: std::sync::Condvar = std::sync::Condvar::new();
+    START.call_once(|| {
+        std::thread::spawn(|| {
+            loop {
+                let children = SURVIVING_MANAGEMENT_CHILDREN
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                drop(
+                    READY
+                        .wait_while(children, |queue| queue.is_empty())
+                        .unwrap_or_else(|e| e.into_inner()),
+                );
+                if reap_management_children() != 0 {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            }
+        });
+    });
+    READY.notify_one();
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -648,17 +676,14 @@ sys.exit(2)
             matches!(res, Err(ref msg) if msg.contains("retained under supervision")),
             "unexpected result: {res:?}"
         );
-        assert!(
-            supervised_management_child_pids().contains(&pid),
-            "surviving management child pid {pid} must remain supervised"
-        );
         let deadline = Instant::now() + Duration::from_secs(2);
         while supervised_management_child_pids().contains(&pid) && Instant::now() < deadline {
-            let _ = reap_management_children();
+            // Observe only. No further management commands drive cleanup.
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(
-            !supervised_management_child_pids().contains(&pid),
+            !supervised_management_child_pids().contains(&pid)
+                && !std::path::Path::new(&format!("/proc/{pid}")).exists(),
             "surviving management child pid {pid} was not reaped"
         );
     }
