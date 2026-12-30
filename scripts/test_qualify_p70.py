@@ -23,6 +23,7 @@ Covers Review #1-#4 findings plus Residual P1-07:
 import ast
 import hashlib
 import json
+import math
 import os
 import pathlib
 import re
@@ -760,6 +761,9 @@ class CleanupSafetyTests(unittest.TestCase):
             old_stab = os.environ.get("WSMCP_CLEANUP_STABILITY_SEC")
             os.environ["MOCK_PODMAN_STATE"] = str(state)
             os.environ["WSMCP_CLEANUP_STABILITY_SEC"] = "0.05"
+            # Deterministic: supply our own live same-UID non-ancestor candidate so the
+            # fail-closed sweep has something to classify even in an isolated PID namespace.
+            candidate = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
             qv._read_proc_environ_token_strict = lambda _pid, _tok: ("unreadable", None)
             try:
                 rc = qv.cmd_cleanup(
@@ -768,6 +772,8 @@ class CleanupSafetyTests(unittest.TestCase):
                 )
             finally:
                 qv._read_proc_environ_token_strict = orig_env
+                candidate.kill()
+                candidate.wait(timeout=5)
                 if old_state is None:
                     os.environ.pop("MOCK_PODMAN_STATE", None)
                 else:
@@ -3976,6 +3982,134 @@ class TestS6EvidenceIntegrity(unittest.TestCase):
             res = self._manifest_rc(mutate)
             self.assertNotEqual(res.returncode, 0, f"manifest must reject {label}: {res.stdout}")
 
+
+
+class TestS3RemediationDeadlineAndRegistry(unittest.TestCase):
+    """S3 remediation: floored absolute-deadline observer limits and exact confirmed-gone registry pruning."""
+
+    def _setup(self, base):
+        return TestS3ObserverAndGateShutdown._setup_ev_and_podman(self, base)
+
+    def _cleanup(self, ev, state, mock_podman, tok):
+        env = {k: v for k, v in os.environ.items() if k != "WSMCP_CLEANUP_DEADLINE_MONO"}
+        env.update({"MOCK_PODMAN_STATE": str(state), "WSMCP_CLEANUP_STABILITY_SEC": "0.05",
+                    "WSMCP_CLEANUP_DEADLINE_SEC": "8"})
+        res = run_validator("cleanup", str(ev), str(mock_podman), str(REPO), "", "q12345678", tok,
+                            str(os.getpid()), str(ev / "events-pid.txt"), env=env)
+        text = (ev / "cleanup-status.json").read_text()
+        self.assertNotIn(tok, text)
+        return res, json.loads(text)
+
+    def test_s3_observer_stop_limits_never_exceed_remaining_budget(self):
+        for rem in (-1.0, 0.0, 0.001, 0.02, 0.021, 0.022, 0.05, 0.051, 0.0516, 0.0999, 0.25, 1.0, 2.3456, 15.0, 60.0):
+            tl, ka = qv.compute_observer_stop_limits(rem)
+            self.assertIsInstance(tl, int)
+            self.assertIsInstance(ka, int)
+            if tl == 0:
+                self.assertEqual(ka, 0, rem)
+                continue
+            self.assertGreaterEqual(ka, 1, rem)
+            self.assertLessEqual(tl + ka + 20, math.floor(rem * 1000), rem)
+            self.assertLessEqual(tl + ka, 15000, rem)
+        self.assertEqual(qv.compute_observer_stop_limits(float("nan")), (0, 0))
+        self.assertEqual(qv.compute_observer_stop_limits(float("inf")), (0, 0))
+
+    def test_s3_observer_stop_limits_cli_floors_against_absolute_deadline(self):
+        for rem in (0.051, 0.0516, 0.3, 2.3456):
+            deadline = time.monotonic() + rem
+            res = run_validator("observer-stop-limits", f"{deadline:.6f}")
+            self.assertEqual(res.returncode, 0, res.stderr)
+            tl_s, ka_s = res.stdout.split()
+            total = float(tl_s) + float(ka_s)
+            self.assertLessEqual(total, rem, (rem, res.stdout))
+        res = run_validator("observer-stop-limits", f"{time.monotonic() - 1:.6f}")
+        self.assertEqual(res.stdout.split(), ["0", "0"])
+        res = run_validator("bounded-seconds", f"{time.monotonic() + 0.0519:.6f}", "2.0")
+        self.assertLessEqual(float(res.stdout), 0.0519)
+
+    def test_s3_shell_observer_shutdown_has_no_floor_or_fixed_kill_after_overrun(self):
+        body = (REPO / "scripts" / "qualify_p70.sh").read_text()
+        fn = body[body.index("stop_observer_bounded() {"):body.index("cleanup_trap() {")]
+        self.assertNotIn("max(0.05", fn)
+        self.assertNotIn("max(0.2", fn)
+        self.assertNotIn("--kill-after=2", fn)
+        self.assertIn("observer-stop-limits", fn)
+        self.assertIn("bounded-seconds", fn)
+
+    def test_s3_retry_prunes_exact_confirmed_gone_registry_entry(self):
+        with tempfile.TemporaryDirectory(prefix="wsmcp-s3-gone-") as td:
+            base = pathlib.Path(td)
+            ev, state, mock_podman = self._setup(base)
+            tok = "tok-gone-s3"
+            child = subprocess.Popen([sys.executable, "-c", "pass"], env={**os.environ, "WSMCP_QUAL_RUN_TOKEN": tok})
+            add = run_validator("active-proc-add", str(ev / "active-procs.jsonl"), str(child.pid), "gate")
+            self.assertEqual(add.returncode, 0, add.stderr)
+            child.wait(timeout=5)  # exited and reaped: exact entry is confirmed gone
+            other = {"pid": 2 ** 22 + 7, "starttime": "1", "role": "unrelated-keep"}
+            rows0, _ = qv.load_jsonl_strict(ev / "active-procs.jsonl")
+            with open(ev / "active-procs.jsonl", "a") as fh:
+                fh.write(json.dumps(other) + "\n")
+            _res, doc = self._cleanup(ev, state, mock_podman, tok)
+            rows, err = qv.load_jsonl_strict(ev / "active-procs.jsonl")
+            self.assertIsNone(err)
+            self.assertFalse(any(r.get("pid") == child.pid for r in rows), rows)
+            # Nonexistent PID entry is also confirmed gone and pruned exactly; nothing else touched.
+            self.assertEqual(rows, [])
+            self.assertEqual(doc["pruned_confirmed_gone_registry_entries_count"], len(rows0) + 1)
+
+    def test_s3_retry_retains_ambiguous_recycled_registry_entry(self):
+        with tempfile.TemporaryDirectory(prefix="wsmcp-s3-ambig-") as td:
+            base = pathlib.Path(td)
+            ev, state, mock_podman = self._setup(base)
+            tok = "tok-ambig-s3"
+            live = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+            try:
+                rec = {"pid": live.pid, "starttime": "1", "role": "gate"}  # starttime mismatch => recycled
+                (ev / "active-procs.jsonl").write_text(json.dumps(rec) + "\n")
+                _res, doc = self._cleanup(ev, state, mock_podman, tok)
+                self.assertGreaterEqual(doc["stale_or_recycled_pids_skipped"], 1)
+                rows, err = qv.load_jsonl_strict(ev / "active-procs.jsonl")
+                self.assertIsNone(err)
+                self.assertEqual(rows, [rec])
+                self.assertEqual(doc["retained_ambiguous_registry_entries_count"], 1)
+                self.assertEqual(doc["pruned_confirmed_gone_registry_entries_count"], 0)
+                self.assertIsNone(live.poll())  # never signalled an unverified process
+            finally:
+                live.kill()
+                live.wait(timeout=5)
+
+    def test_s3_sweep_fails_closed_on_own_unreadable_candidate_with_safe_diagnostics(self):
+        with tempfile.TemporaryDirectory(prefix="wsmcp-s3-unread-") as td:
+            base = pathlib.Path(td)
+            ev, state, mock_podman = self._setup(base)
+            tok = "tok-unread-s3"
+            code = ("import ctypes, sys, time; ctypes.CDLL(None).prctl(4, 0, 0, 0, 0); "
+                    "sys.stdout.write('r\\n'); sys.stdout.flush(); time.sleep(30)")
+            cand = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE,
+                                    env={**os.environ, "SECRET_PROBE": "do-not-log-" + tok})
+            try:
+                self.assertEqual(cand.stdout.readline().strip(), b"r")
+                try:
+                    pathlib.Path(f"/proc/{cand.pid}/environ").read_bytes()
+                    self.skipTest("non-dumpable candidate environ still readable in this context")
+                except PermissionError:
+                    pass
+                res, doc = self._cleanup(ev, state, mock_podman, tok)
+                self.assertNotEqual(res.returncode, 0)
+                self.assertEqual(doc["status"], "FAIL")
+                self.assertGreaterEqual(doc["unreadable_proc_metadata_count"], 1)
+                mine = [d for d in doc["unreadable_proc_metadata_details"] if d.get("pid") == cand.pid]
+                self.assertTrue(mine, doc["unreadable_proc_metadata_details"])
+                self.assertEqual(mine[0]["field"], "environ")
+                self.assertEqual(mine[0]["errno"], "EACCES")
+                for d in doc["unreadable_proc_metadata_details"]:
+                    self.assertLessEqual(set(d), {"stage", "pid", "comm", "field", "errno"})
+                self.assertNotIn("do-not-log", (ev / "cleanup-status.json").read_text())
+                self.assertIsNone(cand.poll())
+            finally:
+                cand.kill()
+                cand.wait(timeout=5)
+                cand.stdout.close()
 
 if __name__ == "__main__":
     unittest.main()

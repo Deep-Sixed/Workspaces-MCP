@@ -244,16 +244,13 @@ stop_observer_bounded() {
   local poll_limit="2.0"
   if [ -n "${WSMCP_CLEANUP_DEADLINE_MONO:-}" ]; then
     local limits
-    limits="$(python3 -c 'import os, time
-rem = float(os.environ["WSMCP_CLEANUP_DEADLINE_MONO"]) - time.monotonic()
-if rem <= 0.05:
-    print("0 0")
-else:
-    budget = min(15.0, rem)
-    ka = min(1.0, budget * 0.25)
-    tl = max(0.05, budget - ka)
-    print(f"{tl:.3f} {ka:.3f}")
-' 2>/dev/null || echo "0 0")"
+    # Absolute monotonic deadline; limits are floored to ms with no minimum floor so that
+    # term_limit + kill_after (+ launch margin) never exceeds the remaining shared budget.
+    limits="$(python3 "$VALIDATOR_BIN" observer-stop-limits "$WSMCP_CLEANUP_DEADLINE_MONO" 2>/dev/null || echo "0 0")"
+    case "$limits" in
+      *" "*) ;;
+      *) limits="0 0" ;;
+    esac
     term_limit="${limits%% *}"
     kill_after="${limits#* }"
   fi
@@ -269,7 +266,7 @@ else:
   fi
   if [ -n "$EVENTS_PID" ] && [ "$confirmed" = "true" ]; then
     if [ -n "${WSMCP_CLEANUP_DEADLINE_MONO:-}" ]; then
-      poll_limit="$(python3 -c 'import os, time; rem = float(os.environ["WSMCP_CLEANUP_DEADLINE_MONO"]) - time.monotonic(); print(f"{max(0.0, min(2.0, rem)):.3f}")' 2>/dev/null || echo "0")"
+      poll_limit="$(python3 "$VALIDATOR_BIN" bounded-seconds "$WSMCP_CLEANUP_DEADLINE_MONO" 2.0 2>/dev/null || echo "0")"
     fi
     # Never issue an unbounded wait on a live process; poll /proc until gone or zombie first.
     if python3 - "$EVENTS_PID" "$poll_limit" <<'PY'

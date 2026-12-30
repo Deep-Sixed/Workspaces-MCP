@@ -1121,6 +1121,79 @@ def _read_proc_environ_token_strict(pid, token_bytes):
     return "ok", (target in raw.split(b"\0"))
 
 
+def compute_observer_stop_limits(remaining_sec, launch_margin_sec=0.02, cap_sec=15.0):
+    """Return (term_limit, kill_after) in whole milliseconds, floored, with
+    term_limit + kill_after + launch_margin_sec <= remaining_sec. (0, 0) means no budget."""
+    try:
+        rem_f = float(remaining_sec)
+    except (TypeError, ValueError):
+        return 0, 0
+    if not math.isfinite(rem_f):
+        return 0, 0
+    rem_ms = math.floor(rem_f * 1000.0)
+    budget_ms = min(int(cap_sec * 1000), rem_ms - int(math.ceil(launch_margin_sec * 1000)))
+    if budget_ms < 2:
+        return 0, 0
+    ka_ms = min(1000, budget_ms // 4)
+    if ka_ms < 1:
+        ka_ms = 1
+    tl_ms = budget_ms - ka_ms
+    if tl_ms < 1:
+        return 0, 0
+    return tl_ms, ka_ms
+
+
+def cmd_observer_stop_limits(deadline_mono_str):
+    try:
+        deadline = float(deadline_mono_str)
+    except (TypeError, ValueError):
+        print("0 0")
+        return 1
+    if not math.isfinite(deadline):
+        print("0 0")
+        return 1
+    tl_ms, ka_ms = compute_observer_stop_limits(deadline - time.monotonic())
+    if tl_ms == 0:
+        print("0 0")
+    else:
+        print(f"{tl_ms // 1000}.{tl_ms % 1000:03d} {ka_ms // 1000}.{ka_ms % 1000:03d}")
+    return 0
+
+
+def cmd_bounded_seconds(deadline_mono_str, cap_str):
+    """Floor min(cap, deadline - now) to milliseconds; never rounds up past the deadline."""
+    try:
+        deadline = float(deadline_mono_str)
+        cap = float(cap_str)
+        if not (math.isfinite(deadline) and math.isfinite(cap)):
+            raise ValueError
+    except (TypeError, ValueError):
+        print("0.000")
+        return 1
+    ms = max(0, math.floor(min(cap, deadline - time.monotonic()) * 1000.0))
+    print(f"{ms // 1000}.{ms % 1000:03d}")
+    return 0
+
+
+def _unreadable_reason(pid):
+    """Diagnostic only: name the /proc field that is unreadable and its errno. Never returns contents."""
+    for field in ("status", "stat", "environ"):
+        try:
+            with open(f"/proc/{pid}/{field}", "rb") as fh:
+                fh.read(1)
+        except OSError as exc:
+            return field, (errno.errorcode.get(exc.errno, str(exc.errno)) if exc.errno else "EUNKNOWN")
+    return "pidfd", "EUNKNOWN"
+
+
+def _proc_comm_safe(pid):
+    try:
+        comm = pathlib.Path(f"/proc/{pid}/comm").read_text(errors="replace").strip()
+    except OSError:
+        return ""
+    return "".join(ch for ch in comm[:16] if ch.isprintable())
+
+
 def _pidfd_check_target(pid, expected_start, my_uid, token_bytes, skip_pids):
     """Open a pidfd bound to a verified run-token-bearing process; never matches cmdline substrings."""
     if not is_valid_int(pid, 2) or pid in skip_pids:
@@ -2543,6 +2616,10 @@ def cmd_cleanup(evidence_dir, real_podman, repo_root, worktree, run_id, run_toke
     stale_or_recycled_pids = 0
     unresolved_observer_records = 0
     unreadable_proc_metadata = 0
+    unreadable_details = []  # bounded diagnostics: stage, pid, comm, field, errno (no env/token data)
+    confirmed_gone_registry_keys = set()
+    retained_ambiguous_registry_entries = 0
+    pruned_confirmed_gone_registry_entries = 0
     terminated_pids = 0
     remaining_pids = 0
     remaining_containers = 0
@@ -2584,8 +2661,18 @@ def cmd_cleanup(evidence_dir, real_podman, repo_root, worktree, run_id, run_toke
                 pass
         verified_handles.clear()
 
+    def note_unreadable(stage, pid):
+        if len(unreadable_details) >= 32:
+            return
+        entry = {"stage": stage, "pid": pid if is_valid_int(pid, 1) else None}
+        if is_valid_int(pid, 1):
+            entry["comm"] = _proc_comm_safe(pid)
+            entry["field"], entry["errno"] = _unreadable_reason(pid)
+        unreadable_details.append(entry)
+
     def register_pid_handle(pid, expected_start, is_observer_record=False):
         nonlocal stale_or_recycled_pids, unresolved_observer_records, unreadable_proc_metadata, cleanup_rc
+        nonlocal retained_ambiguous_registry_entries
         if not is_valid_int(pid, 2) or pid in skip_pids:
             if is_observer_record:
                 unresolved_observer_records += 1
@@ -2597,13 +2684,21 @@ def cmd_cleanup(evidence_dir, real_podman, repo_root, worktree, run_id, run_toke
         if kind == "ok":
             verified_handles[pid] = handle
         elif kind == "gone":
+            # Exact recorded (pid, starttime) is confirmed absent/zombie: eligible for exact pruning on retry.
+            if not is_observer_record:
+                confirmed_gone_registry_keys.add((pid, expected_start))
             return
         elif kind == "unreadable":
             unreadable_proc_metadata += 1
+            note_unreadable("registry" if not is_observer_record else "observer_record", pid)
+            if not is_observer_record:
+                retained_ambiguous_registry_entries += 1
             if is_observer_record:
                 unresolved_observer_records += 1
             cleanup_rc = 1
         else:
+            if not is_observer_record:
+                retained_ambiguous_registry_entries += 1
             stale_or_recycled_pids += 1
             if is_observer_record:
                 unresolved_observer_records += 1
@@ -2690,6 +2785,7 @@ def cmd_cleanup(evidence_dir, real_podman, repo_root, worktree, run_id, run_toke
                     continue
                 if uid_st != "ok":
                     unreadable_proc_metadata += 1
+                    note_unreadable("sweep_uid", pid)
                     cleanup_rc = 1
                     continue
                 if uid != my_uid:
@@ -2699,6 +2795,7 @@ def cmd_cleanup(evidence_dir, real_podman, repo_root, worktree, run_id, run_toke
                     found[pid] = handle
                 elif kind == "unreadable":
                     unreadable_proc_metadata += 1
+                    note_unreadable("sweep", pid)
                     cleanup_rc = 1
             return found
 
@@ -2778,22 +2875,28 @@ def cmd_cleanup(evidence_dir, real_podman, repo_root, worktree, run_id, run_toke
 
         # Prune ONLY positively confirmed-dead entries from active-procs.jsonl while keeping
         # any alive, unknown, or unreadable entries intact for retry/investigation.
-        confirmed_dead_keys = set()
+        confirmed_dead_keys = set(confirmed_gone_registry_keys)
         for p, (fd, s) in verified_handles.items():
             if _pidfd_state(fd, p, s, my_uid) == "dead":
                 confirmed_dead_keys.add((p, s))
         if confirmed_dead_keys and rem(1.0) > 0:
+            def _prune(items):
+                nonlocal pruned_confirmed_gone_registry_entries
+                kept = [
+                    it
+                    for it in items
+                    if not (
+                        isinstance(it, dict)
+                        and (it.get("pid"), str(it.get("starttime") or "")) in confirmed_dead_keys
+                    )
+                ]
+                pruned_confirmed_gone_registry_entries = len(items) - len(kept)
+                return kept
+
             try:
                 _rewrite_active_procs_at(
                     ev_fd,
-                    lambda items: [
-                        it
-                        for it in items
-                        if not (
-                            isinstance(it, dict)
-                            and (it.get("pid"), str(it.get("starttime") or "")) in confirmed_dead_keys
-                        )
-                    ],
+                    _prune,
                     expected_canonical_path=canonical_ev,
                     deadline_mono=min(overall_deadline, time.monotonic() + 2.0),
                 )
@@ -2982,6 +3085,7 @@ def cmd_cleanup(evidence_dir, real_podman, repo_root, worktree, run_id, run_toke
                     elif kind == "unreadable":
                         final_quiescence_ok = False
                         unreadable_proc_metadata += 1
+                        note_unreadable("final_quiescence", fq_pid)
         except OSError:
             final_quiescence_ok = False
             unreadable_proc_metadata += 1
@@ -3267,6 +3371,9 @@ def cmd_cleanup(evidence_dir, real_podman, repo_root, worktree, run_id, run_toke
             "stale_or_recycled_pids_skipped": stale_or_recycled_pids,
             "unresolved_observer_records_count": unresolved_observer_records,
             "unreadable_proc_metadata_count": unreadable_proc_metadata,
+            "unreadable_proc_metadata_details": unreadable_details,
+            "pruned_confirmed_gone_registry_entries_count": pruned_confirmed_gone_registry_entries,
+            "retained_ambiguous_registry_entries_count": retained_ambiguous_registry_entries,
             "terminated_owned_pids_count": terminated_pids,
             "remaining_owned_pids_count": remaining_pids,
             "final_quiescence_verified": final_quiescence_ok,
@@ -5065,6 +5172,10 @@ def main():
         sys.exit(cmd_active_proc_remove(sys.argv[2], sys.argv[3]))
     elif mode == "proc-starttime" and len(sys.argv) >= 3:
         sys.exit(cmd_proc_starttime(sys.argv[2]))
+    elif mode == "observer-stop-limits" and len(sys.argv) >= 3:
+        sys.exit(cmd_observer_stop_limits(sys.argv[2]))
+    elif mode == "bounded-seconds" and len(sys.argv) >= 4:
+        sys.exit(cmd_bounded_seconds(sys.argv[2], sys.argv[3]))
     elif mode == "stop-observer" and len(sys.argv) >= 5:
         ev_dir = sys.argv[5] if len(sys.argv) >= 6 else None
         sys.exit(cmd_stop_observer(sys.argv[2], sys.argv[3], sys.argv[4], ev_dir))
