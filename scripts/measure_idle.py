@@ -472,7 +472,7 @@ def _scratch_read_text(root, rel_path):
         _verify_scratch_rec(root)
         if os.readlink(f"/proc/self/fd/{pfd}") != ppath:
             raise OSError(errno.ESTALE, f"scratch parent moved before read: {rel_path}")
-        fd = os.open(leaf, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0), dir_fd=pfd)
+        fd = os.open(leaf, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0), dir_fd=pfd)
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             raise OSError(errno.ELOOP, f"scratch read target is not regular: {rel_path}")

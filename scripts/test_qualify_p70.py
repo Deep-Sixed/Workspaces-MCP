@@ -4995,5 +4995,84 @@ class TestS4ManifestContinuousContainment(unittest.TestCase):
             self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
 
 
+_S4_FIFO_TIMEOUT = 5
+
+
+class TestS4FifoFailClosed(unittest.TestCase):
+    """S4: a FIFO planted at any manifest/retain-bin artifact fails closed within a bounded timeout."""
+
+    def _ev(self, base):
+        ev = base / "anc" / "evidence"
+        ev.parent.mkdir(mode=0o700)
+        ResourceAndManifestTests()._build_valid_evidence_dir(ev)
+        return ev
+
+    def _run(self, *args):
+        try:
+            return subprocess.run([sys.executable, *args], capture_output=True, text=True,
+                                  timeout=_S4_FIFO_TIMEOUT, stdin=subprocess.DEVNULL)
+        except subprocess.TimeoutExpired as exc:
+            self.fail(f"hung > {_S4_FIFO_TIMEOUT}s (FIFO not fail-closed): {exc.cmd}")
+
+    def _fifo_manifest(self, rel):
+        with tempfile.TemporaryDirectory(prefix="wsmcp-s4fifo-") as td:
+            ev = self._ev(pathlib.Path(td))
+            victim = ev / rel
+            self.assertTrue(victim.is_file(), rel)
+            victim.unlink()
+            os.mkfifo(victim, 0o600)
+            t0 = time.monotonic()
+            r = self._run(str(VALIDATOR), "manifest", str(ev), COMMIT, SCRIPT_SHA, VALIDATOR_SHA)
+            self.assertLess(time.monotonic() - t0, _S4_FIFO_TIMEOUT)
+            self.assertEqual(r.returncode, 1, f"{rel}: {r.stdout}{r.stderr}")
+            self.assertIn("FAIL", r.stdout + r.stderr)
+
+    def test_s4_fifo_evidence_identity_fails_closed(self):
+        self._fifo_manifest("evidence-identity.json")
+
+    def test_s4_fifo_bin_workspaces_mcp_fails_closed(self):
+        self._fifo_manifest("bin/workspaces-mcp")
+
+    def test_s4_fifo_bin_mock_worker_fails_closed(self):
+        self._fifo_manifest("bin/mock_worker")
+
+    def test_s4_fifo_g0_provenance_fails_closed(self):
+        self._fifo_manifest("g0-provenance.json")
+
+    def test_s4_fifo_retain_bin_post_replace_race_fails_closed(self):
+        driver = (
+            "import os, sys\n"
+            "sys.path.insert(0, sys.argv[1])\n"
+            "import qualify_validate as qv\n"
+            "def hook(stage, bin_fd, name):\n"
+            "    if stage == 'post_replace':\n"
+            "        os.unlink(name, dir_fd=bin_fd)\n"
+            "        os.mkfifo(name, 0o600, dir_fd=bin_fd)\n"
+            "qv._RETAIN_BIN_RACE_HOOK = hook\n"
+            "sys.exit(qv.cmd_retain_bin(sys.argv[2], sys.argv[3], 'mock_worker'))\n"
+        )
+        with tempfile.TemporaryDirectory(prefix="wsmcp-s4fifo-rb-") as td:
+            base = pathlib.Path(td)
+            ev = base / "anc" / "evidence"
+            ev.parent.mkdir(mode=0o700)
+            write_test_evidence_identity(ev)
+            src = base / "src"
+            src.write_bytes(os.urandom(4096))
+            r = self._run("-c", driver, str(SCRIPTS), str(ev), str(src))
+            self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+            self.assertNotIn("retained_sha256", r.stdout)
+
+    def test_s4_all_artifact_read_opens_are_nonblocking(self):
+        for path in (VALIDATOR, SCRIPTS / "measure_idle.py"):
+            for line in path.read_text().splitlines():
+                if "os.open(" in line and "O_RDONLY" in line and "O_DIRECTORY" not in line:
+                    self.assertIn("O_NONBLOCK", line, f"{path.name}: {line.strip()}")
+        src = VALIDATOR.read_text()
+        self.assertNotIn('_open_anchored_regular("workspaces-mcp"', src)
+        self.assertNotIn('_open_anchored_regular("mock_worker"', src)
+        self.assertIn('reader.open_regular("bin/workspaces-mcp")', src)
+        self.assertIn('reader.open_regular("bin/mock_worker")', src)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -532,10 +532,15 @@ def build_ancestor_chain(abs_path):
     return chain
 
 
+# Every read-only open of evidence/artifact files must be non-blocking so a FIFO or
+# device planted at the leaf fails closed (fstat S_ISREG) instead of hanging in open(2).
+_ARTIFACT_READ_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | _CLOEXEC
+
+
 def _read_text_nofollow_path(path):
     """Read a regular file without following a symlink at the final component."""
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | _CLOEXEC)
+        fd = os.open(path, _ARTIFACT_READ_FLAGS)
     except FileNotFoundError:
         return None
     try:
@@ -554,7 +559,7 @@ def read_text_at(dir_fd, name):
     """Read a regular file directly inside dir_fd without following symlinks."""
     _validate_single_entry_name(name)
     try:
-        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | _CLOEXEC, dir_fd=dir_fd)
+        fd = os.open(name, _ARTIFACT_READ_FLAGS, dir_fd=dir_fd)
     except FileNotFoundError:
         return None
     try:
@@ -1556,7 +1561,7 @@ def _hash_fd(fd):
 
 
 def _open_anchored_regular(name, bin_fd):
-    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | _CLOEXEC, dir_fd=bin_fd)
+    fd = os.open(name, _ARTIFACT_READ_FLAGS, dir_fd=bin_fd)
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
@@ -1836,9 +1841,11 @@ def cmd_stage_worktree_mock(evidence_dir, wt_name):
         expected_dest = os.path.join(canonical_ev, wt_name, *dest_parts)
         if os.readlink(f"/proc/self/fd/{dest_dir_fd}") != expected_dest:
             raise OSError(errno.ESTALE, f"worktree mock destination moved: {expected_dest}")
-        src_fd = os.open("mock_worker", os.O_RDONLY | os.O_NOFOLLOW | _CLOEXEC, dir_fd=bin_fd)
+        src_fd = os.open("mock_worker", _ARTIFACT_READ_FLAGS, dir_fd=bin_fd)
         sst = os.fstat(src_fd)
         if not stat.S_ISREG(sst.st_mode):
+            os.close(src_fd)
+            src_fd = None
             raise OSError(errno.EINVAL, "retained mock_worker is not a regular file")
         tmp_name = f".mock_worker.tmp.{os.getpid()}.{time.time_ns()}"
         tmp_fd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | _CLOEXEC, 0o700, dir_fd=dest_dir_fd)
@@ -3916,7 +3923,13 @@ def cmd_verify_elf(binary_path, out_h_path, out_d_path, out_l_path, out_json_pat
             bin_name = os.path.basename(abs_bin)
             _validate_single_entry_name(bin_name)
             try:
-                bf_fd = os.open(bin_name, os.O_RDONLY | os.O_NOFOLLOW | _CLOEXEC, dir_fd=bin_fd)
+                bf_fd = os.open(bin_name, _ARTIFACT_READ_FLAGS, dir_fd=bin_fd)
+                try:
+                    if not stat.S_ISREG(os.fstat(bf_fd).st_mode):
+                        raise OSError(errno.EINVAL, f"not a regular file: {bin_name}")
+                except Exception:
+                    os.close(bf_fd)
+                    raise
             except OSError as exc:
                 result["error"] = f"binary not found or invalid in bin/: {exc}"
                 write_elf_out(out_json_path, json.dumps(result, indent=2) + "\n")
@@ -4884,7 +4897,7 @@ def _validate_cmd_gate_args(gate, args_tokens, target_sha, run_id, img_prov, bin
 # env or CLI; defaults to None in production.
 _CHECK_MANIFEST_RACE_HOOK = None
 
-_EVIDENCE_READ_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | _CLOEXEC
+_EVIDENCE_READ_FLAGS = _ARTIFACT_READ_FLAGS
 
 
 class _AnchoredEvidence:
@@ -5129,7 +5142,7 @@ def _check_manifest_anchored(root, reader, target_sha, expected_script_sha256, e
     retained_exe = root / "bin" / "workspaces-mcp"
     _check_manifest_checkpoint(reader, "before_binaries")
     try:
-        exe_fd, exe_st = _open_anchored_regular("workspaces-mcp", reader.bin_fd)
+        exe_fd, exe_st = reader.open_regular("bin/workspaces-mcp")
     except FileNotFoundError:
         return 2, "PARTIAL: missing retained bin/workspaces-mcp"
     except OSError as exc:
@@ -5161,7 +5174,7 @@ def _check_manifest_anchored(root, reader, target_sha, expected_script_sha256, e
     ):
         return 1, f"FAIL: invalid g2-mock-binary.json: {mock_elf}"
     try:
-        mock_fd, _mock_st = _open_anchored_regular("mock_worker", reader.bin_fd)
+        mock_fd, _mock_st = reader.open_regular("bin/mock_worker")
     except FileNotFoundError:
         return 2, "PARTIAL: missing retained bin/mock_worker"
     except OSError as exc:
