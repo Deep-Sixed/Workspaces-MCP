@@ -358,9 +358,15 @@ def _is_ownership_label_lookalike(key):
     return normalized in OWNERSHIP_LABEL_KEYS
 
 
-def load_json_result(path):
+def load_json_result(path, reader=None):
     try:
-        data = _json_loads_strict(pathlib.Path(path).read_text())
+        if reader is not None:
+            raw = reader.read_text(path)
+            if raw is None:
+                raise FileNotFoundError(errno.ENOENT, "missing evidence file", str(path))
+        else:
+            raw = pathlib.Path(path).read_text()
+        data = _json_loads_strict(raw)
     except Exception as exc:
         return None, (1, f"FAIL: invalid or unreadable JSON in {path}: {exc}")
     if not isinstance(data, dict):
@@ -368,15 +374,24 @@ def load_json_result(path):
     return data, None
 
 
-def load_jsonl_strict(path):
-    p = pathlib.Path(path)
-    if not p.exists():
-        return None, (2, f"PARTIAL: missing JSONL file {path}")
+def load_jsonl_strict(path, reader=None):
+    if reader is not None:
+        try:
+            raw = reader.read_text(path)
+        except Exception as exc:
+            return None, (1, f"FAIL: unreadable JSONL file {path}: {exc}")
+        if raw is None:
+            return None, (2, f"PARTIAL: missing JSONL file {path}")
+        lines = raw.splitlines()
+    else:
+        p = pathlib.Path(path)
+        if not p.exists():
+            return None, (2, f"PARTIAL: missing JSONL file {path}")
+        try:
+            lines = p.read_text().splitlines()
+        except Exception as exc:
+            return None, (1, f"FAIL: unreadable JSONL file {path}: {exc}")
     records = []
-    try:
-        lines = p.read_text().splitlines()
-    except Exception as exc:
-        return None, (1, f"FAIL: unreadable JSONL file {path}: {exc}")
     for lineno, line in enumerate(lines, 1):
         if not line.strip():
             continue
@@ -4048,8 +4063,8 @@ def cmd_wait_event(events_path, target_cid, target_status, timeout_sec_str):
     return 1
 
 
-def check_microvm(path):
-    d, err = load_json_result(path)
+def check_microvm(path, reader=None):
+    d, err = load_json_result(path, reader=reader)
     if err:
         return err
     expected = {
@@ -4075,8 +4090,8 @@ def check_microvm(path):
     return 0, f"PASS: microvm (9/9) validated in {path}"
 
 
-def check_google_worker(path):
-    d, err = load_json_result(path)
+def check_google_worker(path, reader=None):
+    d, err = load_json_result(path, reader=reader)
     if err:
         return err
     expected_checks = {
@@ -4115,8 +4130,8 @@ def check_google_worker(path):
     return 0, f"PASS: google-worker (8/8) peak_worker_memory_bytes={mem}"
 
 
-def check_native(path, expected_accounts):
-    d, err = load_json_result(path)
+def check_native(path, expected_accounts, reader=None):
+    d, err = load_json_result(path, reader=reader)
     if err:
         return err
     expected_checks = {
@@ -4200,8 +4215,9 @@ def check_resource(
     expected_workload,
     expected_instance,
     expected_executable_path=None,
+    reader=None,
 ):
-    d, err = load_json_result(path)
+    d, err = load_json_result(path, reader=reader)
     if err:
         return err
     required_top = [
@@ -4474,11 +4490,11 @@ def _ranges_overlap(a_start, a_end, b_start, b_end):
     return a_start <= b_end and b_start <= a_end
 
 
-def check_workers(registry_path, events_path, plan_or_path, evidence_dir):
+def check_workers(registry_path, events_path, plan_or_path, evidence_dir, reader=None):
     if isinstance(plan_or_path, dict):
         exp = plan_or_path
     else:
-        exp, err = load_json_result(plan_or_path)
+        exp, err = load_json_result(plan_or_path, reader=reader)
         if err:
             return err
     expected_runtime = exp.get("expected_runtime")
@@ -4513,10 +4529,10 @@ def check_workers(registry_path, events_path, plan_or_path, evidence_dir):
             return 1, f"FAIL: invalid min_workers for {gate_name}"
         by_gate_rep[g_key] = (gate_name, spec)
 
-    reg_records, err = load_jsonl_strict(registry_path)
+    reg_records, err = load_jsonl_strict(registry_path, reader=reader)
     if err:
         return err
-    ev_records, err = load_jsonl_strict(events_path)
+    ev_records, err = load_jsonl_strict(events_path, reader=reader)
     if err:
         return err
 
@@ -4665,7 +4681,10 @@ def check_workers(registry_path, events_path, plan_or_path, evidence_dir):
             return 1, f"FAIL: gate {gate_name} traced {len(gate_cids)} workers < required {spec['min_workers']}"
         rep_rel = spec.get("resource_report")
         if rep_rel:
-            rep_data, r_err = load_json_result(ev_root / rep_rel)
+            if reader is not None:
+                rep_data, r_err = load_json_result(rep_rel, reader=reader)
+            else:
+                rep_data, r_err = load_json_result(ev_root / rep_rel)
             if r_err:
                 return r_err
             claimed = rep_data.get("workers_started")
@@ -4712,9 +4731,13 @@ def check_workers(registry_path, events_path, plan_or_path, evidence_dir):
     )
 
 
-def _check_inventory(path, label, forbidden_instances=None, forbidden_cids=None, text_override=None):
+def _check_inventory(path, label, forbidden_instances=None, forbidden_cids=None, text_override=None, reader=None):
     if text_override is not None:
         text = text_override
+    elif reader is not None:
+        text = reader.read_text(path)
+        if text is None:
+            return 2, f"PARTIAL: missing {label} ({path})"
     else:
         p = pathlib.Path(path)
         if not p.exists():
@@ -4729,11 +4752,11 @@ def _check_inventory(path, label, forbidden_instances=None, forbidden_cids=None,
     return rc, msg
 
 
-def _check_pass_marker(path, label):
-    p = pathlib.Path(path)
-    if not p.exists():
+def _check_pass_marker(path, label, reader=None):
+    text = _read_evidence_or_path(path, reader)
+    if text is None:
         return 2, f"PARTIAL: missing {label} ({path})"
-    lines = [ln.strip() for ln in p.read_text().splitlines() if ln.strip()]
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
     if not lines or not lines[0].startswith("PASS:"):
         first = lines[0] if lines else "empty"
         return 1, f"FAIL: {label} non-PASS: {first}"
@@ -4743,21 +4766,21 @@ def _check_pass_marker(path, label):
     return 0, ""
 
 
-def _check_exit_zero(path, label):
-    p = pathlib.Path(path)
-    if not p.exists():
+def _check_exit_zero(path, label, reader=None):
+    text = _read_evidence_or_path(path, reader)
+    if text is None:
         return 2, f"PARTIAL: missing {label} ({path})"
-    text = p.read_text().strip()
+    text = text.strip()
     if text != "0":
         return 1, f"FAIL: {label} exited {text!r}"
     return 0, ""
 
 
-def _parse_args_tokens(path):
-    p = pathlib.Path(path)
-    if not p.exists():
+def _parse_args_tokens(path, reader=None):
+    text = _read_evidence_or_path(path, reader)
+    if text is None:
         return None
-    text = p.read_text().strip()
+    text = text.strip()
     if not text:
         return []
     try:
@@ -4779,12 +4802,21 @@ def _has_flag_value(tokens, flag, expected):
     return _get_flag_value(tokens, flag) == expected
 
 
-def _verify_image_inspect(path, expected_id, target_sha, run_id, label):
-    obj_raw, err = load_json_result(path)
+def _verify_image_inspect(path, expected_id, target_sha, run_id, label, reader=None):
+    if reader is not None:
+        try:
+            raw = reader.read_text(path)
+        except OSError as exc:
+            return 1, f"FAIL: unsafe {label}: {exc}"
+        if raw is None:
+            return 1, f"FAIL: missing {label}"
+    else:
+        raw = None
+    obj_raw, err = load_json_result(path, reader=reader)
     if err:
         # Podman image inspect may emit a 1-element JSON array.
         try:
-            parsed = _json_loads_strict(pathlib.Path(path).read_text())
+            parsed = _json_loads_strict(raw if raw is not None else pathlib.Path(path).read_text())
         except Exception as exc:
             return 1, f"FAIL: invalid {label}: {exc}"
         if isinstance(parsed, list) and len(parsed) == 1 and isinstance(parsed[0], dict):
@@ -4847,6 +4879,118 @@ def _validate_cmd_gate_args(gate, args_tokens, target_sha, run_id, img_prov, bin
     return 1, f"FAIL: unknown command gate {gate!r}"
 
 
+# Test-only seam: tests may set this to a callable(stage, ev_fd, bin_fd) to inject
+# deterministic mid-manifest races (ancestor / bin/ replacement). Never read from
+# env or CLI; defaults to None in production.
+_CHECK_MANIFEST_RACE_HOOK = None
+
+_EVIDENCE_READ_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | _CLOEXEC
+
+
+class _AnchoredEvidence:
+    """Reads evidence artifacts only through the verified ev_fd / bin_fd anchors.
+
+    Names are single entries in evidence_dir or "bin/<entry>". Every open uses
+    O_NOFOLLOW + fstat S_ISREG. Returns None only when the entry is genuinely
+    absent; symlinks, non-regular files and unreadable entries raise OSError.
+    """
+
+    def __init__(self, ev_fd, bin_fd, canonical_ev, bin_ident, ident):
+        self.ev_fd = ev_fd
+        self.bin_fd = bin_fd
+        self.canonical_ev = canonical_ev
+        self.bin_ident = bin_ident
+        self.ident = ident
+
+    def _resolve(self, name):
+        name = str(name)
+        if name.startswith("bin/"):
+            leaf = name[4:]
+            _validate_single_entry_name(leaf)
+            return self.bin_fd, leaf
+        _validate_single_entry_name(name)
+        return self.ev_fd, name
+
+    def open_regular(self, name):
+        dir_fd, leaf = self._resolve(name)
+        fd = os.open(leaf, _EVIDENCE_READ_FLAGS, dir_fd=dir_fd)
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise OSError(errno.EINVAL, f"evidence entry is not a regular file: {name}")
+            return fd, st
+        except Exception:
+            os.close(fd)
+            raise
+
+    def read_text(self, name):
+        try:
+            fd, st = self.open_regular(name)
+        except FileNotFoundError:
+            return None
+        try:
+            chunks = []
+            off = 0
+            while True:
+                chunk = os.pread(fd, 65536, off)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                off += len(chunk)
+        finally:
+            os.close(fd)
+        try:
+            return b"".join(chunks).decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise OSError(errno.EINVAL, f"evidence entry is not UTF-8 text: {name}: {exc}")
+
+    def exists(self, name):
+        try:
+            fd, _ = self.open_regular(name)
+        except FileNotFoundError:
+            return False
+        os.close(fd)
+        return True
+
+    def verify(self, stage):
+        if os.readlink(f"/proc/self/fd/{self.ev_fd}") != self.canonical_ev:
+            raise OSError(errno.ESTALE, f"evidence dir moved during manifest ({stage})")
+        ev_st = os.fstat(self.ev_fd)
+        if ev_st.st_dev != self.ident.get("dev") or ev_st.st_ino != self.ident.get("ino"):
+            raise OSError(errno.ESTALE, f"evidence dir identity mismatch during manifest ({stage})")
+        if os.readlink(f"/proc/self/fd/{self.bin_fd}") != os.path.join(self.canonical_ev, "bin"):
+            raise OSError(errno.ESTALE, f"evidence bin dir moved during manifest ({stage})")
+        bst = os.fstat(self.bin_fd)
+        if bst.st_dev != self.bin_ident.get("dev") or bst.st_ino != self.bin_ident.get("ino"):
+            raise OSError(errno.ESTALE, f"evidence bin dir identity mismatch during manifest ({stage})")
+        # Re-walk the canonical path symlink-free and require the same directory and ancestor chain.
+        walk_fd, chain = open_dir_nofollow_walk(self.canonical_ev)
+        try:
+            wst = os.fstat(walk_fd)
+            if (wst.st_dev, wst.st_ino) != (ev_st.st_dev, ev_st.st_ino):
+                raise OSError(errno.ESTALE, f"evidence path no longer resolves to anchored dir ({stage})")
+            if chain != self.ident.get("ancestor_chain"):
+                raise OSError(errno.ESTALE, f"evidence ancestor chain changed during manifest ({stage})")
+            try:
+                cur_bin = os.open("bin", DIR_OPEN_FLAGS, dir_fd=walk_fd)
+            except OSError as exc:
+                raise OSError(errno.ESTALE, f"evidence bin dir replaced during manifest ({stage}): {exc}")
+            try:
+                cst = os.fstat(cur_bin)
+                if (cst.st_dev, cst.st_ino) != (bst.st_dev, bst.st_ino):
+                    raise OSError(errno.ESTALE, f"evidence bin dir replaced during manifest ({stage})")
+            finally:
+                os.close(cur_bin)
+        finally:
+            os.close(walk_fd)
+
+
+def _read_evidence_or_path(path, reader=None):
+    if reader is not None:
+        return reader.read_text(path)
+    return _read_text_nofollow_path(str(path))
+
+
 def check_manifest(evidence_dir, target_sha, expected_script_sha256, expected_validator_sha256):
     root = pathlib.Path(evidence_dir)
     if not root.is_dir():
@@ -4857,53 +5001,87 @@ def check_manifest(evidence_dir, target_sha, expected_script_sha256, expected_va
         return 1, "FAIL: invalid expected script/validator SHA-256"
 
     # 0. Evidence directory identity, full ancestor chain, and symlink-free containment (P1-08).
+    # ev_fd and an identity-verified bin_fd stay open for the whole manifest; every
+    # artifact read goes through them (O_NOFOLLOW + fstat S_ISREG), never by pathname.
     ev_fd, ident, ev_err = open_verified_evidence_dir(evidence_dir, verify_subdirs=True)
     if ev_err:
         return 1, f"FAIL: {ev_err}"
+    bin_fd = None
     try:
+        canonical_ev = ident.get("canonical_path")
+        bin_ident = (ident.get("subdirs") or {}).get("bin")
+        if not isinstance(bin_ident, dict):
+            return 1, "FAIL: evidence-identity.json missing bin/ subdir identity"
         try:
-            baseline_inv_text = read_text_at(ev_fd, "baseline-inventory.txt")
-            final_inv_text = read_text_at(ev_fd, "final-inventory.txt")
+            bin_fd = os.open("bin", DIR_OPEN_FLAGS, dir_fd=ev_fd)
         except OSError as exc:
-            return 1, f"FAIL: cannot safely read inventory file: {exc}"
+            return 1, f"FAIL: evidence bin/ directory missing, invalid, or symlinked: {exc}"
+        bst = os.fstat(bin_fd)
+        if bst.st_dev != bin_ident.get("dev") or bst.st_ino != bin_ident.get("ino"):
+            return 1, "FAIL: evidence bin/ directory identity mismatch (possible replacement)"
+        reader = _AnchoredEvidence(ev_fd, bin_fd, canonical_ev, bin_ident, ident)
         try:
-            scratch_fd = os.open("scratch", DIR_OPEN_FLAGS, dir_fd=ev_fd)
-        except FileNotFoundError:
-            scratch_leftovers = []
-        except OSError as exc:
-            return 1, f"FAIL: scratch directory invalid or symlinked: {exc}"
-        else:
-            try:
-                scratch_leftovers = os.listdir(scratch_fd)
-            finally:
-                os.close(scratch_fd)
+            rc, msg = _check_manifest_anchored(root, reader, target_sha, expected_script_sha256, expected_validator_sha256)
+            # Final re-verification immediately before reporting PASS.
+            reader.verify("final")
+        except (OSError, ValueError, UnicodeDecodeError) as exc:
+            return 1, f"FAIL: unsafe or replaced evidence during manifest validation: {exc}"
+        return rc, msg
     finally:
+        if bin_fd is not None:
+            os.close(bin_fd)
         os.close(ev_fd)
+
+
+def _check_manifest_checkpoint(reader, stage):
+    hook = _CHECK_MANIFEST_RACE_HOOK
+    if hook is not None:
+        hook(stage, reader.ev_fd, reader.bin_fd)
+    reader.verify(stage)
+
+
+def _check_manifest_anchored(root, reader, target_sha, expected_script_sha256, expected_validator_sha256):
+    ev_fd = reader.ev_fd
+    _check_manifest_checkpoint(reader, "start")
+    baseline_inv_text = reader.read_text("baseline-inventory.txt")
+    final_inv_text = reader.read_text("final-inventory.txt")
+    try:
+        scratch_fd = os.open("scratch", DIR_OPEN_FLAGS, dir_fd=ev_fd)
+    except FileNotFoundError:
+        scratch_leftovers = []
+    except OSError as exc:
+        return 1, f"FAIL: scratch directory invalid or symlinked: {exc}"
+    else:
+        try:
+            scratch_leftovers = os.listdir(scratch_fd)
+        finally:
+            os.close(scratch_fd)
 
     # 1. Baseline inventory, storage, provenance, retained binaries, ELF, images, observer, cleanup.
     if baseline_inv_text is None:
         return 2, f"PARTIAL: missing baseline-inventory ({root / 'baseline-inventory.txt'})"
     rc, msg = _check_inventory(
-        root / "baseline-inventory.txt",
+        "baseline-inventory.txt",
         "baseline-inventory",
         text_override=baseline_inv_text,
     )
     if rc:
         return rc, msg
-    if not (root / "baseline-inventory.txt.stderr.log").exists():
+    if not reader.exists("baseline-inventory.txt.stderr.log"):
         return 2, "PARTIAL: missing baseline-inventory.txt.stderr.log"
 
-    if not (root / "g0-storage.txt").exists() or not (root / "g0-storage.txt").read_text().strip():
+    g0_storage_text = reader.read_text("g0-storage.txt")
+    if g0_storage_text is None or not g0_storage_text.strip():
         return 2, "PARTIAL: missing or empty g0-storage.txt"
-    rc, msg = _check_pass_marker(root / "g0-storage.validation.txt", "g0-storage")
+    rc, msg = _check_pass_marker("g0-storage.validation.txt", "g0-storage", reader=reader)
     if rc:
         return rc, msg
     for fn in ("g0-krun-path.txt", "g0-libkrun.txt"):
-        p = root / fn
-        if not p.exists() or not p.read_text().strip():
+        fn_text = reader.read_text(fn)
+        if fn_text is None or not fn_text.strip():
             return 2, f"PARTIAL: missing or empty {fn}"
 
-    prov, err = load_json_result(root / "g0-provenance.json")
+    prov, err = load_json_result("g0-provenance.json", reader=reader)
     if err:
         return err
     for key in REQUIRED_PROVENANCE_KEYS:
@@ -4936,7 +5114,7 @@ def check_manifest(evidence_dir, target_sha, expected_script_sha256, expected_va
         if not is_nonempty_str(ext_inputs.get(req_ext)):
             return 2, f"PARTIAL: missing external_build_inputs.{req_ext}"
 
-    bin_meta, err = load_json_result(root / "g1-binary-metadata.json")
+    bin_meta, err = load_json_result("g1-binary-metadata.json", reader=reader)
     if err:
         return err
     if (
@@ -4949,16 +5127,26 @@ def check_manifest(evidence_dir, target_sha, expected_script_sha256, expected_va
         return 1, f"FAIL: invalid g1-binary-metadata.json: {bin_meta}"
 
     retained_exe = root / "bin" / "workspaces-mcp"
-    if not retained_exe.exists() or retained_exe.is_symlink() or not retained_exe.is_file():
-        return 2, "PARTIAL: missing or invalid retained bin/workspaces-mcp"
+    _check_manifest_checkpoint(reader, "before_binaries")
+    try:
+        exe_fd, exe_st = _open_anchored_regular("workspaces-mcp", reader.bin_fd)
+    except FileNotFoundError:
+        return 2, "PARTIAL: missing retained bin/workspaces-mcp"
+    except OSError as exc:
+        return 1, f"FAIL: retained bin/workspaces-mcp is symlinked, non-regular, or unreadable: {exc}"
+    try:
+        actual_exe_bytes = os.fstat(exe_fd).st_size
+        actual_exe_sha, hashed_exe_bytes = _hash_fd(exe_fd)
+    finally:
+        os.close(exe_fd)
+    if hashed_exe_bytes != actual_exe_bytes:
+        return 1, "FAIL: retained bin/workspaces-mcp changed while hashing"
     if bin_meta.get("stripped_binary") != str(retained_exe):
         return 1, f"FAIL: g1-binary-metadata.json stripped_binary {bin_meta.get('stripped_binary')!r} != {str(retained_exe)!r}"
-    actual_exe_bytes = retained_exe.stat().st_size
-    actual_exe_sha = sha256_file(retained_exe)
     if actual_exe_bytes != bin_meta["stripped_binary_bytes"] or actual_exe_sha != bin_meta["stripped_binary_sha256"]:
         return 1, f"FAIL: retained bin/workspaces-mcp mismatch (bytes={actual_exe_bytes}, sha256={actual_exe_sha})"
 
-    mock_elf, err = load_json_result(root / "g2-mock-binary.json")
+    mock_elf, err = load_json_result("g2-mock-binary.json", reader=reader)
     if err:
         return err
     if (
@@ -4972,10 +5160,21 @@ def check_manifest(evidence_dir, target_sha, expected_script_sha256, expected_va
         or not is_hex(mock_elf.get("binary_sha256"), 64)
     ):
         return 1, f"FAIL: invalid g2-mock-binary.json: {mock_elf}"
-    retained_mock = root / "bin" / "mock_worker"
-    if not retained_mock.exists() or retained_mock.is_symlink() or not retained_mock.is_file():
-        return 2, "PARTIAL: missing or invalid retained bin/mock_worker"
-    if sha256_file(retained_mock) != mock_elf["binary_sha256"]:
+    try:
+        mock_fd, _mock_st = _open_anchored_regular("mock_worker", reader.bin_fd)
+    except FileNotFoundError:
+        return 2, "PARTIAL: missing retained bin/mock_worker"
+    except OSError as exc:
+        return 1, f"FAIL: retained bin/mock_worker is symlinked, non-regular, or unreadable: {exc}"
+    try:
+        mock_sha, mock_hashed = _hash_fd(mock_fd)
+        mock_size = os.fstat(mock_fd).st_size
+    finally:
+        os.close(mock_fd)
+    if mock_hashed != mock_size:
+        return 1, "FAIL: retained bin/mock_worker changed while hashing"
+    _check_manifest_checkpoint(reader, "after_binaries")
+    if mock_sha != mock_elf["binary_sha256"]:
         return 1, "FAIL: retained bin/mock_worker SHA-256 mismatch against g2-mock-binary.json"
     elf_texts = {}
     for flag, fn in (
@@ -4983,15 +5182,15 @@ def check_manifest(evidence_dir, target_sha, expected_script_sha256, expected_va
         ("-d", "g2-mock-readelf-d.stdout.log"),
         ("-l", "g2-mock-readelf-l.stdout.log"),
     ):
-        p = root / fn
-        if not p.exists():
+        fn_text = reader.read_text(fn)
+        if fn_text is None:
             return 2, f"PARTIAL: missing {fn}"
-        elf_texts[flag] = p.read_text()
+        elf_texts[flag] = fn_text
     elf_ok, elf_err, _ = parse_and_check_elf_transcripts(elf_texts["-h"], elf_texts["-d"], elf_texts["-l"])
     if not elf_ok:
         return 1, f"FAIL: retained readelf transcript validation failed: {elf_err}"
 
-    img_prov, err = load_json_result(root / "image-provenance.json")
+    img_prov, err = load_json_result("image-provenance.json", reader=reader)
     if err:
         return err
     mock_img = normalize_image_id(img_prov.get("mock_image_id"))
@@ -5008,18 +5207,18 @@ def check_manifest(evidence_dir, target_sha, expected_script_sha256, expected_va
     ):
         return 1, f"FAIL: invalid image-provenance.json: {img_prov}"
     for iid_name, want_img in (("g2-mock-image.iid", mock_img), ("g4-google-image.iid", google_img)):
-        iid_path = root / iid_name
-        if not iid_path.exists():
+        iid_text = reader.read_text(iid_name)
+        if iid_text is None:
             return 2, f"PARTIAL: missing {iid_name}"
-        got_iid = normalize_image_id(iid_path.read_text())
+        got_iid = normalize_image_id(iid_text)
         if got_iid != want_img:
             return 1, f"FAIL: {iid_name} digest {got_iid!r} != {want_img!r}"
     for ins_name, want_img in (("g2-mock-image-inspect.json", mock_img), ("g4-google-image-inspect.json", google_img)):
-        rc, msg = _verify_image_inspect(root / ins_name, want_img, target_sha, run_id, ins_name)
+        rc, msg = _verify_image_inspect(ins_name, want_img, target_sha, run_id, ins_name, reader=reader)
         if rc:
             return rc, msg
 
-    obs, err = load_json_result(root / "observer-status.json")
+    obs, err = load_json_result("observer-status.json", reader=reader)
     if err:
         return err
     probe_cid = obs.get("probe_container_id")
@@ -5056,27 +5255,27 @@ def check_manifest(evidence_dir, target_sha, expected_script_sha256, expected_va
         "observer-barrier.stdout.log",
         "observer-barrier.stderr.log",
     ):
-        if not (root / fn).exists():
+        if not reader.exists(fn):
             return 2, f"PARTIAL: missing {fn}"
     for exit_fn, exit_lbl in (
         ("g0-probe-create.exitcode", "g0-probe-create"),
         ("observer-barrier-create.exitcode", "observer-barrier-create"),
         ("observer-barrier.exitcode", "observer-barrier"),
     ):
-        rc, msg = _check_exit_zero(root / exit_fn, exit_lbl)
+        rc, msg = _check_exit_zero(exit_fn, exit_lbl, reader=reader)
         if rc:
             return rc, msg
-    probe_create_cid = (root / "g0-probe-create.stdout.log").read_text().strip()
-    barrier_create_cid = (root / "observer-barrier-create.stdout.log").read_text().strip()
+    probe_create_cid = (reader.read_text("g0-probe-create.stdout.log") or "").strip()
+    barrier_create_cid = (reader.read_text("observer-barrier-create.stdout.log") or "").strip()
     if probe_create_cid != probe_cid:
         return 1, f"FAIL: observer probe_container_id {probe_cid} != g0-probe-create {probe_create_cid}"
     if barrier_create_cid != barrier_cid:
         return 1, f"FAIL: observer completion_container_id {barrier_cid} != observer-barrier-create {barrier_create_cid}"
-    probe_rt_text = (root / "g0-probe-runtime.txt").read_text()
+    probe_rt_text = reader.read_text("g0-probe-runtime.txt") or ""
     if "probe_oci_runtime=krun" not in probe_rt_text or f"probe_container_id={probe_cid}" not in probe_rt_text:
         return 1, "FAIL: g0-probe-runtime.txt does not bind OCIRuntime=krun and probe_container_id"
 
-    cleanup, err = load_json_result(root / "cleanup-status.json")
+    cleanup, err = load_json_result("cleanup-status.json", reader=reader)
     if err:
         return err
     q_ts = cleanup.get("final_quiescence_verified_at_ns")
@@ -5108,7 +5307,7 @@ def check_manifest(evidence_dir, target_sha, expected_script_sha256, expected_va
     canonical_plan = build_canonical_plan(run_id, mock_img, google_img, probe_cid, barrier_cid)
     all_run_instances = set(canonical_plan["allowed_instances"]) | set(canonical_plan["probe_instances"])
 
-    exp_gates_doc, err = load_json_result(root / "gate-expectations.json")
+    exp_gates_doc, err = load_json_result("gate-expectations.json", reader=reader)
     if err:
         return err
     if exp_gates_doc != canonical_plan:
@@ -5116,9 +5315,8 @@ def check_manifest(evidence_dir, target_sha, expected_script_sha256, expected_va
 
     all_known_cids = {probe_cid, barrier_cid}
     reg_pairs = {}
-    reg_path = root / "worker-registry.jsonl"
-    if reg_path.exists():
-        reg_items, reg_err = load_jsonl_strict(reg_path)
+    if reader.exists("worker-registry.jsonl"):
+        reg_items, reg_err = load_jsonl_strict("worker-registry.jsonl", reader=reader)
         if not reg_err and reg_items:
             for rec in reg_items:
                 rcid = rec.get("container_id")
@@ -5127,11 +5325,11 @@ def check_manifest(evidence_dir, target_sha, expected_script_sha256, expected_va
                     all_known_cids.add(rcid)
                     if is_nonempty_str(rinst):
                         reg_pairs[rcid] = rinst
-    owned_path = root / "owned-containers.txt"
-    if not owned_path.exists():
+    owned_text = reader.read_text("owned-containers.txt")
+    if owned_text is None:
         return 2, "PARTIAL: missing owned-containers.txt"
     owned_pairs = {}
-    for ln_no, ln in enumerate(owned_path.read_text().splitlines(), 1):
+    for ln_no, ln in enumerate(owned_text.splitlines(), 1):
         stripped = ln.strip()
         if not stripped:
             continue
@@ -5156,7 +5354,7 @@ def check_manifest(evidence_dir, target_sha, expected_script_sha256, expected_va
     if final_inv_text is None:
         return 2, f"PARTIAL: missing final-inventory ({root / 'final-inventory.txt'})"
     rc, msg = _check_inventory(
-        root / "final-inventory.txt",
+        "final-inventory.txt",
         "final-inventory",
         all_run_instances,
         forbidden_cids=all_known_cids,
@@ -5164,14 +5362,15 @@ def check_manifest(evidence_dir, target_sha, expected_script_sha256, expected_va
     )
     if rc:
         return rc, msg
-    if not (root / "final-inventory.txt.stderr.log").exists():
+    if not reader.exists("final-inventory.txt.stderr.log"):
         return 2, "PARTIAL: missing final-inventory.txt.stderr.log"
 
     if scratch_leftovers:
         return 1, "FAIL: scratch directory contains leftover files or is a symlink"
 
+    _check_manifest_checkpoint(reader, "before_execution_order")
     # 2. Execution order reconciliation (37 gates with monotonic ts_ns).
-    order_recs, err = load_jsonl_strict(root / "execution-order.jsonl")
+    order_recs, err = load_jsonl_strict("execution-order.jsonl", reader=reader)
     if err:
         return err
     if len(order_recs) != len(EXPECTED_EXECUTION_ORDER):
@@ -5187,76 +5386,78 @@ def check_manifest(evidence_dir, target_sha, expected_script_sha256, expected_va
 
     # 3. Special G0/G1 gates.
     for fn in ("g0-worktree.stdout.log", "g0-worktree.stderr.log", "g0-kvm.stdout.log", "g0-kvm.stderr.log"):
-        if not (root / fn).exists():
+        if not reader.exists(fn):
             return 2, f"PARTIAL: missing {fn}"
-    rc, msg = _check_exit_zero(root / "g0-worktree.exitcode", "g0-worktree")
+    rc, msg = _check_exit_zero("g0-worktree.exitcode", "g0-worktree", reader=reader)
     if rc:
         return rc, msg
-    if "KVM functional: API version 12" not in (root / "g0-kvm.stdout.log").read_text():
+    if "KVM functional: API version 12" not in (reader.read_text("g0-kvm.stdout.log") or ""):
         return 1, "FAIL: g0-kvm.stdout.log missing KVM API version 12 confirmation"
-    rc, msg = _check_exit_zero(root / "g0-kvm.exitcode", "g0-kvm")
+    rc, msg = _check_exit_zero("g0-kvm.exitcode", "g0-kvm", reader=reader)
     if rc:
         return rc, msg
-    rc, msg = _check_pass_marker(root / "g0-kvm.validation.txt", "g0-kvm")
+    rc, msg = _check_pass_marker("g0-kvm.validation.txt", "g0-kvm", reader=reader)
     if rc:
         return rc, msg
 
-    if "synthetic worker diagnostics" not in (root / "g0-probe.stderr.log").read_text():
+    if "synthetic worker diagnostics" not in (reader.read_text("g0-probe.stderr.log") or ""):
         return 1, "FAIL: g0-probe.stderr.log missing 'synthetic worker diagnostics' boot marker"
     for ev_marker in ("g0-probe-event.validation.txt", "observer-barrier-event.validation.txt"):
-        rc, msg = _check_pass_marker(root / ev_marker, ev_marker)
+        rc, msg = _check_pass_marker(ev_marker, ev_marker, reader=reader)
         if rc:
             return rc, msg
-    rc, msg = _check_exit_zero(root / "g0-probe.exitcode", "g0-probe")
+    rc, msg = _check_exit_zero("g0-probe.exitcode", "g0-probe", reader=reader)
     if rc:
         return rc, msg
-    rc, msg = _check_pass_marker(root / "g0-probe.validation.txt", "g0-probe")
+    rc, msg = _check_pass_marker("g0-probe.validation.txt", "g0-probe", reader=reader)
     if rc:
         return rc, msg
 
-    rc, msg = _check_pass_marker(root / "g1-binary-size.validation.txt", "g1-binary-size")
+    rc, msg = _check_pass_marker("g1-binary-size.validation.txt", "g1-binary-size", reader=reader)
     if rc:
         return rc, msg
 
     # 4. Command gates.
     for gate in EXPECTED_CMD_GATES:
         for suffix in (".args.txt", ".stdout.log", ".stderr.log"):
-            if not (root / f"{gate}{suffix}").exists():
+            if not reader.exists(f"{gate}{suffix}"):
                 return 2, f"PARTIAL: missing {gate}{suffix}"
-        args_tokens = _parse_args_tokens(root / f"{gate}.args.txt")
+        args_tokens = _parse_args_tokens(f"{gate}.args.txt", reader=reader)
         if not args_tokens:
             return 1, f"FAIL: empty or unparseable {gate}.args.txt"
         rc, msg = _validate_cmd_gate_args(gate, args_tokens, target_sha, run_id, img_prov, bin_meta)
         if rc:
             return rc, msg
-        rc, msg = _check_exit_zero(root / f"{gate}.exitcode", gate)
+        rc, msg = _check_exit_zero(f"{gate}.exitcode", gate, reader=reader)
         if rc:
             return rc, msg
-        rc, msg = _check_pass_marker(root / f"{gate}.validation.txt", gate)
+        rc, msg = _check_pass_marker(f"{gate}.validation.txt", gate, reader=reader)
         if rc:
             return rc, msg
 
+    _check_manifest_checkpoint(reader, "before_json_gates")
     # 5. JSON gates (re-run underlying validators directly against canonical expectations).
     exp_gates_map = canonical_plan["gates"]
     for gate, kind, extra in EXPECTED_JSON_GATES:
         for suffix in (".args.txt", ".json", ".stderr.log", ".exitcode", ".post-inventory.txt", ".validation.txt"):
-            if not (root / f"{gate}{suffix}").exists():
+            if not reader.exists(f"{gate}{suffix}"):
                 return 2, f"PARTIAL: missing {gate}{suffix}"
-        rc, msg = _check_exit_zero(root / f"{gate}.exitcode", gate)
+        rc, msg = _check_exit_zero(f"{gate}.exitcode", gate, reader=reader)
         if rc:
             return rc, msg
         rc, msg = _check_inventory(
-            root / f"{gate}.post-inventory.txt",
+            f"{gate}.post-inventory.txt",
             f"{gate}.post-inventory",
             all_run_instances,
             forbidden_cids=all_known_cids,
+            reader=reader,
         )
         if rc:
             return rc, msg
-        rc, msg = _check_pass_marker(root / f"{gate}.validation.txt", gate)
+        rc, msg = _check_pass_marker(f"{gate}.validation.txt", gate, reader=reader)
         if rc:
             return rc, msg
-        tokens = _parse_args_tokens(root / f"{gate}.args.txt")
+        tokens = _parse_args_tokens(f"{gate}.args.txt", reader=reader)
         if not tokens:
             return 1, f"FAIL: empty or unparseable {gate}.args.txt"
         expected_script = EXPECTED_JSON_SCRIPTS[kind]
@@ -5289,13 +5490,13 @@ def check_manifest(evidence_dir, target_sha, expected_script_sha256, expected_va
         if kind == "native" and not _has_flag_value(tokens, "--accounts", str(extra)):
             return 1, f"FAIL: {gate}.args.txt missing --accounts {extra}"
 
-        json_path = str(root / f"{gate}.json")
+        json_path = f"{gate}.json"
         if kind == "microvm":
-            v_rc, v_msg = check_microvm(json_path)
+            v_rc, v_msg = check_microvm(json_path, reader=reader)
         elif kind == "google-worker":
-            v_rc, v_msg = check_google_worker(json_path)
+            v_rc, v_msg = check_google_worker(json_path, reader=reader)
         elif kind == "native":
-            v_rc, v_msg = check_native(json_path, extra)
+            v_rc, v_msg = check_native(json_path, extra, reader=reader)
         elif kind == "resource":
             v_rc, v_msg = check_resource(
                 json_path,
@@ -5307,29 +5508,33 @@ def check_manifest(evidence_dir, target_sha, expected_script_sha256, expected_va
                 extra,
                 spec["instance"],
                 expected_executable_path=str(retained_exe),
+                reader=reader,
             )
         else:
             return 1, f"FAIL: unknown gate kind {kind}"
         if v_rc != 0:
             return v_rc, f"FAIL: manifest re-validation failed for {gate}: {v_msg}"
 
+    _check_manifest_checkpoint(reader, "before_workers")
     # 6. Worker runtime reconciliation & final cleanup verification markers.
-    rc, msg = _check_pass_marker(root / "worker-runtime-reconciliation.validation.txt", "worker-runtime-reconciliation")
+    rc, msg = _check_pass_marker("worker-runtime-reconciliation.validation.txt", "worker-runtime-reconciliation", reader=reader)
     if rc:
         return rc, msg
     w_rc, w_msg = check_workers(
-        str(root / "worker-registry.jsonl"),
-        str(root / "podman-events.jsonl"),
+        "worker-registry.jsonl",
+        "podman-events.jsonl",
         canonical_plan,
         str(root),
+        reader=reader,
     )
     if w_rc != 0:
         return w_rc, f"FAIL: manifest worker reconciliation failed: {w_msg}"
 
-    rc, msg = _check_pass_marker(root / "cleanup-verification.validation.txt", "cleanup-verification")
+    rc, msg = _check_pass_marker("cleanup-verification.validation.txt", "cleanup-verification", reader=reader)
     if rc:
         return rc, msg
 
+    _check_manifest_checkpoint(reader, "before_return")
     return 0, f"PASS: manifest complete ({len(EXPECTED_MANIFEST_GATES)}/{len(EXPECTED_MANIFEST_GATES)} gates passed, artifacts and cleanup verified)"
 
 

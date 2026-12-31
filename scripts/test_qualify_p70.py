@@ -1000,12 +1000,26 @@ class BootstrapProvenanceAndElfTests(unittest.TestCase):
         tree = ast.parse(VALIDATOR.read_text(), filename=str(VALIDATOR))
         for node in ast.walk(tree):
             self.assertNotIsInstance(node, ast.Assert, "found assert in qualify_validate.py")
-        blocks = re.findall(r"<<'PY'[^\n]*\n(.*?)\nPY", RUNBOOK.read_text(), flags=re.S)
+        mtree = ast.parse((SCRIPTS / "measure_idle.py").read_text(), filename="measure_idle.py")
+        for node in ast.walk(mtree):
+            self.assertNotIsInstance(node, ast.Assert, "found assert in measure_idle.py")
+        runbook_text = RUNBOOK.read_text()
+        blocks = re.findall(r"<<'PY'[^\n]*\n(.*?)\nPY", runbook_text, flags=re.S)
         self.assertGreaterEqual(len(blocks), 7)
         for idx, block in enumerate(blocks, 1):
             bt = ast.parse(block, filename=f"qualify_p70.sh:block{idx}")
             for node in ast.walk(bt):
                 self.assertNotIsInstance(node, ast.Assert, f"found assert in runbook block {idx}")
+        # S4: inline `python3 -c '...'` snippets are scanned too (bash single quotes cannot nest).
+        inline = re.findall(r"python3\s+(?:-[A-Za-z]+\s+)*-c\s+'([^']*)'", runbook_text)
+        self.assertGreaterEqual(len(inline), 5)
+        self.assertTrue(any("retained_sha256" in snip for snip in inline), "retain-bin inline snippet not scanned")
+        for idx, snip in enumerate(inline, 1):
+            it = ast.parse(snip, filename=f"qualify_p70.sh:inline{idx}")
+            for node in ast.walk(it):
+                self.assertNotIsInstance(node, ast.Assert, f"found assert in runbook inline python3 -c snippet {idx}")
+        self.assertNotRegex(runbook_text, r"(?m)^\s*assert\b")
+        self.assertRegex(runbook_text, r"(?m)^unset PYTHONOPTIMIZE\b")
 
     def test_review4_p108_ancestor_symlink_and_permissive_evidence_rejected(self):
         with tempfile.TemporaryDirectory() as td:
@@ -4719,6 +4733,266 @@ class TestS4RetainBinAnchoredMetadata(unittest.TestCase):
         self.assertRegex(code, r'RETAIN_JSON=\$\(python3 "\$VALIDATOR_BIN" retain-bin --strip')
         blk = code[code.index("RETAIN_JSON="):code.index('write_ev_file "g1-binary-metadata.json"')]
         self.assertIn('"$RETAIN_JSON"', blk)
+
+
+def _s4_extract_retain_fields_snippet():
+    text = RUNBOOK.read_text()
+    m = re.search(r"RETAIN_FIELDS=\$\(python3 -c '\n(.*?)\n' \"\$RETAIN_JSON\"\)", text, flags=re.S)
+    if m is None:
+        raise AssertionError("retain-bin RETAIN_FIELDS inline snippet not found in qualify_p70.sh")
+    return m.group(1)
+
+
+class TestS4RetainFieldsOptimizedValidation(unittest.TestCase):
+    """S4: inline retain-bin JSON validation must not rely on assert (holds under -OO)."""
+
+    GOOD = {
+        "stripped": True,
+        "dest_name": "workspaces-mcp",
+        "source_sha256": "a" * 64,
+        "retained_sha256": "b" * 64,
+        "source_bytes": 1234,
+        "retained_bytes": 1000,
+    }
+
+    def _run(self, payload):
+        snippet = _s4_extract_retain_fields_snippet()
+        env = dict(os.environ)
+        env["PYTHONOPTIMIZE"] = "2"
+        raw = payload if isinstance(payload, str) else json.dumps(payload)
+        return subprocess.run(
+            [sys.executable, "-OO", "-c", snippet, raw],
+            capture_output=True, text=True, env=env, timeout=30,
+        )
+
+    def test_s4_retain_fields_snippet_has_no_assert(self):
+        tree = ast.parse(_s4_extract_retain_fields_snippet())
+        for node in ast.walk(tree):
+            self.assertNotIsInstance(node, ast.Assert)
+
+    def test_s4_retain_fields_accepts_valid_under_OO(self):
+        res = self._run(self.GOOD)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(res.stdout.split(), ["a" * 64, "b" * 64, "1000"])
+
+    def test_s4_retain_fields_rejects_invalid_under_OO(self):
+        cases = {
+            "stripped_false": dict(self.GOOD, stripped=False),
+            "stripped_truthy": dict(self.GOOD, stripped=1),
+            "stripped_missing": {k: v for k, v in self.GOOD.items() if k != "stripped"},
+            "dest_name": dict(self.GOOD, dest_name="mock_worker"),
+            "src_sha_nonhex": dict(self.GOOD, source_sha256="z" * 64),
+            "ret_sha_upper": dict(self.GOOD, retained_sha256="B" * 64),
+            "ret_sha_short": dict(self.GOOD, retained_sha256="b" * 63),
+            "ret_sha_trailing_nl": dict(self.GOOD, retained_sha256="b" * 64 + "\n"),
+            "src_sha_int": dict(self.GOOD, source_sha256=7),
+            "src_bytes_str": dict(self.GOOD, source_bytes="1234"),
+            "src_bytes_zero": dict(self.GOOD, source_bytes=0),
+            "ret_bytes_bool": dict(self.GOOD, retained_bytes=True),
+            "ret_bytes_float": dict(self.GOOD, retained_bytes=10.0),
+            "ret_bytes_neg": dict(self.GOOD, retained_bytes=-5),
+        }
+        for label, payload in cases.items():
+            with self.subTest(label=label):
+                res = self._run(payload)
+                self.assertNotEqual(res.returncode, 0, f"{label} accepted under -OO: {res.stdout!r}")
+                self.assertEqual(res.stdout, "")
+                self.assertIn("retain-bin JSON validation failed", res.stderr)
+        for label, raw in (("malformed", "{not json"), ("array", "[1, 2]"), ("empty", "")):
+            with self.subTest(label=label):
+                res = self._run(raw)
+                self.assertEqual(res.returncode, 1, res.stderr)
+                self.assertEqual(res.stdout, "")
+                self.assertIn("retain-bin JSON validation failed", res.stderr)
+
+
+class TestS4ManifestContinuousContainment(unittest.TestCase):
+    """S4: check_manifest reads every artifact through held, re-verified ev_fd/bin_fd anchors."""
+
+    def _ev(self, base):
+        ev = base / "anc" / "evidence"
+        ev.parent.mkdir(mode=0o700)
+        ResourceAndManifestTests()._build_valid_evidence_dir(ev)
+        return ev
+
+    def _manifest(self, ev, hook=None):
+        old = qv._CHECK_MANIFEST_RACE_HOOK
+        qv._CHECK_MANIFEST_RACE_HOOK = hook
+        try:
+            return qv.check_manifest(str(ev), COMMIT, SCRIPT_SHA, VALIDATOR_SHA)
+        finally:
+            qv._CHECK_MANIFEST_RACE_HOOK = old
+
+    def test_s4_manifest_hook_defaults_none_and_not_env_driven(self):
+        self.assertIsNone(qv._CHECK_MANIFEST_RACE_HOOK)
+        src = VALIDATOR.read_text()
+        self.assertIsNone(re.search(r"environ[^\n]*_CHECK_MANIFEST_RACE_HOOK", src))
+        assigns = re.findall(r"(?m)^\s*(?:qv\.)?_CHECK_MANIFEST_RACE_HOOK\s*=.*$", src)
+        self.assertEqual([a.strip() for a in assigns], ["_CHECK_MANIFEST_RACE_HOOK = None"])
+
+    def test_s4_manifest_valid_passes_in_process_and_cli(self):
+        with tempfile.TemporaryDirectory(prefix="wsmcp-s4cm-ok-") as td:
+            ev = self._ev(pathlib.Path(td))
+            stages = []
+            rc, msg = self._manifest(ev, hook=lambda stage, ev_fd, bin_fd: stages.append(stage))
+            self.assertEqual(rc, 0, msg)
+            self.assertIn("(37/37 gates passed", msg)
+            for st in ("start", "before_binaries", "after_binaries", "before_json_gates", "before_workers", "before_return"):
+                self.assertIn(st, stages)
+            res = run_validator("manifest", str(ev), COMMIT, SCRIPT_SHA, VALIDATOR_SHA)
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+
+    def test_s4_manifest_has_no_raw_pathname_artifact_reads(self):
+        src = VALIDATOR.read_text()
+        a = src.index("def check_manifest(")
+        b = src.index("\ndef main():")
+        seg = src[a:b]
+        for bad in (".read_text()", ".exists()", ".is_symlink()", ".is_file()", "sha256_file(", ".stat()", "open(root", "load_json_result(root", "load_jsonl_strict(root"):
+            self.assertNotIn(bad, seg, f"raw pathname access {bad!r} inside check_manifest")
+        self.assertIsNone(re.search(r"root / (?!'(?:baseline|final)-inventory\.txt'|\"bin\" / \"workspaces-mcp\")", seg))
+
+    def test_s4_manifest_leaf_symlinks_rejected_fail_closed(self):
+        targets = (
+            "g0-provenance.json",
+            "g1-binary-metadata.json",
+            "bin/workspaces-mcp",
+            "bin/mock_worker",
+            "cleanup-status.json",
+            "owned-containers.txt",
+            "g2-microvm.json",
+            "podman-events.jsonl",
+            "worker-registry.jsonl",
+            "execution-order.jsonl",
+            "g0-storage.txt",
+            "g2-mock-readelf-h.stdout.log",
+            "g2-mock-image-inspect.json",
+            "g0-kvm.stdout.log",
+            "g1-fmt.args.txt",
+            "g2-microvm.post-inventory.txt",
+            "baseline-inventory.txt.stderr.log",
+            "g3-idle-synthetic.json",
+        )
+        for rel in targets:
+            with self.subTest(rel=rel), tempfile.TemporaryDirectory(prefix="wsmcp-s4cm-sym-") as td:
+                base = pathlib.Path(td)
+                ev = self._ev(base)
+                victim = ev / rel
+                self.assertTrue(victim.is_file(), rel)
+                outside = base / "outside"
+                outside.mkdir(exist_ok=True)
+                moved = outside / victim.name
+                os.rename(victim, moved)
+                os.symlink(moved, victim)
+                rc, msg = self._manifest(ev)
+                self.assertEqual(rc, 1, f"{rel}: {msg}")
+                self.assertTrue(msg.startswith("FAIL"), msg)
+                res = run_validator("manifest", str(ev), COMMIT, SCRIPT_SHA, VALIDATOR_SHA) if rel in ("bin/workspaces-mcp", "g2-microvm.json") else None
+                if res is not None:
+                    self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+
+    def test_s4_manifest_dangling_symlink_and_fifo_rejected(self):
+        with tempfile.TemporaryDirectory(prefix="wsmcp-s4cm-fifo-") as td:
+            base = pathlib.Path(td)
+            ev = self._ev(base)
+            (ev / "g0-libkrun.txt").unlink()
+            os.symlink(base / "does-not-exist", ev / "g0-libkrun.txt")
+            rc, msg = self._manifest(ev)
+            self.assertEqual(rc, 1, msg)
+        with tempfile.TemporaryDirectory(prefix="wsmcp-s4cm-fifo-") as td:
+            base = pathlib.Path(td)
+            ev = self._ev(base)
+            (ev / "g0-kvm.stderr.log").unlink()
+            os.mkfifo(ev / "g0-kvm.stderr.log", 0o600)
+            rc, msg = self._manifest(ev)
+            self.assertEqual(rc, 1, msg)
+
+    def test_s4_manifest_genuinely_missing_stays_partial(self):
+        for rel in ("g0-krun-path.txt", "bin/mock_worker", "bin/workspaces-mcp", "owned-containers.txt", "g4-google-worker.stderr.log"):
+            with self.subTest(rel=rel), tempfile.TemporaryDirectory(prefix="wsmcp-s4cm-miss-") as td:
+                ev = self._ev(pathlib.Path(td))
+                (ev / rel).unlink()
+                rc, msg = self._manifest(ev)
+                self.assertEqual(rc, 2, msg)
+
+    def test_s4_manifest_bin_dir_symlink_or_missing_fails_closed(self):
+        with tempfile.TemporaryDirectory(prefix="wsmcp-s4cm-bindir-") as td:
+            base = pathlib.Path(td)
+            ev = self._ev(base)
+            os.rename(ev / "bin", base / "bin-real")
+            os.symlink(base / "bin-real", ev / "bin")
+            rc, msg = self._manifest(ev)
+            self.assertEqual(rc, 1, msg)
+
+    def _race(self, mutate, at_stage):
+        with tempfile.TemporaryDirectory(prefix="wsmcp-s4cm-race-") as td:
+            base = pathlib.Path(td)
+            ev = self._ev(base)
+            fired = []
+
+            def hook(stage, ev_fd, bin_fd):
+                if stage == at_stage and not fired:
+                    fired.append(stage)
+                    mutate(base, ev)
+
+            rc, msg = self._manifest(ev, hook=hook)
+            self.assertEqual(fired, [at_stage])
+            return rc, msg
+
+    def test_s4_manifest_mid_run_ancestor_replacement_fails_closed(self):
+        import shutil
+
+        def swap_ancestor(base, ev):
+            os.rename(base / "anc", base / "anc-old")
+            shutil.copytree(base / "anc-old", base / "anc", symlinks=True)
+
+        def move_ancestor(base, ev):
+            os.rename(base / "anc", base / "anc-moved")
+
+        for stage in ("after_binaries", "before_json_gates", "before_workers", "before_return"):
+            for mut in (swap_ancestor, move_ancestor):
+                with self.subTest(stage=stage, mut=mut.__name__):
+                    rc, msg = self._race(mut, stage)
+                    self.assertEqual(rc, 1, msg)
+                    self.assertIn("FAIL", msg)
+
+    def test_s4_manifest_mid_run_bin_replacement_fails_closed(self):
+        import shutil
+
+        def swap_bin(base, ev):
+            os.rename(ev / "bin", ev / "bin-old")
+            shutil.copytree(ev / "bin-old", ev / "bin")
+            os.chmod(ev / "bin", 0o700)
+
+        def symlink_bin(base, ev):
+            os.rename(ev / "bin", base / "bin-elsewhere")
+            os.symlink(base / "bin-elsewhere", ev / "bin")
+
+        for stage in ("start", "before_binaries", "after_binaries", "before_workers", "before_return"):
+            for mut in (swap_bin, symlink_bin):
+                with self.subTest(stage=stage, mut=mut.__name__):
+                    rc, msg = self._race(mut, stage)
+                    self.assertEqual(rc, 1, msg)
+                    self.assertIn("FAIL", msg)
+
+    def test_s4_manifest_mid_run_leaf_swap_to_symlink_fails_closed(self):
+        def swap_leaf(base, ev):
+            victim = ev / "podman-events.jsonl"
+            os.rename(victim, base / "events-outside.jsonl")
+            os.symlink(base / "events-outside.jsonl", victim)
+
+        rc, msg = self._race(swap_leaf, "before_workers")
+        self.assertEqual(rc, 1, msg)
+
+    def test_s4_subvalidator_cli_paths_still_work(self):
+        with tempfile.TemporaryDirectory(prefix="wsmcp-s4cm-cli-") as td:
+            ev = self._ev(pathlib.Path(td))
+            res = run_validator("microvm", str(ev / "g2-microvm.json"))
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            res = run_validator(
+                "workers", str(ev / "worker-registry.jsonl"), str(ev / "podman-events.jsonl"),
+                str(ev / "gate-expectations.json"), str(ev),
+            )
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
 
 
 if __name__ == "__main__":

@@ -36,6 +36,8 @@ unset RUSTFLAGS CARGO_ENCODED_RUSTFLAGS RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER \
   GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_ALTERNATE_OBJECT_DIRECTORIES \
   GIT_OBJECT_DIRECTORY GIT_COMMON_DIR GIT_CONFIG_GLOBAL GIT_CONFIG_SYSTEM \
   GIT_CONFIG_NOSYSTEM GIT_CONFIG_COUNT GIT_CONFIG_PARAMETERS GIT_CONFIG || true
+# S4: Python validation must never depend on assert; also refuse optimize mode.
+unset PYTHONOPTIMIZE || true
 while IFS='=' read -r var_name _; do
   case "$var_name" in
     CARGO_HOME) ;;
@@ -770,13 +772,29 @@ STRIPPED_BIN="$EVIDENCE_DIR/bin/workspaces-mcp"
 RETAIN_JSON=$(python3 "$VALIDATOR_BIN" retain-bin --strip "$EVIDENCE_DIR" "$RELEASE_BIN" "workspaces-mcp")
 RETAIN_FIELDS=$(python3 -c '
 import json, re, sys
-d = json.loads(sys.argv[1])
+try:
+    d = json.loads(sys.argv[1])
+except ValueError:
+    sys.stderr.write("retain-bin JSON validation failed: malformed JSON\n")
+    sys.exit(1)
 h = re.compile(r"^[0-9a-f]{64}$")
-assert d.get("stripped") is True and d.get("dest_name") == "workspaces-mcp"
+def fail(msg):
+    sys.stderr.write("retain-bin JSON validation failed: " + msg + "\n")
+    sys.exit(1)
+if not isinstance(d, dict):
+    fail("payload is not an object")
+if d.get("stripped") is not True:
+    fail("stripped flag is not true")
+if d.get("dest_name") != "workspaces-mcp":
+    fail("unexpected dest_name")
 for k in ("source_sha256", "retained_sha256"):
-    assert isinstance(d.get(k), str) and h.match(d[k]), k
+    v = d.get(k)
+    if not (isinstance(v, str) and h.fullmatch(v)):
+        fail("invalid " + k)
 for k in ("source_bytes", "retained_bytes"):
-    assert type(d.get(k)) is int and d[k] > 0, k
+    v = d.get(k)
+    if not (type(v) is int and v > 0):
+        fail("invalid " + k)
 print(d["source_sha256"], d["retained_sha256"], d["retained_bytes"])
 ' "$RETAIN_JSON")
 read -r BIN_SHA256 STRIPPED_SHA256 BIN_BYTES <<<"$RETAIN_FIELDS"
