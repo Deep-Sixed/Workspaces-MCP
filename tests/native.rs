@@ -491,3 +491,74 @@ fn replacement_cannot_inherit_a_pending_login() {
     assert!(!ok && text.contains("changed or removed"), "{text}");
     assert!(!rig.dir.join("accounts/alpha.json").exists());
 }
+
+#[test]
+fn cancelling_one_call_does_not_drop_overlapping_relay_connections() {
+    let echo = Echo::start();
+    let rig = signed_in(&echo);
+    // Warm up the worker first so both threads overlap on the same live worker.
+    assert_eq!(
+        data(&rig.connect("alpha").scenario("relay_echo", json!({})))["echoed"],
+        5
+    );
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_canceller = stop.clone();
+    std::thread::scope(|s| {
+        let rig = &rig;
+        s.spawn(move || {
+            let mut c = rig.connect("alpha");
+            for _ in 0..1000 {
+                if stop_canceller.load(Ordering::SeqCst) {
+                    break;
+                }
+                let id = c.begin_scenario("sleep", json!({"ms": 50}));
+                c.write(&json!({
+                    "jsonrpc": "2.0",
+                    "method": "notifications/cancelled",
+                    "params": {"requestId": id},
+                }));
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        });
+        let mut reader = rig.connect("alpha");
+        for _ in 0..40 {
+            let r = reader.scenario("relay_echo", json!({"size": 16_384}));
+            assert_eq!(
+                data(&r)["echoed"],
+                16_384,
+                "overlapping cancel killed active relay: {r}"
+            );
+        }
+        stop.store(true, Ordering::SeqCst);
+    });
+    wait_for("all echo connections to close", || {
+        echo.open.load(Ordering::SeqCst) == 0
+    });
+}
+
+#[test]
+fn interrupted_native_login_removes_its_container() {
+    let echo = Echo::start();
+    let rig = echo.rig("");
+    // Even a container that ignores stdin EOF and shutdown must be force-removed.
+    fs::write(rig.dir.join("stubborn"), "").unwrap();
+    for sig in ["-INT", "-TERM"] {
+        let mut sign_in = begin_sign_in(&rig);
+        assert_eq!(rig.containers().len(), 1, "login container did not start");
+        let pid = sign_in.process.id().to_string();
+        assert!(
+            Command::new("kill")
+                .args([sig, &pid])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let status = sign_in.process.wait().unwrap();
+        assert!(!status.success(), "interrupted login succeeded on {sig}");
+        assert!(
+            rig.containers().is_empty(),
+            "interrupted login left orphaned container after {sig}: {:?}",
+            rig.containers()
+        );
+    }
+}

@@ -77,9 +77,32 @@ pub fn may_reach(operations: &[String], host: &str, port: u16) -> bool {
     port == 443 && known(operations).any(|op| op.host() == host || host == SERVICE)
 }
 
+impl Save {
+    #[cfg(test)]
+    pub(crate) fn token_for_test(data: &str) -> Self {
+        Self {
+            name: FileName::Token,
+            data: Some(data.to_owned()),
+        }
+    }
+}
+
 impl Files {
     pub fn signed_in(&self) -> bool {
         self.key.is_some() && self.token.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_for_test(key: &str, token: &str) -> Self {
+        Self {
+            key: Some(key.to_owned()),
+            token: Some(token.to_owned()),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn token_for_test(&self) -> Option<&str> {
+        self.token.as_deref()
     }
 
     fn set(&mut self, save: Save) {
@@ -108,24 +131,24 @@ impl Login {
 
     pub fn store(&self, path: &Path) -> Result<(), String> {
         let _lock = lock(path)?;
+        self.write(path)
+    }
+
+    /// Write the login while the caller already holds its lock file.
+    pub fn write(&self, path: &Path) -> Result<(), String> {
         private::write(path, self).map_err(|e| format!("cannot write {}: {e}", path.display()))
     }
 }
 
-/// Signing in again and a worker saving a renewed login must not overlap.
-pub fn lock(path: &Path) -> Result<File, String> {
+pub fn lock_path(path: &Path) -> PathBuf {
     let mut name = path.as_os_str().to_owned();
     name.push(".lock");
-    let file = private::open_lock(Path::new(&name))?;
-    file.lock().map_err(|e| e.to_string())?;
-    // A remover may have unlinked the lock while we were waiting.
-    use std::os::unix::fs::MetadataExt;
-    let held = file.metadata().map_err(|e| e.to_string())?;
-    let current = std::fs::symlink_metadata(Path::new(&name)).map_err(|e| e.to_string())?;
-    if (held.dev(), held.ino()) != (current.dev(), current.ino()) {
-        return Err("login lock was replaced".into());
-    }
-    Ok(file)
+    PathBuf::from(name)
+}
+
+/// Signing in again and a worker saving a renewed login must not overlap.
+pub fn lock(path: &Path) -> Result<File, String> {
+    private::lock(&lock_path(path))
 }
 
 /// What one native worker holds: the login it was started with.
@@ -135,10 +158,28 @@ pub struct Session {
     files: Mutex<Files>,
     purpose: Purpose,
     began: (Instant, SystemTime),
+    /// Synchronizes credential disk commits with worker retirement (`close`).
+    ///
+    /// Invariant:
+    /// - Every `Serve` disk commit holds `commit` (confirming `*closed == false`)
+    ///   across the entire lock acquisition, generation check, and atomic write.
+    /// - `Session::close()` acquires `commit` and sets `*closed = true`, so it
+    ///   cannot return while any disk publication is in flight, and no commit
+    ///   can begin or publish after `close()` returns.
+    /// - Lock ordering is strictly acyclic:
+    ///   `Session::files` -> `Session::commit` -> `private::lock` (`accounts/.lock`).
+    ///   Holders of `accounts/.lock` (`accounts::add/set/remove`, `login`) drop
+    ///   it before contacting the controller and never acquire `Session::commit`.
+    commit: Mutex<bool>,
+    #[cfg(test)]
+    pub(crate) close_waiters: std::sync::atomic::AtomicUsize,
 }
 
 enum Purpose {
-    Serve(PathBuf),
+    Serve {
+        path: PathBuf,
+        lock: PathBuf,
+    },
     /// Nothing is stored until the whole sign-in has succeeded.
     SignIn {
         port: u16,
@@ -147,13 +188,16 @@ enum Purpose {
 }
 
 impl Session {
-    pub fn serve(login: Login, path: PathBuf) -> Self {
+    pub fn serve(login: Login, path: PathBuf, lock: PathBuf) -> Self {
         Self {
             generation: login.generation,
             scopes: login.scopes,
             files: Mutex::new(login.files),
-            purpose: Purpose::Serve(path),
+            purpose: Purpose::Serve { path, lock },
             began: (Instant::now(), SystemTime::now()),
+            commit: Mutex::new(false),
+            #[cfg(test)]
+            close_waiters: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
@@ -172,7 +216,24 @@ impl Session {
                 address: Mutex::new(Some(address)),
             },
             began: (Instant::now(), SystemTime::now()),
+            commit: Mutex::new(false),
+            #[cfg(test)]
+            close_waiters: std::sync::atomic::AtomicUsize::new(0),
         }
+    }
+
+    /// Wait for any in-flight credential commit to finish and prevent any
+    /// subsequent commit from publishing to disk after the worker is closed.
+    /// Idempotent across concurrent callers.
+    pub fn close(&self) {
+        #[cfg(test)]
+        self.close_waiters
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let mut closed = self.commit.lock().unwrap();
+        #[cfg(test)]
+        self.close_waiters
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        *closed = true;
     }
 
     /// Whether the computer slept while this worker ran. The guest's clock stood
@@ -187,7 +248,7 @@ impl Session {
 
     pub fn port(&self) -> Option<u16> {
         match self.purpose {
-            Purpose::Serve(_) => None,
+            Purpose::Serve { .. } => None,
             Purpose::SignIn { port, .. } => Some(port),
         }
     }
@@ -208,21 +269,71 @@ impl Session {
     }
 
     pub fn save(&self, save: Save) -> Result<(), &'static str> {
+        self.save_with_hooks(save, || {}, || {})
+    }
+
+    #[cfg(test)]
+    fn save_with_hook(&self, save: Save, before_lock: impl FnOnce()) -> Result<(), &'static str> {
+        self.save_with_hooks(save, before_lock, || {})
+    }
+
+    #[cfg(test)]
+    pub(crate) fn save_with_hooks(
+        &self,
+        save: Save,
+        before_lock: impl FnOnce(),
+        before_write: impl FnOnce(),
+    ) -> Result<(), &'static str> {
+        self.save_with_hooks_inner(save, before_lock, before_write)
+    }
+
+    #[cfg(not(test))]
+    fn save_with_hooks(
+        &self,
+        save: Save,
+        before_lock: impl FnOnce(),
+        before_write: impl FnOnce(),
+    ) -> Result<(), &'static str> {
+        self.save_with_hooks_inner(save, before_lock, before_write)
+    }
+
+    fn save_with_hooks_inner(
+        &self,
+        save: Save,
+        before_lock: impl FnOnce(),
+        before_write: impl FnOnce(),
+    ) -> Result<(), &'static str> {
         if save.data.as_ref().is_some_and(|d| d.len() > MAX_STORED) {
             return Err("worker sent an oversized login");
         }
         let mut files = self.files.lock().unwrap();
         files.set(save);
-        let Purpose::Serve(path) = &self.purpose else {
+        let Purpose::Serve { path, lock } = &self.purpose else {
             return Ok(());
         };
         let store = || {
-            let _lock = lock(path)?;
+            let closed = self.commit.lock().unwrap();
+            if *closed {
+                return Err("the worker was retired".into());
+            }
+            if !path.try_exists().map_err(|e| e.to_string())? {
+                return Err("the workspace login was removed".into());
+            }
+            // Release `commit` across the test-only `before_lock` hook so tests
+            // can exercise closure before credential-lock acquisition.
+            drop(closed);
+            before_lock();
+            let closed = self.commit.lock().unwrap();
+            if *closed {
+                return Err("the worker was retired".into());
+            }
+            let _lock = private::lock(lock)?;
             let mut login = Login::load(path)?;
             if login.generation != self.generation {
                 return Err("the workspace signed in again".into());
             }
             login.files = files.clone();
+            before_write();
             private::write(path, &login).map_err(|e| e.to_string())
         };
         store().map_err(|e: String| {
@@ -350,5 +461,371 @@ mod tests {
         assert!(!lags(s(600), Some(s(630))));
         assert!(lags(s(600), Some(s(4200))));
         assert!(!lags(s(600), None));
+    }
+
+    #[test]
+    fn concurrent_removal_leaves_no_account_lock_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "wsmcp-lock-race-{}",
+            crate::worker::random_hex(12).unwrap()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("extra.json");
+        let shared_lock = dir.join(".lock");
+        let login = Login::new(
+            "gen-1".into(),
+            set(&["https://www.googleapis.com/auth/calendar.readonly"]),
+            Files {
+                key: Some("a2V5".into()),
+                token: Some("dG9rZW4=".into()),
+            },
+        );
+        {
+            let _lock = private::lock(&shared_lock).unwrap();
+            login.write(&path).unwrap();
+        }
+        let session = Session::serve(login, path.clone(), shared_lock.clone());
+
+        // Normal renewal under the shared directory lock succeeds and creates no
+        // per-account lock file.
+        session
+            .save(Save {
+                name: FileName::Token,
+                data: Some("cmVuZXdlZC0x".into()),
+            })
+            .unwrap();
+        assert!(!lock_path(&path).exists());
+
+        // Deterministically simulate `accounts::remove` completing right between
+        // `try_exists()` and acquiring the lock in `Session::save()`.
+        let result = session.save_with_hook(
+            Save {
+                name: FileName::Token,
+                data: Some("cmVuZXdlZC0y".into()),
+            },
+            || {
+                let _lock = private::lock(&shared_lock).unwrap();
+                let _ = std::fs::remove_file(&path);
+            },
+        );
+        assert!(result.is_err());
+
+        let leftovers: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .filter(|name| name.starts_with("extra."))
+            .collect();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            leftovers.is_empty(),
+            "stale renewal recreated account files after removal: {leftovers:?}"
+        );
+    }
+
+    #[test]
+    fn renewal_waiting_on_removal_lock_leaves_no_account_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "wsmcp-lock-wait-{}",
+            crate::worker::random_hex(12).unwrap()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("extra.json");
+        let shared_lock = dir.join(".lock");
+        let login = Login::new(
+            "gen-1".into(),
+            set(&["https://www.googleapis.com/auth/calendar.readonly"]),
+            Files {
+                key: Some("a2V5".into()),
+                token: Some("dG9rZW4=".into()),
+            },
+        );
+        {
+            let _lock = private::lock(&shared_lock).unwrap();
+            login.write(&path).unwrap();
+        }
+        let session = Session::serve(login, path.clone(), shared_lock.clone());
+
+        // Hold the shared lock while a renewal thread passes `try_exists()` and
+        // blocks waiting for `accounts/.lock`, then delete the login and release.
+        let held = private::lock(&shared_lock).unwrap();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let saver = std::thread::spawn(move || {
+            session.save_with_hook(
+                Save {
+                    name: FileName::Token,
+                    data: Some("bGF0ZQ==".into()),
+                },
+                || {
+                    let _ = entered_tx.send(());
+                },
+            )
+        });
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("renewal thread did not reach lock");
+        std::fs::remove_file(&path).unwrap();
+        drop(held);
+
+        assert!(saver.join().unwrap().is_err());
+        let leftovers: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .filter(|name| name.starts_with("extra."))
+            .collect();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            leftovers.is_empty(),
+            "renewal unblocked after removal left account files: {leftovers:?}"
+        );
+    }
+
+    #[test]
+    fn retired_worker_blocked_renewal_cannot_overwrite_replacement_worker_credentials() {
+        let dir = std::env::temp_dir().join(format!(
+            "wsmcp-retired-save-{}",
+            crate::worker::random_hex(12).unwrap()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("extra.json");
+        let shared_lock = dir.join(".lock");
+        let login = Login::new(
+            "gen-1".into(),
+            set(&["https://www.googleapis.com/auth/calendar.readonly"]),
+            Files {
+                key: Some("a2V5".into()),
+                token: Some("aW5pdA==".into()),
+            },
+        );
+        {
+            let _lock = private::lock(&shared_lock).unwrap();
+            login.write(&path).unwrap();
+        }
+
+        // Worker 1 starts a credential renewal and blocks before acquiring the lock.
+        let worker1 = std::sync::Arc::new(Session::serve(login, path.clone(), shared_lock.clone()));
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let w1 = worker1.clone();
+        let stale_writer = std::thread::spawn(move || {
+            w1.save_with_hook(
+                Save {
+                    name: FileName::Token,
+                    data: Some("c3RhbGUtZnJvbS13MQ==".into()),
+                },
+                move || {
+                    entered_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                },
+            )
+        });
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("worker 1 did not reach lock boundary");
+
+        // Worker 1 is retired (`Worker::close` closes its session) and a
+        // replacement worker starts with the same login generation and persists
+        // a newer renewed token.
+        worker1.close();
+        let worker2 = Session::serve(
+            Login::load(&path).unwrap(),
+            path.clone(),
+            shared_lock.clone(),
+        );
+        worker2
+            .save(Save {
+                name: FileName::Token,
+                data: Some("bmV3ZXItZnJvbS13Mg==".into()),
+            })
+            .unwrap();
+
+        // Release worker 1's blocked writer: it must not clobber worker 2's token.
+        release_tx.send(()).unwrap();
+        let stale_result = stale_writer.join().unwrap();
+        let stored = Login::load(&path).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            stale_result.is_err(),
+            "retired worker 1 save unexpectedly succeeded"
+        );
+        assert_eq!(
+            stored.files.token.as_deref(),
+            Some("bmV3ZXItZnJvbS13Mg=="),
+            "retired worker 1 overwrote replacement worker 2's newer credentials"
+        );
+    }
+
+    #[test]
+    fn close_synchronizes_with_in_flight_disk_publication_and_replacement_startup() {
+        let dir = std::env::temp_dir().join(format!(
+            "wsmcp-commit-sync-{}",
+            crate::worker::random_hex(12).unwrap()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("extra.json");
+        let shared_lock = dir.join(".lock");
+        let login = Login::new(
+            "gen-1".into(),
+            set(&["https://www.googleapis.com/auth/calendar.readonly"]),
+            Files {
+                key: Some("a2V5".into()),
+                token: Some("aW5pdA==".into()),
+            },
+        );
+        {
+            let _lock = private::lock(&shared_lock).unwrap();
+            login.write(&path).unwrap();
+        }
+
+        let worker1 = std::sync::Arc::new(Session::serve(login, path.clone(), shared_lock.clone()));
+        let (at_write_tx, at_write_rx) = std::sync::mpsc::channel();
+        let (finish_tx, finish_rx) = std::sync::mpsc::channel();
+        let w1 = worker1.clone();
+        let in_flight = std::thread::spawn(move || {
+            w1.save_with_hooks(
+                Save {
+                    name: FileName::Token,
+                    data: Some("d29ya2VyMQ==".into()),
+                },
+                || {},
+                move || {
+                    at_write_tx.send(()).unwrap();
+                    finish_rx.recv().unwrap();
+                },
+            )
+        });
+        at_write_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("worker 1 did not reach pre-write boundary");
+
+        // Trigger retirement and replacement startup while worker 1 is after its
+        // closed-state check and immediately before disk publication.
+        let (close_done_tx, close_done_rx) = std::sync::mpsc::channel();
+        let w1_close = worker1.clone();
+        let path_rep = path.clone();
+        let lock_rep = shared_lock.clone();
+        let retire_and_replace = std::thread::spawn(move || {
+            w1_close.close();
+            close_done_tx.send(()).unwrap();
+            let loaded = Login::load(&path_rep).unwrap();
+            let saw = loaded.files.token.clone();
+            let worker2 = Session::serve(loaded, path_rep, lock_rep);
+            worker2
+                .save(Save {
+                    name: FileName::Token,
+                    data: Some("d29ya2VyMg==".into()),
+                })
+                .unwrap();
+            saw
+        });
+
+        // `close()` must remain blocked while worker 1's commit is in flight.
+        assert!(worker1.commit.try_lock().is_err());
+        assert!(close_done_rx.try_recv().is_err());
+
+        // Release disk publication; retirement must then complete and replacement
+        // must observe worker 1's committed token before writing its own.
+        finish_tx.send(()).unwrap();
+        assert!(in_flight.join().unwrap().is_ok());
+        close_done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("close did not complete after commit finished");
+        let replacement_saw = retire_and_replace.join().unwrap();
+        assert_eq!(replacement_saw.as_deref(), Some("d29ya2VyMQ=="));
+
+        // Any subsequent write from retired worker 1 must be rejected and leave
+        // replacement worker 2's credentials untouched.
+        assert!(
+            worker1
+                .save(Save {
+                    name: FileName::Token,
+                    data: Some("c3RhbGU=".into()),
+                })
+                .is_err()
+        );
+        let final_login = Login::load(&path).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(final_login.files.token.as_deref(), Some("d29ya2VyMg=="));
+    }
+
+    #[test]
+    fn concurrent_duplicate_close_calls_both_wait_for_in_flight_commit() {
+        let dir = std::env::temp_dir().join(format!(
+            "wsmcp-dup-close-{}",
+            crate::worker::random_hex(12).unwrap()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("extra.json");
+        let shared_lock = dir.join(".lock");
+        let login = Login::new(
+            "gen-1".into(),
+            set(&["https://www.googleapis.com/auth/calendar.readonly"]),
+            Files {
+                key: Some("a2V5".into()),
+                token: Some("aW5pdA==".into()),
+            },
+        );
+        {
+            let _lock = private::lock(&shared_lock).unwrap();
+            login.write(&path).unwrap();
+        }
+
+        let worker1 = std::sync::Arc::new(Session::serve(login, path.clone(), shared_lock.clone()));
+        let (at_write_tx, at_write_rx) = std::sync::mpsc::channel();
+        let (finish_tx, finish_rx) = std::sync::mpsc::channel();
+        let w1 = worker1.clone();
+        let writer = std::thread::spawn(move || {
+            w1.save_with_hooks(
+                Save {
+                    name: FileName::Token,
+                    data: Some("Y29tbWl0".into()),
+                },
+                || {},
+                move || {
+                    at_write_tx.send(()).unwrap();
+                    finish_rx.recv().unwrap();
+                },
+            )
+        });
+        at_write_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("writer did not reach pre-write boundary");
+
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(3));
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let mut closers = Vec::new();
+        for id in 0..2 {
+            let b = barrier.clone();
+            let s = worker1.clone();
+            let tx = done_tx.clone();
+            closers.push(std::thread::spawn(move || {
+                b.wait();
+                s.close();
+                tx.send(id).unwrap();
+            }));
+        }
+        barrier.wait();
+        assert!(worker1.commit.try_lock().is_err());
+        assert!(done_rx.try_recv().is_err());
+
+        finish_tx.send(()).unwrap();
+        assert!(writer.join().unwrap().is_ok());
+        for c in closers {
+            c.join().unwrap();
+        }
+        let mut completed = vec![
+            done_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            done_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+        ];
+        completed.sort();
+        assert_eq!(completed, [0, 1]);
+        assert!(
+            worker1
+                .save(Save {
+                    name: FileName::Token,
+                    data: Some("bGF0ZQ==".into()),
+                })
+                .is_err()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -8,8 +8,9 @@ use base64::prelude::BASE64_STANDARD;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::HashMap;
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -41,10 +42,10 @@ struct State {
 }
 
 struct Connection {
-    cancelled: Arc<std::sync::atomic::AtomicBool>,
     input: SyncSender<Vec<u8>>,
     /// Set once connected.
     stream: Option<TcpStream>,
+    cancelled: Arc<AtomicBool>,
 }
 
 #[derive(Deserialize)]
@@ -91,20 +92,23 @@ impl Relay {
                 }
                 // The guest sends one chunk and then waits until it is written.
                 let (input, chunks) = sync_channel(1);
+                let cancelled = Arc::new(AtomicBool::new(false));
                 let stream = None;
                 state.open.insert(
                     id,
                     Connection {
                         input,
                         stream,
-                        cancelled: Arc::default(),
+                        cancelled: cancelled.clone(),
                     },
                 );
                 let (relay, slot) = (self.clone(), self.slots.clone());
                 std::thread::spawn(move || {
                     let _slot = slot;
                     if permitted(&host, port) {
-                        relay.run(id, &host, port, &chunks);
+                        if !cancelled.load(Ordering::SeqCst) {
+                            relay.run(id, &host, port, &chunks, cancelled);
+                        }
                     } else {
                         relay.close(id, "this host is not allowed");
                     }
@@ -127,28 +131,43 @@ impl Relay {
                 }
             }
             Message::Close {} => {
-                self.end(state.open.remove(&id));
+                let removed = state.open.remove(&id);
+                drop(state);
+                self.abort(id, removed);
                 Ok(())
             }
         }
     }
 
-    fn connect(&self, host: &str, port: u16) -> Option<TcpStream> {
+    fn connect(&self, host: &str, port: u16, cancelled: &AtomicBool) -> Option<TcpStream> {
+        if cancelled.load(Ordering::SeqCst) {
+            return None;
+        }
         let addresses: Vec<SocketAddr> = match self.test_server {
             Some(address) => vec![address],
             None => (host, port).to_socket_addrs().ok()?.take(4).collect(),
         };
-        let stream = addresses
-            .iter()
-            .find_map(|a| TcpStream::connect_timeout(a, CONNECT_TIMEOUT).ok())?;
+        let stream = addresses.iter().find_map(|a| {
+            if cancelled.load(Ordering::SeqCst) {
+                return None;
+            }
+            TcpStream::connect_timeout(a, CONNECT_TIMEOUT).ok()
+        })?;
         stream.set_nodelay(true).ok()?;
         stream.set_write_timeout(Some(WRITE_TIMEOUT)).ok()?;
         Some(stream)
     }
 
-    fn run(self: Arc<Self>, id: u64, host: &str, port: u16, chunks: &Receiver<Vec<u8>>) {
+    fn run(
+        self: Arc<Self>,
+        id: u64,
+        host: &str,
+        port: u16,
+        chunks: &Receiver<Vec<u8>>,
+        cancelled: Arc<AtomicBool>,
+    ) {
         let both = self
-            .connect(host, port)
+            .connect(host, port, &cancelled)
             .and_then(|s| Some((s.try_clone().ok()?, s.try_clone().ok()?, s)));
         let Some((reader, kept, mut writer)) = both else {
             return self.close(id, "cannot reach the host");
@@ -158,7 +177,7 @@ impl Relay {
             None => return, // Withdrawn while connecting.
         }
         let relay = self.clone();
-        let receiver = std::thread::spawn(move || relay.receive(id, reader));
+        let receiver = std::thread::spawn(move || relay.receive(id, reader, cancelled));
         // Ends when the connection is removed, which drops the sender.
         for chunk in chunks {
             if writer.write_all(&chunk).is_err() {
@@ -173,38 +192,37 @@ impl Relay {
         let _ = receiver.join();
     }
 
-    fn receive(&self, id: u64, mut stream: TcpStream) {
+    fn receive(&self, id: u64, mut stream: TcpStream, cancelled: Arc<AtomicBool>) {
         let mut buf = vec![0; self.chunk];
         loop {
-            let n = match stream.read(&mut buf) {
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Ok(n @ 1..) => n,
-                _ => break,
-            };
-            let data = json!({"data": BASE64_STANDARD.encode(&buf[..n])});
-            if self.send_relayed(id, &data).is_err() {
-                return;
+            match stream.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let data = json!({"data": BASE64_STANDARD.encode(&buf[..n])});
+                    if self.send_relayed(id, &data, &cancelled).is_err() {
+                        return;
+                    }
+                }
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                Err(_) => break,
             }
         }
         // Queued behind the data, so the guest reads everything first.
-        if self.state.lock().unwrap().open.contains_key(&id) {
-            let _ = self.send_relayed(id, &json!({"end": {}}));
+        if !cancelled.load(Ordering::SeqCst) && self.state.lock().unwrap().open.contains_key(&id) {
+            let _ = self.send_relayed(id, &json!({"end": {}}), &cancelled);
         }
-        self.end(self.state.lock().unwrap().open.remove(&id));
+        // Leave already-queued data and end frames in the outbox for the guest.
+        end(self.state.lock().unwrap().open.remove(&id));
     }
 
-    fn send_relayed(&self, id: u64, message: &Value) -> Result<(), &'static str> {
+    fn send_relayed(
+        &self,
+        id: u64,
+        message: &Value,
+        cancelled: &AtomicBool,
+    ) -> Result<(), &'static str> {
         let frame = frame::encode(Channel::Relay, id, message, self.max_frame)?;
-        let cancelled = self
-            .state
-            .lock()
-            .unwrap()
-            .open
-            .get(&id)
-            .ok_or("connection closed")?
-            .cancelled
-            .clone();
-        self.outbox.push_relayed(frame, &cancelled)
+        self.outbox.push_relayed(id, frame, cancelled)
     }
 
     fn tell(&self, id: u64, message: &Value) -> Result<(), &'static str> {
@@ -212,10 +230,18 @@ impl Relay {
         self.outbox.push(frame)
     }
 
+    fn abort(&self, id: u64, connection: Option<Connection>) {
+        if let Some(connection) = connection {
+            connection.cancelled.store(true, Ordering::SeqCst);
+            self.outbox.drop_relayed(id);
+            end(Some(connection));
+        }
+    }
+
     fn close(&self, id: u64, reason: &str) {
         let found = self.state.lock().unwrap().open.remove(&id);
         let notify = found.is_some();
-        self.end(found);
+        self.abort(id, found);
         if notify {
             let _ = self.tell(id, &json!({"closed": reason}));
         }
@@ -225,24 +251,24 @@ impl Relay {
     pub fn close_all(&self, reason: &str) {
         let open = std::mem::take(&mut self.state.lock().unwrap().open);
         for (id, connection) in open {
-            self.end(Some(connection));
+            self.abort(id, Some(connection));
             let _ = self.tell(id, &json!({"closed": reason}));
         }
     }
-    fn end(&self, connection: Option<Connection>) {
-        if let Some(c) = &connection {
-            self.outbox.cancel(&c.cancelled);
-        }
-        if let Some(stream) = connection.and_then(|c| c.stream) {
-            let _ = stream.shutdown(Shutdown::Both);
-        }
+}
+
+fn end(connection: Option<Connection>) {
+    if let Some(stream) = connection.and_then(|c| c.stream) {
+        let _ = stream.shutdown(Shutdown::Both);
     }
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc::channel;
+    use std::time::Instant;
 
     #[test]
     fn closing_early_does_not_free_a_running_connection() {
@@ -286,6 +312,45 @@ mod tests {
         let error = (0..10_000).find_map(|_| relay.handle(1, &data, |_, _| true).err());
         assert_eq!(error, Some("worker did not wait for its connection"));
         relay.close_all("done");
+        outbox.close();
+    }
+
+    #[test]
+    fn relay_capacity_recovers_while_worker_stdin_is_blocked() {
+        // Sends enough data to fill MAX_RELAYED and block receive() in push_relayed.
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = server.local_addr().unwrap();
+        let payload = vec![b'a'; 256 * 1024];
+        std::thread::spawn(move || {
+            for mut stream in server.incoming().take(MAX_RUNNING + 4).flatten() {
+                let payload = payload.clone();
+                std::thread::spawn(move || {
+                    let _ = stream.write_all(&payload);
+                });
+            }
+        });
+        // Outbox has NO writer reading from it, simulating a blocked worker stdin.
+        let outbox = Arc::new(Outbox::default());
+        let relay = Arc::new(Relay::new(outbox.clone(), 64 * 1024, Some(address)));
+        let open = r#"{"open":{"host":"example.test","port":443}}"#;
+        for id in 1..=(MAX_RUNNING as u64 + 4) {
+            relay.handle(id, open, |_, _| true).unwrap();
+            assert!(
+                relay.state.lock().unwrap().open.contains_key(&id),
+                "connection {id} was refused instead of recovering capacity"
+            );
+            // Let receive() read and fill the outbox.
+            std::thread::sleep(Duration::from_millis(20));
+            relay.close_all("no call is active");
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while Arc::strong_count(&relay.slots) > 1 {
+                assert!(
+                    Instant::now() < deadline,
+                    "relay slot did not recover for connection {id}"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
         outbox.close();
     }
 }

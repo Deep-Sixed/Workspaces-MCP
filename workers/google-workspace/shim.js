@@ -48,6 +48,7 @@ const stdin = process.stdin;
 const stdout = process.stdout;
 const currentCall = new AsyncLocalStorage();
 const openCalls = new Set();
+const waitingFlush = new Set();
 const pending = new Map();
 let nextRequest = 0;
 let lease;
@@ -61,13 +62,44 @@ function send(channel, id, payload) {
   return true;
 }
 
-function answer(id, outcome) {
-  if (!openCalls.delete(id)) return; // Cancelled, and already answered.
+function deliverReply(id, outcome) {
   const reason = native?.explain(outcome.error?.message ?? outcome.result?.content?.[0]?.text);
-  if (reason) outcome = { error: { code: -32001, message: reason } };
-  if (!send('mcp', id, { jsonrpc: '2.0', id, ...outcome })) {
+  const reply = reason ? { error: { code: -32001, message: reason } } : outcome;
+  if (!send('mcp', id, { jsonrpc: '2.0', id, ...reply })) {
     send('mcp', id, { jsonrpc: '2.0', id, error: { code: -32603, message: 'result is too large' } });
   }
+}
+
+function answer(id, outcome, immediate = false) {
+  if (immediate) {
+    if (!openCalls.delete(id)) return;
+    waitingFlush.delete(id);
+    native?.cancelWait?.(id);
+    deliverReply(id, outcome);
+    return;
+  }
+  if (!openCalls.has(id) || waitingFlush.has(id)) return;
+  const waitSave = native?.flush?.(id) ?? null;
+  if (!waitSave) {
+    if (!openCalls.delete(id)) return;
+    deliverReply(id, outcome);
+    return;
+  }
+  waitingFlush.add(id);
+  waitSave.then((res) => {
+    waitingFlush.delete(id);
+    if (!openCalls.delete(id)) return;
+    if (res && res.ok === false) {
+      deliverReply(id, {
+        error: {
+          code: res.reason === 'cancelled' ? -32800 : -32001,
+          message: res.reason === 'cancelled' ? 'cancelled' : 'the renewed login could not be saved; try again later',
+        },
+      });
+      return;
+    }
+    deliverReply(id, outcome);
+  });
 }
 
 /** Translate a Google URL into an operation name and parameters. */
@@ -152,7 +184,11 @@ class ProviderRequest extends Writable {
 /** Managed mode: turn the server's requests into operations for the controller. */
 function replaceProvider() {
   https.request = (url, options, onResponse) => {
-    const request = new ProviderRequest(new URL(url), (options.method || 'GET').toUpperCase());
+    if (typeof options === 'function') {
+      onResponse = options;
+      options = {};
+    }
+    const request = new ProviderRequest(new URL(url), (options?.method || 'GET').toUpperCase());
     if (onResponse) request.once('response', onResponse);
     return request;
   };
@@ -223,7 +259,8 @@ function deliver(message) {
 
 function cancel(id) {
   if (!openCalls.has(id)) return;
-  answer(id, { error: { code: -32800, message: 'cancelled' } });
+  native?.cancelWait?.(id);
+  answer(id, { error: { code: -32800, message: 'cancelled' } }, true);
   for (const request of [...pending.values()]) {
     if (request.call === id) request.destroy(new Error('the MCP call was cancelled'));
   }
@@ -237,9 +274,10 @@ function start(init) {
     const failCall = (message) => {
       const id = currentCall.getStore()?.id;
       const ids = id === undefined ? [...openCalls] : [id];
-      for (const each of ids) answer(each, { error: { code: -32001, message } });
+      for (const each of ids) answer(each, { error: { code: -32001, message } }, true);
     };
-    native = prepare(ADAPTER, init, { send, failCall, context: () => currentCall.getStore() });
+    const isCallOpen = (id) => openCalls.has(id) && !waitingFlush.has(id);
+    native = prepare(ADAPTER, init, { send, failCall, context: () => currentCall.getStore(), isCallOpen });
     load();
     return;
   }
@@ -263,7 +301,7 @@ function load() {
 function receive({ channel, id, payload }) {
   if (channel === 'control') {
     if (payload.type === 'init') start(payload);
-    else if (payload.type === 'saved') native.saved(id);
+    else if (payload.type === 'saved') native.saved(id, payload);
     else if (payload.type === 'callback') native.callback(payload.query);
     else process.exit(0);
   } else if (channel === 'relay') {
@@ -290,4 +328,7 @@ stdin.on('data', (chunk) => {
   }
   partial.push(chunk.subarray(from));
 });
-stdin.on('end', () => process.exit(0));
+stdin.on('end', () => {
+  native?.disconnect?.();
+  process.exit(0);
+});

@@ -367,7 +367,7 @@ fn removing_an_account_deletes_its_login() {
     assert!(
         good(&rig, &["list"])
             .lines()
-            .any(|l| l.starts_with("one:") && l.contains("not signed in"))
+            .any(|l| l.starts_with("one:") && l.contains("permissions changed"))
     );
     assert!(
         !good(&rig, &["set", "one", "--services", "calendar,gmail"])
@@ -375,11 +375,23 @@ fn removing_an_account_deletes_its_login() {
     );
     good(&rig, &["set", "one", "--services", "calendar"]);
     // A worker that is about to save a renewed login must not bring it back.
-    one.begin_scenario("renew", json!({"token": "late", "ms": 1000}));
-    std::thread::sleep(Duration::from_millis(200));
+    let kept: Vec<_> = rig
+        .containers()
+        .into_iter()
+        .filter(|name| name.contains("-two-"))
+        .collect();
+    assert_eq!(kept.len(), 1);
+    let started = rig.dir.join("renew-one-started");
+    let gate = rig.dir.join("renew-one-gate");
+    one.begin_scenario(
+        "renew",
+        json!({"token": "late", "started": started, "gate": gate}),
+    );
+    wait_for("one entered renew scenario", || started.exists());
     assert!(good(&rig, &["remove", "one"]).contains("at Google too"));
+    fs::write(&gate, "go").unwrap();
     assert!(one.read()["error"].is_object());
-    std::thread::sleep(Duration::from_millis(1200));
+    wait_for("only two's worker remains", || rig.containers() == kept);
     let mut left: Vec<_> = fs::read_dir(rig.dir.join("accounts"))
         .unwrap()
         .map(|e| e.unwrap().file_name().into_string().unwrap())
@@ -433,4 +445,421 @@ fn cancelled_start_cannot_keep_a_revoked_worker() {
             .contains(" started (")
     });
     wait_for("revoked worker to retire", || rig.containers().is_empty());
+}
+
+#[test]
+fn recreating_an_account_during_native_login_does_not_transfer_credentials() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpStream;
+    use std::process::Stdio;
+
+    let mut rig = empty("");
+    rig.signal("-TERM");
+    rig.controller.take().unwrap().wait().unwrap();
+    fs::write(rig.dir.join("ca.pem"), "test authority").unwrap();
+    let google = format!(
+        "[google]\ntest_server='127.0.0.1:1'\ntest_ca='{}/ca.pem'\n",
+        rig.dir.display()
+    );
+    rig.configure("", &[section(&rig, "native"), google]);
+    rig.start();
+    add(&rig, "one", "calendar");
+
+    // Start native login for the original `one`.
+    let mut process = Command::new(BIN)
+        .args(["login", "one", "--config"])
+        .arg(rig.config())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut out = BufReader::new(process.stdout.take().unwrap());
+    let mut url = String::new();
+    while !url.starts_with("https://") {
+        url.clear();
+        assert!(out.read_line(&mut url).unwrap() > 0, "no address was shown");
+    }
+    let state = url.trim().split("state=").nth(1).unwrap();
+    let state = state.replace("%3D", "=").replace("%2B", "+");
+    let state = base64::Engine::decode(&base64::prelude::BASE64_STANDARD, state).unwrap();
+    let state: Value = serde_json::from_slice(&state).unwrap();
+    let port: u16 = state["uri"]
+        .as_str()
+        .unwrap()
+        .strip_prefix("http://127.0.0.1:")
+        .unwrap()
+        .split('/')
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+
+    // Remove and recreate `one` under the exact same name while browser sign-in is pending.
+    good(&rig, &["remove", "one"]);
+    add(&rig, "one", "calendar");
+
+    // Complete the original browser redirect.
+    let query = format!(
+        "access_token=access-old&refresh_token=native-old&scope=https://www.googleapis.com/auth/calendar.readonly&token_type=Bearer&expiry_date=1&state={}",
+        "ab".repeat(16)
+    );
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    write!(stream, "GET /oauth2callback?{query} HTTP/1.1\r\n\r\n").unwrap();
+    let mut answer = String::new();
+    let _ = stream.read_to_string(&mut answer);
+
+    let mut text = String::new();
+    out.read_to_string(&mut text).unwrap();
+    process
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut text)
+        .unwrap();
+    assert!(!process.wait().unwrap().success(), "{text}");
+    assert!(
+        text.contains("changed or removed"),
+        "expected generation mismatch error: {text}"
+    );
+    assert!(
+        !file(&rig, "one.json").exists(),
+        "recreated account must not receive old credentials"
+    );
+    assert!(rig.containers().is_empty());
+}
+
+#[test]
+fn invalid_account_add_does_not_leave_a_file_behind() {
+    let mut rig = empty("");
+    rig.signal("-TERM");
+    rig.controller.take().unwrap().wait().unwrap();
+    // Native provider without [google] test_server is rejected by check_workspace.
+    rig.configure("", &[section(&rig, "native")]);
+    let (ok, text) = run(&rig, &["add", "one", "--services", "calendar"]);
+    assert!(!ok && text.contains("test_server"), "{text}");
+    assert!(
+        !file(&rig, "one.toml").exists(),
+        "failed add left one.toml behind"
+    );
+}
+
+#[test]
+fn list_reports_provider_mismatch_and_changed_native_scopes() {
+    let mut rig = empty("");
+    rig.signal("-TERM");
+    rig.controller.take().unwrap().wait().unwrap();
+    fs::write(rig.dir.join("ca.pem"), "test authority").unwrap();
+    let google = format!(
+        "[google]\ntest_server='127.0.0.1:1'\ntest_ca='{}/ca.pem'\n",
+        rig.dir.display()
+    );
+    rig.configure("", &[section(&rig, "native"), google]);
+    rig.start();
+    add(&rig, "one", "calendar,gmail");
+
+    // A managed-mode authorized_user file must not make a native workspace look signed in.
+    let wrong_mode = json!({
+        "type": "authorized_user",
+        "client_id": "test-client",
+        "client_secret": "test-secret",
+        "refresh_token": "refresh-alice",
+    });
+    fs::write(file(&rig, "one.json"), wrong_mode.to_string()).unwrap();
+    fs::set_permissions(file(&rig, "one.json"), fs::Permissions::from_mode(0o600)).unwrap();
+    let list = good(&rig, &["list"]);
+    assert!(list.contains("not signed in"), "{list}");
+
+    // A valid native login with matching scopes shows signed in.
+    let native_login = json!({
+        "type": "native_extension",
+        "generation": "one",
+        "scopes": [
+            "https://www.googleapis.com/auth/calendar.readonly",
+            "https://www.googleapis.com/auth/gmail.readonly"
+        ],
+        "files": {"key": "a2V5", "token": "dG9rZW4="},
+    });
+    fs::write(file(&rig, "one.json"), native_login.to_string()).unwrap();
+    fs::set_permissions(file(&rig, "one.json"), fs::Permissions::from_mode(0o600)).unwrap();
+    let list = good(&rig, &["list"]);
+    assert!(
+        list.contains("signed in") && !list.contains("not signed in"),
+        "{list}"
+    );
+
+    // Reordering the same services must not falsely warn that permissions changed.
+    let reordered = good(&rig, &["set", "one", "--services", "gmail,calendar"]);
+    assert!(!reordered.contains("permissions changed"), "{reordered}");
+
+    // Changing the services invalidates the native login's scope set.
+    let changed = good(&rig, &["set", "one", "--services", "calendar"]);
+    assert!(changed.contains("permissions changed"), "{changed}");
+    let list = good(&rig, &["list"]);
+    assert!(list.contains("permissions changed"), "{list}");
+}
+
+#[test]
+fn native_login_renewal_and_removal_leave_no_per_account_lock_files() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpStream;
+    use std::process::Stdio;
+
+    let mut rig = empty("");
+    rig.signal("-TERM");
+    rig.controller.take().unwrap().wait().unwrap();
+    fs::write(rig.dir.join("ca.pem"), "test authority").unwrap();
+    let google = format!(
+        "[google]\ntest_server='127.0.0.1:1'\ntest_ca='{}/ca.pem'\n",
+        rig.dir.display()
+    );
+    rig.configure("", &[section(&rig, "native"), google]);
+    rig.start();
+    add(&rig, "one", "calendar");
+    add(&rig, "two", "calendar");
+
+    let sign_in = |id: &str| {
+        let mut process = Command::new(BIN)
+            .args(["login", id, "--config"])
+            .arg(rig.config())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut out = BufReader::new(process.stdout.take().unwrap());
+        let mut url = String::new();
+        while !url.starts_with("https://") {
+            url.clear();
+            assert!(out.read_line(&mut url).unwrap() > 0, "no address was shown");
+        }
+        let state = url.trim().split("state=").nth(1).unwrap();
+        let state = state.replace("%3D", "=").replace("%2B", "+");
+        let state = base64::Engine::decode(&base64::prelude::BASE64_STANDARD, state).unwrap();
+        let state: Value = serde_json::from_slice(&state).unwrap();
+        let port: u16 = state["uri"]
+            .as_str()
+            .unwrap()
+            .strip_prefix("http://127.0.0.1:")
+            .unwrap()
+            .split('/')
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        let query = format!(
+            "access_token=access-{id}&refresh_token=native-{id}&scope=https://www.googleapis.com/auth/calendar.readonly&token_type=Bearer&expiry_date=1&state={}",
+            "ab".repeat(16)
+        );
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        write!(stream, "GET /oauth2callback?{query} HTTP/1.1\r\n\r\n").unwrap();
+        let mut answer = String::new();
+        let _ = stream.read_to_string(&mut answer);
+        let mut text = String::new();
+        out.read_to_string(&mut text).unwrap();
+        process
+            .stderr
+            .take()
+            .unwrap()
+            .read_to_string(&mut text)
+            .unwrap();
+        assert!(process.wait().unwrap().success(), "{id} login: {text}");
+    };
+
+    let entries = || {
+        let mut names: Vec<_> = fs::read_dir(rig.dir.join("accounts"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    };
+
+    sign_in("one");
+    sign_in("two");
+    assert_eq!(
+        entries(),
+        [".lock", "one.json", "one.toml", "two.json", "two.toml"]
+    );
+
+    let mut two = rig.connect("two");
+    assert!(data(&two.scenario("native_files", json!({})))["files"]["key"].is_string());
+    let kept = rig.containers();
+    assert_eq!(kept.len(), 1);
+
+    let mut one = rig.connect("one");
+    assert_eq!(
+        data(&one.scenario("renew", json!({"token": "renew-1"})))["saved"],
+        true
+    );
+    assert_eq!(
+        entries(),
+        [".lock", "one.json", "one.toml", "two.json", "two.toml"]
+    );
+
+    // Trigger an overlapping renewal while removing `one`; `two` keeps its worker
+    // and no `one.*` file (including `one.json.lock`) can remain.
+    let started = rig.dir.join("renew-lock-started");
+    let gate = rig.dir.join("renew-lock-gate");
+    one.begin_scenario(
+        "renew",
+        json!({"token": "renew-late", "started": started, "gate": gate}),
+    );
+    wait_for("one entered renew scenario", || started.exists());
+    good(&rig, &["remove", "one"]);
+    fs::write(&gate, "go").unwrap();
+    assert!(one.read()["error"].is_object());
+    wait_for("only two's worker remains", || rig.containers() == kept);
+    assert_eq!(entries(), [".lock", "two.json", "two.toml"]);
+    assert_eq!(
+        data(&two.scenario("renew", json!({"token": "two-renewed"})))["saved"],
+        true
+    );
+    assert_eq!(entries(), [".lock", "two.json", "two.toml"]);
+}
+
+/// `add`, `set` and `remove` must not hold `accounts/.lock` while they wait up
+/// to 30 seconds for the controller to confirm a reload: every other added
+/// account's credential renewal takes that lock. A stand-in controller holds
+/// the reload unanswered, so the overlap is certain rather than timed.
+#[test]
+fn account_commands_release_the_lock_before_waiting_for_the_controller() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
+    use std::process::Stdio;
+
+    let mut rig = empty("");
+    rig.signal("-TERM");
+    rig.controller.take().unwrap().wait().unwrap();
+    fs::write(rig.dir.join("ca.pem"), "test authority").unwrap();
+    let google = format!(
+        "[google]\ntest_server='127.0.0.1:1'\ntest_ca='{}/ca.pem'\n",
+        rig.dir.display()
+    );
+    rig.configure("", &[section(&rig, "native"), google]);
+    let run_dir = rig.dir.join("run");
+    fs::create_dir_all(&run_dir).unwrap();
+    let socket = run_dir.join("controller.sock");
+    let _ = fs::remove_file(&socket);
+    let controller = UnixListener::bind(&socket).unwrap();
+
+    let entries = || {
+        let mut names: Vec<_> = fs::read_dir(rig.dir.join("accounts"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    };
+    // Run a command and hold its reload unanswered while checking the files.
+    let stalled = |args: &[&str], expected: &[&str]| {
+        let child = Command::new(BIN)
+            .args(args)
+            .arg("--config")
+            .arg(rig.config())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let (stream, _) = controller.accept().unwrap();
+        let mut hello = String::new();
+        BufReader::new(&stream).read_line(&mut hello).unwrap();
+        assert_eq!(hello.trim(), "\"reload\"", "{args:?}");
+        let lock = fs::File::open(file(&rig, ".lock")).unwrap();
+        if let Err(e) = lock.try_lock() {
+            panic!("{args:?} holds accounts/.lock while awaiting the reload: {e:?}");
+        }
+        lock.unlock().unwrap();
+        // The controller must see the finished change when it reloads.
+        assert_eq!(entries(), expected, "{args:?}");
+        (&stream).write_all(b"[]\n").unwrap();
+        let out = child.wait_with_output().unwrap();
+        let text = String::from_utf8_lossy(&[out.stdout, out.stderr].concat()).into_owned();
+        assert!(out.status.success(), "{args:?}: {text}");
+        assert!(!text.contains("did not confirm"), "{args:?}: {text}");
+    };
+
+    stalled(
+        &["add", "two", "--services", "calendar"],
+        &[".lock", "two.toml"],
+    );
+    stalled(
+        &["add", "one", "--services", "calendar"],
+        &[".lock", "one.toml", "two.toml"],
+    );
+    stalled(
+        &["set", "one", "--services", "gmail,calendar"],
+        &[".lock", "one.toml", "two.toml"],
+    );
+    let login = json!({
+        "type": "native_extension", "generation": "one",
+        "scopes": ["https://www.googleapis.com/auth/calendar.readonly"],
+        "files": {"key": "a2V5", "token": "token-one"},
+    });
+    let path = file(&rig, "one.json");
+    fs::write(&path, login.to_string()).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    // The account and its login are both gone before the reload is requested.
+    stalled(&["remove", "one"], &[".lock", "two.toml"]);
+    // The same name can be added again straight away, as a new account.
+    stalled(
+        &["add", "one", "--services", "calendar"],
+        &[".lock", "one.toml", "two.toml"],
+    );
+}
+
+/// Actual worker retirement and replacement using the same login generation
+/// must carry forward renewed credentials and reject late writes from the
+/// retired worker (P1-06).
+#[test]
+fn retired_native_worker_replacement_preserves_renewed_login_same_generation() {
+    let mut rig = empty("");
+    rig.signal("-TERM");
+    rig.controller.take().unwrap().wait().unwrap();
+    fs::write(rig.dir.join("ca.pem"), "test authority").unwrap();
+    let google = format!(
+        "[google]\ntest_server='127.0.0.1:1'\ntest_ca='{}/ca.pem'\n",
+        rig.dir.display()
+    );
+    rig.configure("idle_timeout_ms=200\n", &[section(&rig, "native"), google]);
+    rig.start();
+    add(&rig, "one", "calendar");
+
+    let login = json!({
+        "type": "native_extension",
+        "generation": "same-gen",
+        "scopes": ["https://www.googleapis.com/auth/calendar.readonly"],
+        "files": {"key": "a2V5", "token": "dG9rZW4tMA=="},
+    });
+    let path = file(&rig, "one.json");
+    fs::write(&path, login.to_string()).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+
+    // Worker 1 starts and renews to token-1, then retires on idle.
+    let mut c1 = rig.connect("one");
+    assert_eq!(
+        data(&c1.scenario("renew", json!({"token": "dG9rZW4tMQ=="})))["saved"],
+        true
+    );
+    let first_workers = rig.containers();
+    assert_eq!(first_workers.len(), 1);
+    drop(c1);
+    wait_for("worker 1 retires on idle", || rig.containers().is_empty());
+
+    // Replacement worker 2 starts with the SAME generation, observes token-1,
+    // and renews to token-2.
+    let mut c2 = rig.connect("one");
+    assert_eq!(
+        data(&c2.scenario("native_files", json!({})))["files"]["token"],
+        "dG9rZW4tMQ=="
+    );
+    assert_eq!(
+        data(&c2.scenario("renew", json!({"token": "dG9rZW4tMg=="})))["saved"],
+        true
+    );
+    let second_workers = rig.containers();
+    assert_eq!(second_workers.len(), 1);
+    assert_ne!(second_workers, first_workers);
+
+    let stored: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(stored["generation"], "same-gen");
+    assert_eq!(stored["files"]["token"], "dG9rZW4tMg==");
 }

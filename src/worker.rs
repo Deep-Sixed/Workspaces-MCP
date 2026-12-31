@@ -13,8 +13,9 @@ use serde::Deserialize;
 use serde_json::value::RawValue;
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet};
-use std::io::{BufReader, Read};
+use std::io::{BufReader, ErrorKind, Read};
 use std::process::{Child, ChildStderr, ChildStdout};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -47,9 +48,17 @@ pub struct Worker {
     outbox: Arc<Outbox>,
     /// Only for native mode.
     native: Option<Native>,
+    container_id: Mutex<Option<String>>,
     child: Mutex<Child>,
+    creator_exited: AtomicBool,
     state: Mutex<State>,
     began: Instant,
+    #[cfg(test)]
+    duplicate_close_entries: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    defer_kill: AtomicBool,
+    #[cfg(test)]
+    kill_wait_ms: std::sync::atomic::AtomicU64,
 }
 
 struct Native {
@@ -77,6 +86,7 @@ pub struct StartError {
     pub message: String,
     /// Whether the container is confirmed gone.
     pub clean: bool,
+    pub worker: Option<Arc<Worker>>,
 }
 
 #[derive(Deserialize)]
@@ -131,6 +141,7 @@ impl Worker {
         let failed = |message: String| StartError {
             message,
             clean: true,
+            worker: None,
         };
         let lease = random_hex(32).map_err(|e| failed(format!("no random source: {e}")))?;
         let outbox = Arc::new(Outbox::default());
@@ -176,18 +187,27 @@ impl Worker {
             max_frame: config.limits.max_frame_bytes,
             outbox: outbox.clone(),
             native,
+            container_id: Mutex::new(None),
             child: Mutex::new(child),
+            creator_exited: AtomicBool::new(false),
             state: Mutex::new(State {
                 ready: Some(ready_tx),
                 ..State::default()
             }),
             began: Instant::now(),
+            #[cfg(test)]
+            duplicate_close_entries: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            defer_kill: AtomicBool::new(false),
+            #[cfg(test)]
+            kill_wait_ms: std::sync::atomic::AtomicU64::new(5000),
         });
 
         std::thread::spawn(move || outbox.write_to(stdin));
         let diagnostics = Arc::new(Mutex::new(Vec::new()));
-        let sink = diagnostics.clone();
-        std::thread::spawn(move || drain_stderr(stderr, &sink));
+        let keep_diagnostics = Arc::new(AtomicBool::new(true));
+        let (sink, keep) = (diagnostics.clone(), keep_diagnostics.clone());
+        std::thread::spawn(move || drain_stderr(stderr, &sink, &keep));
         let (w, c) = (worker.clone(), controller.clone());
         std::thread::spawn(move || w.read_frames(stdout, &c));
 
@@ -195,11 +215,15 @@ impl Worker {
         // The sender is dropped, ending this wait, if the worker closes early.
         if sent.is_ok() && ready_rx.recv_timeout(config.limits.start_timeout()).is_ok() {
             // Later diagnostics could describe account data, so stop keeping them.
+            keep_diagnostics.store(false, Ordering::SeqCst);
             let mut kept = diagnostics.lock().unwrap();
             kept.clear();
-            kept.resize(START_DIAGNOSTIC_BYTES, 0);
+            kept.shrink_to_fit();
+            drop(kept);
+            worker.record_container_id(config);
             return Ok(worker);
         }
+        worker.record_container_id(config);
         let reason = worker.closed().unwrap_or("worker did not become ready");
         let clean = worker.stop(controller);
         let text = String::from_utf8_lossy(&diagnostics.lock().unwrap())
@@ -209,7 +233,30 @@ impl Worker {
         Err(StartError {
             message: format!("{reason}: {text}"),
             clean,
+            worker: (!clean).then_some(worker),
         })
+    }
+
+    fn record_container_id(&self, config: &crate::config::Config) {
+        if self.container_id().is_some() {
+            return;
+        }
+        match podman::discover_worker_id(config, &self.workspace.id, &self.name) {
+            Ok(Some(cid)) => {
+                *self.container_id.lock().unwrap() = Some(cid);
+            }
+            Ok(None) => {}
+            Err(e) => {
+                crate::log(&format!(
+                    "worker {} container id discovery failed: {e}",
+                    self.name
+                ));
+            }
+        }
+    }
+
+    pub fn container_id(&self) -> Option<String> {
+        self.container_id.lock().unwrap().clone()
     }
 
     pub fn closed(&self) -> Option<&'static str> {
@@ -223,6 +270,14 @@ impl Worker {
         let calls = {
             let mut state = self.state.lock().unwrap();
             if state.closed.is_some() {
+                drop(state);
+                #[cfg(test)]
+                self.duplicate_close_entries.fetch_add(1, Ordering::SeqCst);
+                if let Some(native) = &self.native {
+                    // Synchronize with any in-flight credential commit before returning,
+                    // even when another caller already transitioned `state.closed`.
+                    native.session.close();
+                }
                 return;
             }
             state.closed = Some(reason);
@@ -233,6 +288,7 @@ impl Worker {
             let _ = call.events.send(Event::Gone(reason));
         }
         if let Some(native) = &self.native {
+            native.session.close();
             native.relay.close_all(reason);
         }
         controller.wake();
@@ -281,11 +337,11 @@ impl Worker {
     }
 
     /// A native worker only has connections while it serves a call.
-    fn settle(&self, state: &State) {
-        // Called with the same lock that withdrew the call. Neither an
-        // authorization check nor begin_call can interleave with teardown.
+    /// Called with `self.state` held so a concurrent `begin_call` cannot open
+    /// connections before `close_all` finishes.
+    fn settle_locked(&self, state: &State) {
         if let Some(native) = &self.native
-            && (state.closed.is_some() || !state.calls.values().any(|c| c.live))
+            && !(state.closed.is_none() && state.calls.values().any(|c| c.live))
         {
             native.relay.close_all("no call is active");
         }
@@ -321,7 +377,7 @@ impl Worker {
         self.send(Channel::Mcp, id, &request).inspect_err(|_| {
             let mut state = self.state.lock().unwrap();
             state.calls.remove(&id);
-            self.settle(&state);
+            self.settle_locked(&state);
         })?;
         Ok(id)
     }
@@ -333,7 +389,7 @@ impl Worker {
             if let Some(call) = state.calls.get_mut(&id) {
                 call.live = false;
             }
-            self.settle(&state);
+            self.settle_locked(&state);
         }
         let note = json!({
             "jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": id},
@@ -403,13 +459,15 @@ impl Worker {
                     (None, Some(error)) => Err(error),
                     _ => return Err(MALFORMED),
                 };
-                let mut state = self.state.lock().unwrap();
-                let call = state
-                    .calls
-                    .remove(&reply.id)
-                    .ok_or("worker answered an unknown call")?;
-                self.settle(&state);
-                drop(state);
+                let call = {
+                    let mut state = self.state.lock().unwrap();
+                    let call = state
+                        .calls
+                        .remove(&reply.id)
+                        .ok_or("worker answered an unknown call")?;
+                    self.settle_locked(&state);
+                    call
+                };
                 let _ = call.events.send(Event::Reply(outcome));
                 Ok(())
             }
@@ -504,6 +562,72 @@ impl Worker {
                 .is_some_and(|c| c.live && c.tool.operations.iter().any(|op| op == operation))
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_defer_kill_for_test(&self, defer: bool, kill_wait_ms: u64) {
+        self.defer_kill.store(defer, Ordering::SeqCst);
+        self.kill_wait_ms.store(kill_wait_ms, Ordering::SeqCst);
+    }
+
+    fn effective_wait(&self, default_wait: Duration) -> Duration {
+        #[cfg(test)]
+        {
+            if self.defer_kill.load(Ordering::SeqCst) {
+                return Duration::from_millis(self.kill_wait_ms.load(Ordering::SeqCst));
+            }
+        }
+        default_wait
+    }
+
+    fn confirm_creator_exited(&self, child: &mut Child, wait_dur: Duration) -> bool {
+        if self.creator_exited.load(Ordering::SeqCst) {
+            return true;
+        }
+        match child.try_wait() {
+            Ok(Some(_)) => {
+                self.creator_exited.store(true, Ordering::SeqCst);
+                return true;
+            }
+            Ok(None) => {}
+            Err(_) => return false,
+        }
+        #[cfg(test)]
+        let defer = self.defer_kill.load(Ordering::SeqCst);
+        #[cfg(not(test))]
+        let defer = false;
+        if !defer {
+            let _ = child.kill();
+        }
+        let wait = self.effective_wait(wait_dur);
+        if podman::wait_until(child, Instant::now() + wait).is_some() {
+            self.creator_exited.store(true, Ordering::SeqCst);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Retry cleanup for a `DirtyWorker`, confirming creator termination before
+    /// inspecting or trusting Podman container inventory.
+    pub fn cleanup_retry(&self, config: &crate::config::Config) -> bool {
+        let mut child = self.child.lock().unwrap();
+        if !self.confirm_creator_exited(&mut child, Duration::from_secs(5)) {
+            crate::log(&format!(
+                "worker {} cleanup failed: creator process did not terminate",
+                self.name
+            ));
+            return false;
+        }
+        self.record_container_id(config);
+        let cid = self.container_id();
+        match podman::remove_worker(config, &self.workspace.id, &self.name, cid.as_deref()) {
+            Ok(()) => true,
+            Err(e) => {
+                crate::log(&format!("worker {} cleanup failed: {e}", self.name));
+                false
+            }
+        }
+    }
+
     /// Revoke, ask the guest to exit, then force removal. Returns whether the
     /// container is confirmed gone.
     pub fn stop(&self, controller: &Controller) -> bool {
@@ -515,15 +639,33 @@ impl Worker {
 
         let mut child = self.child.lock().unwrap();
         let graceful = podman::wait_until(&mut child, began + config.limits.stop_grace()).is_some();
-        let mut result = podman::remove(config, &self.name);
-        if !graceful
-            && podman::wait_until(&mut child, Instant::now() + Duration::from_secs(5)).is_none()
-        {
-            let _ = child.kill();
-            let _ = child.wait();
-            // The client could have created the container after the first removal.
-            result = podman::remove(config, &self.name);
-        }
+        let creator_exited = if graceful {
+            self.creator_exited.store(true, Ordering::SeqCst);
+            true
+        } else {
+            // Best-effort removal so an attached `podman run` can exit promptly.
+            self.record_container_id(config);
+            let cid = self.container_id();
+            let _ = podman::remove_worker(config, &self.workspace.id, &self.name, cid.as_deref());
+            let post_rm_wait = self.effective_wait(Duration::from_secs(5));
+            if podman::wait_until(&mut child, Instant::now() + post_rm_wait).is_some() {
+                self.creator_exited.store(true, Ordering::SeqCst);
+                true
+            } else {
+                self.confirm_creator_exited(&mut child, Duration::from_secs(5))
+            }
+        };
+        let result = if !creator_exited {
+            Err(format!(
+                "worker {} creator process did not terminate",
+                self.name
+            ))
+        } else {
+            // Run final discovery and verified removal only after creator exit is confirmed.
+            self.record_container_id(config);
+            let cid = self.container_id();
+            podman::remove_worker(config, &self.workspace.id, &self.name, cid.as_deref())
+        };
         let how = if graceful { "cooperative" } else { "forced" };
         let ms = began.elapsed().as_millis();
         match &result {
@@ -535,16 +677,225 @@ impl Worker {
 }
 
 /// Keep the first bytes for start failures and discard everything after that.
-fn drain_stderr(mut stderr: ChildStderr, kept: &Mutex<Vec<u8>>) {
+fn drain_stderr(mut stderr: ChildStderr, kept: &Mutex<Vec<u8>>, keep: &AtomicBool) {
     let mut buf = [0u8; 1024];
     loop {
-        let n = match stderr.read(&mut buf) {
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Ok(n @ 1..) => n,
-            _ => break,
-        };
-        let mut kept = kept.lock().unwrap();
-        let room = START_DIAGNOSTIC_BYTES.saturating_sub(kept.len());
-        kept.extend_from_slice(&buf[..n.min(room)]);
+        match stderr.read(&mut buf) {
+            Ok(0) => return,
+            Ok(n) => {
+                if keep.load(Ordering::SeqCst) {
+                    let mut kept = kept.lock().unwrap();
+                    if keep.load(Ordering::SeqCst) {
+                        let room = START_DIAGNOSTIC_BYTES.saturating_sub(kept.len());
+                        kept.extend_from_slice(&buf[..n.min(room)]);
+                        if kept.len() >= START_DIAGNOSTIC_BYTES {
+                            keep.store(false, Ordering::SeqCst);
+                        }
+                    }
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Err(_) => return,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+    use crate::native::{Files, Login};
+    use crate::private;
+    use std::collections::BTreeSet;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
+    use std::sync::mpsc::channel;
+
+    #[test]
+    fn duplicate_production_worker_close_waits_for_in_flight_commit_and_replacement() {
+        let dir =
+            std::env::temp_dir().join(format!("wsmcp-worker-dup-close-{}", random_hex(8).unwrap()));
+        let accounts = dir.join("accounts");
+        fs::create_dir_all(&accounts).unwrap();
+        fs::set_permissions(&accounts, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let ca_path = dir.join("ca.pem");
+        fs::write(&ca_path, "test authority").unwrap();
+        let path = accounts.join("extra.json");
+        let shared_lock = accounts.join(".lock");
+        let config_path = dir.join("workspaces.toml");
+        let config_text = format!(
+            "instance = 'test'\nruntime_dir = '{0}/run'\n[limits]\nmax_workers = 4\n[podman]\npath = '/bin/false'\n[google]\ntest_server = '127.0.0.1:1'\ntest_ca = '{1}'\n[[workspace]]\nid = 'extra'\nenabled = true\nadapter = 'mock'\nadapter_version = '1'\nimage = 'mock:1'\nprovider = 'native'\ncredentials = '{2}'\noperations = ['calendar.calendarList.list']\n",
+            dir.display(),
+            ca_path.display(),
+            path.display(),
+        );
+        fs::write(&config_path, config_text).unwrap();
+        fs::set_permissions(&config_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let config = Config::load(&config_path).unwrap();
+        let ws = config.workspace("extra").unwrap().unwrap();
+        let provider = provider::Provider::new(&config, &ws).unwrap();
+        let account = Arc::new(Account::new_for_test(ws.clone(), provider));
+        let controller = Controller::new_without_supervisor(config, config_path);
+
+        let mut scopes = BTreeSet::new();
+        scopes.insert("https://www.googleapis.com/auth/calendar.readonly".to_owned());
+        let login = Login::new(
+            "gen-1".into(),
+            scopes,
+            Files::new_for_test("a2V5", "aW5pdA=="),
+        );
+        {
+            let _lock = private::lock(&shared_lock).unwrap();
+            login.write(&path).unwrap();
+        }
+
+        let session = Session::serve(login, path.clone(), shared_lock.clone());
+        let outbox = Arc::new(Outbox::default());
+        let relay = Arc::new(Relay::new(outbox.clone(), 1024 * 1024, None));
+        let child = Command::new("sh").args(["-c", "exit 0"]).spawn().unwrap();
+        let worker = Arc::new(Worker {
+            slot: 1,
+            workspace: ws,
+            account,
+            name: "wsmcp-test-extra-dup".into(),
+            lease: random_hex(16).unwrap(),
+            max_frame: 1024 * 1024,
+            outbox,
+            native: Some(Native { session, relay }),
+            container_id: Mutex::new(None),
+            child: Mutex::new(child),
+            creator_exited: AtomicBool::new(false),
+            state: Mutex::new(State::default()),
+            began: Instant::now(),
+            duplicate_close_entries: std::sync::atomic::AtomicUsize::new(0),
+            defer_kill: AtomicBool::new(false),
+            kill_wait_ms: std::sync::atomic::AtomicU64::new(5000),
+        });
+
+        let (at_write_tx, at_write_rx) = channel();
+        let (finish_tx, finish_rx) = channel();
+        let w_writer = worker.clone();
+        let writer = std::thread::spawn(move || {
+            w_writer.native.as_ref().unwrap().session.save_with_hooks(
+                Save::token_for_test("d29ya2VyMQ=="),
+                || {},
+                move || {
+                    at_write_tx.send(()).unwrap();
+                    finish_rx.recv().unwrap();
+                },
+            )
+        });
+        at_write_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("writer did not reach pre-write boundary");
+
+        let (done_tx, done_rx) = channel();
+        let w_c1 = worker.clone();
+        let c_c1 = controller.clone();
+        let tx1 = done_tx.clone();
+        let closer1 = std::thread::spawn(move || {
+            w_c1.close(&c_c1, "first close");
+            tx1.send(1).unwrap();
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while worker.closed() != Some("first close")
+            || worker
+                .native
+                .as_ref()
+                .unwrap()
+                .session
+                .close_waiters
+                .load(Ordering::SeqCst)
+                < 1
+        {
+            if let Ok(id) = done_rx.try_recv() {
+                panic!("close {id} returned while credential commit was still held");
+            }
+            assert!(
+                Instant::now() < deadline,
+                "first Worker::close did not reach Session::close lock boundary"
+            );
+            std::thread::yield_now();
+        }
+
+        let w_c2 = worker.clone();
+        let c_c2 = controller.clone();
+        let tx2 = done_tx;
+        let closer2 = std::thread::spawn(move || {
+            w_c2.close(&c_c2, "duplicate close");
+            tx2.send(2).unwrap();
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while worker.duplicate_close_entries.load(Ordering::SeqCst) < 1
+            || worker
+                .native
+                .as_ref()
+                .unwrap()
+                .session
+                .close_waiters
+                .load(Ordering::SeqCst)
+                < 2
+        {
+            if let Ok(id) = done_rx.try_recv() {
+                panic!("close {id} returned while credential commit was still held");
+            }
+            assert!(
+                Instant::now() < deadline,
+                "duplicate Worker::close did not enter early-return sync branch"
+            );
+            std::thread::yield_now();
+        }
+
+        if let Ok(id) = done_rx.try_recv() {
+            panic!("close {id} returned while credential commit was still held");
+        }
+
+        finish_tx.send(()).unwrap();
+        assert!(writer.join().unwrap().is_ok());
+        closer1.join().unwrap();
+        closer2.join().unwrap();
+
+        let mut finished = vec![
+            done_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            done_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+        ];
+        finished.sort();
+        assert_eq!(finished, [1, 2]);
+        assert_eq!(
+            worker
+                .native
+                .as_ref()
+                .unwrap()
+                .session
+                .close_waiters
+                .load(Ordering::SeqCst),
+            0
+        );
+
+        let committed = Login::load(&path).unwrap();
+        assert_eq!(committed.files.token_for_test(), Some("d29ya2VyMQ=="));
+
+        let replacement = Session::serve(committed, path.clone(), shared_lock);
+        replacement
+            .save(Save::token_for_test("d29ya2VyMg=="))
+            .unwrap();
+        assert!(
+            worker
+                .native
+                .as_ref()
+                .unwrap()
+                .session
+                .save(Save::token_for_test("c3RhbGU="))
+                .is_err()
+        );
+        let final_login = Login::load(&path).unwrap();
+        let _ = worker.child.lock().unwrap().wait();
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(final_login.files.token_for_test(), Some("d29ya2VyMg=="));
     }
 }

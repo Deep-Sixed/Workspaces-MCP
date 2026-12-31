@@ -151,6 +151,13 @@ impl Fake {
             fs::remove_file(self.dir.join("expire")).unwrap();
             return (401, json!({"error": {"code": 401, "message": "expired"}}));
         }
+        if self.flag("hold") {
+            let _ = fs::write(self.dir.join(format!("arrived-{account}")), "arrived");
+            let deadline = std::time::Instant::now() + Duration::from_secs(30);
+            while self.flag("hold") && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
         if self.flag("slow") {
             std::thread::sleep(Duration::from_millis(600));
         }

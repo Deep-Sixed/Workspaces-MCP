@@ -133,7 +133,19 @@ impl Guest {
             }
             "native_files" => json!({"files": self.native.lock().unwrap()["files"]}),
             "renew" => {
-                std::thread::sleep(Duration::from_millis(args["ms"].as_u64().unwrap_or(0)));
+                if let Some(started) = args["started"].as_str() {
+                    let _ = std::fs::write(started, "started");
+                }
+                if let Some(gate) = args["gate"].as_str() {
+                    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+                    while !std::path::Path::new(gate).exists()
+                        && std::time::Instant::now() < deadline
+                    {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                } else {
+                    std::thread::sleep(Duration::from_millis(args["ms"].as_u64().unwrap_or(0)));
+                }
                 self.save("token", args["token"].clone());
                 json!({"saved": true})
             }
@@ -270,6 +282,47 @@ impl Guest {
             "boot_id" => json!({
                 "boot_id": std::fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap_or_default().trim()
             }),
+            "scratch_write" => {
+                let name = args["file"].as_str().unwrap_or("");
+                if name.is_empty()
+                    || name.len() > 64
+                    || name == "."
+                    || name == ".."
+                    || name.contains('/')
+                    || name.contains("..")
+                    || !name
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+                {
+                    return Some(json!({"written": false, "error": "invalid scratch filename"}));
+                }
+                let value = args["value"].as_str().unwrap_or("");
+                let path = format!("/tmp/{name}");
+                match std::fs::write(&path, value).and_then(|()| std::fs::read_to_string(&path)) {
+                    Ok(read_back) => json!({"written": true, "path": path, "value": read_back}),
+                    Err(e) => json!({"written": false, "path": path, "error": e.to_string()}),
+                }
+            }
+            "scratch_read" => {
+                let name = args["file"].as_str().unwrap_or("");
+                if name.is_empty()
+                    || name.len() > 64
+                    || name == "."
+                    || name == ".."
+                    || name.contains('/')
+                    || name.contains("..")
+                    || !name
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+                {
+                    return Some(json!({"exists": false, "error": "invalid scratch filename"}));
+                }
+                let path = format!("/tmp/{name}");
+                match std::fs::read_to_string(&path) {
+                    Ok(value) => json!({"exists": true, "path": path, "value": value}),
+                    Err(_) => json!({"exists": false, "path": path, "value": Value::Null}),
+                }
+            }
             _ => self.relay_scenario(name, args),
         })
     }

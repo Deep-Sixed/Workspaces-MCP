@@ -14,18 +14,21 @@ use base64::Engine;
 use base64::prelude::BASE64_URL_SAFE_NO_PAD;
 use serde::Deserialize;
 use serde_json::{Map, Value};
+use signal_hook::consts::{SIGINT, SIGTERM};
 use std::collections::{BTreeSet, HashMap};
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::path::Path;
-use std::sync::OnceLock;
-use std::sync::mpsc::{Receiver, channel};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use ureq::Agent;
 
 const AUTH_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
 const NOT_LASTING: &str = "Google did not return a lasting login";
+const INTERRUPTED: &str = "sign-in was interrupted";
 /// How long the extension takes to offer an address, and to finish.
 const ADDRESS_TIMEOUT: Duration = Duration::from_secs(60);
 const FINISH_TIMEOUT: Duration = Duration::from_secs(60);
@@ -33,6 +36,63 @@ const FINISH_TIMEOUT: Duration = Duration::from_secs(60);
 const BROWSER_TIMEOUT: Duration = Duration::from_secs(290);
 /// Only used to show which account signed in.
 const IDENTITY_SCOPES: [&str; 2] = ["openid", "email"];
+
+/// Coordinates SIGINT/SIGTERM cancellation for native-mode login so the
+/// sign-in container is always stopped and removed before exiting.
+struct Interrupt {
+    triggered: AtomicBool,
+    controller: Arc<Controller>,
+    worker: Mutex<Option<Arc<Worker>>>,
+    address: Sender<String>,
+    browser: Mutex<Option<Sender<Result<Redirect, String>>>>,
+}
+
+impl Interrupt {
+    fn new(controller: Arc<Controller>, address: Sender<String>) -> Arc<Self> {
+        Arc::new(Self {
+            triggered: AtomicBool::new(false),
+            controller,
+            worker: Mutex::new(None),
+            address,
+            browser: Mutex::new(None),
+        })
+    }
+
+    fn is_triggered(&self) -> bool {
+        self.triggered.load(Ordering::SeqCst)
+    }
+
+    fn attach_worker(&self, worker: &Arc<Worker>) {
+        *self.worker.lock().unwrap() = Some(worker.clone());
+        if self.is_triggered() {
+            worker.close(&self.controller, INTERRUPTED);
+        }
+    }
+
+    fn attach_browser(&self, tx: Sender<Result<Redirect, String>>) {
+        if self.is_triggered() {
+            let _ = tx.send(Err(INTERRUPTED.into()));
+            return;
+        }
+        *self.browser.lock().unwrap() = Some(tx);
+        if self.is_triggered()
+            && let Some(tx) = self.browser.lock().unwrap().take()
+        {
+            let _ = tx.send(Err(INTERRUPTED.into()));
+        }
+    }
+
+    fn trigger(&self) {
+        self.triggered.store(true, Ordering::SeqCst);
+        let _ = self.address.send(String::new());
+        if let Some(tx) = self.browser.lock().unwrap().take() {
+            let _ = tx.send(Err(INTERRUPTED.into()));
+        }
+        if let Some(worker) = self.worker.lock().unwrap().clone() {
+            worker.close(&self.controller, INTERRUPTED);
+        }
+    }
+}
 
 /// The file that Google Cloud offers for a desktop OAuth client.
 #[derive(Deserialize)]
@@ -92,22 +152,20 @@ pub fn run(config_path: &Path, workspace: &str, client: Option<&Path>) -> Result
     Ok(())
 }
 
-// Serialize only the final check and write, never the browser wait.
+/// Serialize credential commits with `add`/`remove` and verify that the
+/// workspace is still the exact same account generation before writing.
 fn commit_guard(config: &Config, path: &Path, ws: &Workspace) -> Result<Option<File>, String> {
-    let dynamic = !config.workspaces.iter().any(|w| w.id == ws.id);
-    let lock = if dynamic {
+    let lock = if ws.dynamic {
         Some(accounts::open(config)?.1)
     } else {
         None
     };
     let fresh = Config::load(path)?;
-    if dynamic == fresh.workspaces.iter().any(|w| w.id == ws.id)
-        || !fresh.workspace(&ws.id)?.is_some_and(|now| {
-            now.enabled
-                && now.same_account(ws)
-                && native::scopes(&now.operations) == native::scopes(&ws.operations)
-        })
-    {
+    if !fresh.workspace(&ws.id)?.is_some_and(|now| {
+        now.enabled
+            && now.same_account(ws)
+            && native::scopes(&now.operations) == native::scopes(&ws.operations)
+    }) {
         return Err("this workspace was changed or removed during the sign-in".into());
     }
     Ok(lock)
@@ -155,7 +213,7 @@ fn own_client(
         url.push('=');
         provider::encode(&mut url, value);
     }
-    let (answer, _) = open_browser(&url, listener, state, "code")?;
+    let (answer, _) = open_browser(&url, listener, state, "code", None)?;
     let answer = google::request_token(
         agent,
         &[
@@ -195,27 +253,46 @@ fn native_mode(
     let random = |bytes| random_hex(bytes).map_err(|e| format!("no random source: {e}"));
     let generation = random(16)?;
     let (tx, address) = channel();
-    let session = Session::sign_in(generation.clone(), scopes.clone(), port, tx);
+    let session = Session::sign_in(generation.clone(), scopes.clone(), port, tx.clone());
     let name = format!("wsmcp-{}-{}-login-{}", config.instance, ws.id, random(6)?);
     let controller = Controller::new(config.clone(), config_path.to_owned());
     let (slot, account) = controller.sign_in_slot(&ws.id)?;
-    let interrupted = std::sync::Arc::new(std::sync::atomic::AtomicBool::default());
-    for signal in [libc::SIGINT, libc::SIGTERM] {
-        signal_hook::flag::register(signal, interrupted.clone()).map_err(|e| e.to_string())?;
-    }
+    let mut signals = signal_hook::iterator::Signals::new([SIGINT, SIGTERM])
+        .map_err(|e| format!("cannot handle signals: {e}"))?;
+    let signal_handle = signals.handle();
+    let interrupt = Interrupt::new(controller.clone(), tx);
+    let watcher = interrupt.clone();
+    std::thread::spawn(move || {
+        if signals.forever().next().is_some() {
+            watcher.trigger();
+        }
+    });
+
     println!("Starting the workspace...");
-    let worker = Worker::start(&controller, slot, ws.clone(), account, name, Some(session))
-        .map_err(|e| e.message)?;
+    let started = Worker::start(&controller, slot, ws.clone(), account, name, Some(session));
+    let worker = match started {
+        Ok(worker) => worker,
+        Err(e) => {
+            signal_handle.close();
+            return Err(e.message);
+        }
+    };
+    interrupt.attach_worker(&worker);
 
     let sign_in = || {
+        if interrupt.is_triggered() {
+            return Err(INTERRUPTED.into());
+        }
         let done = begin(&worker, renew_tool())?;
         let url = address
             .recv_timeout(ADDRESS_TIMEOUT)
             .map_err(|_| "the extension gave no sign-in address")?;
+        if interrupt.is_triggered() {
+            return Err(INTERRUPTED.into());
+        }
         let state = native::check_address(&url, &scopes, port)
             .ok_or("the sign-in address asks for something this workspace does not allow")?;
-        let (found, query) =
-            wait_browser(&url, listener, state, "access_token", Some(&interrupted))?;
+        let (found, query) = open_browser(&url, listener, state, "access_token", Some(&interrupt))?;
         let get = |name: &str| found.get(name).map_or("", String::as_str);
         let wanted: BTreeSet<&str> = scopes.iter().map(String::as_str).collect();
         check_granted(get("scope"), &wanted)?;
@@ -232,18 +309,23 @@ fn native_mode(
     };
     let outcome = sign_in();
     let clean = worker.stop(&controller);
-    if interrupted.load(std::sync::atomic::Ordering::Relaxed) {
-        return Err("sign-in interrupted".into());
+    signal_handle.close();
+    if interrupt.is_triggered() {
+        return Err(INTERRUPTED.into());
     }
     let calendars = outcome?;
     if !clean {
         return Err("the sign-in worker could not be removed".into());
     }
-    // The account may have been removed during the sign-in.
     let _guard = commit_guard(config, config_path, ws)?;
     let files = worker.files().filter(Files::signed_in);
     let files = files.ok_or("the extension did not keep its login")?;
-    Login::new(generation, scopes, files).store(target)?;
+    let login = Login::new(generation, scopes, files);
+    if _guard.is_some() {
+        login.write(target)?;
+    } else {
+        login.store(target)?;
+    }
     Ok(calendars)
 }
 
@@ -327,38 +409,19 @@ fn open_browser(
     listener: TcpListener,
     state: String,
     wanted: &'static str,
-) -> Result<Redirect, String> {
-    wait_browser(url, listener, state, wanted, None)
-}
-
-fn wait_browser(
-    url: &str,
-    listener: TcpListener,
-    state: String,
-    wanted: &'static str,
-    interrupted: Option<&std::sync::atomic::AtomicBool>,
+    interrupt: Option<&Interrupt>,
 ) -> Result<Redirect, String> {
     println!("Open this address in a browser on this computer:\n\n{url}\n");
     let _ = io::stdout().flush();
     let (tx, rx) = std::sync::mpsc::channel();
+    if let Some(interrupt) = interrupt {
+        interrupt.attach_browser(tx.clone());
+    }
     std::thread::spawn(move || {
         let _ = tx.send(wait_for_redirect(&listener, &state, wanted));
     });
-    let deadline = std::time::Instant::now() + BROWSER_TIMEOUT;
-    loop {
-        if interrupted.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed)) {
-            return Err("sign-in interrupted".into());
-        }
-        match rx.recv_timeout(Duration::from_millis(100)) {
-            Ok(result) => return result,
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
-                if std::time::Instant::now() < deadline =>
-            {
-                continue;
-            }
-            Err(_) => return Err("nobody signed in within five minutes".into()),
-        }
-    }
+    rx.recv_timeout(BROWSER_TIMEOUT)
+        .map_err(|_| "nobody signed in within five minutes")?
 }
 
 /// The token came straight from Google over TLS, so its signature is not
