@@ -4111,5 +4111,300 @@ class TestS3RemediationDeadlineAndRegistry(unittest.TestCase):
                 cand.wait(timeout=5)
                 cand.stdout.close()
 
+
+_NONDUMPABLE_CODE = (
+    "import ctypes, sys, time; ctypes.CDLL(None).prctl(4, 0, 0, 0, 0); "
+    "sys.stdout.write('r\\n'); sys.stdout.flush(); time.sleep(60)"
+)
+
+# Runs the validator as a child of a fresh "runner" process whose starttime is the run-start anchor.
+# Argument "@SELF@" is replaced with the launcher's own pid (a verified strict ancestor of the validator).
+_RUNNER_LAUNCHER = (
+    "import os, subprocess, sys; "
+    "args = [str(os.getpid()) if a == '@SELF@' else a for a in sys.argv[1:]]; "
+    "p = subprocess.run(args, capture_output=True, text=True); "
+    "sys.stderr.write(p.stderr); sys.exit(p.returncode)"
+)
+
+
+class TestS3PredatingUnreadableAnchor(unittest.TestCase):
+    """S3 remediation: verified run-start anchor for EACCES /proc/<pid>/environ in the unscoped sweep."""
+
+    TOK = "tok-anchor-s3-SECRETVALUE"
+
+    def _setup(self, base):
+        ev, state, mock_podman = TestS3ObserverAndGateShutdown._setup_ev_and_podman(self, base)
+        (ev / "events-pid.txt").write_text("")
+        return ev, state, mock_podman
+
+    def _env(self, state):
+        env = {k: v for k, v in os.environ.items() if k != "WSMCP_CLEANUP_DEADLINE_MONO"}
+        env.update({"MOCK_PODMAN_STATE": str(state), "WSMCP_CLEANUP_STABILITY_SEC": "0.05",
+                    "WSMCP_CLEANUP_DEADLINE_SEC": "20"})
+        return env
+
+    def _spawn_nondumpable(self):
+        cand = subprocess.Popen([sys.executable, "-c", _NONDUMPABLE_CODE], stdout=subprocess.PIPE,
+                                env={**os.environ, "SECRET_PROBE": "do-not-log-" + self.TOK})
+        self.assertEqual(cand.stdout.readline().strip(), b"r")
+        try:
+            pathlib.Path(f"/proc/{cand.pid}/environ").read_bytes()
+        except PermissionError:
+            return cand
+        self._reap(cand)
+        self.fail("non-dumpable same-UID candidate environ must be EACCES on this host")
+
+    @staticmethod
+    def _reap(proc):
+        proc.kill()
+        proc.wait(timeout=5)
+        if proc.stdout:
+            proc.stdout.close()
+
+    def _wait_next_jiffy(self, ref_start):
+        """Spawn nothing until the kernel starttime clock has strictly advanced past ref_start."""
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            probe = subprocess.run([sys.executable, "-c", "import os;print(open('/proc/self/stat').read().rsplit(') ',1)[1].split()[19])"],
+                                   capture_output=True, text=True)
+            if int(probe.stdout.strip()) > int(ref_start):
+                return
+            time.sleep(0.02)
+        self.fail("kernel starttime clock did not advance")
+
+    def _launch_cleanup(self, ev, state, mock_podman, runner_arg="@SELF@"):
+        args = [sys.executable, "-c", _RUNNER_LAUNCHER, sys.executable, str(VALIDATOR), "cleanup",
+                str(ev), str(mock_podman), str(REPO), "", "q12345678", self.TOK, runner_arg,
+                str(ev / "events-pid.txt")]
+        res = subprocess.run(args, capture_output=True, text=True, env=self._env(state))
+        text = (ev / "cleanup-status.json").read_text()
+        return res, json.loads(text), text
+
+    def _assert_no_leak(self, text):
+        self.assertNotIn(self.TOK, text)
+        self.assertNotIn("SECRETVALUE", text)
+        self.assertNotIn("do-not-log", text)
+        self.assertNotIn("SECRET_PROBE", text)
+
+    def _assert_bounded(self, doc):
+        self.assertLessEqual(len(doc["predating_unreadable_skipped_details"]), 32)
+        for d in doc["predating_unreadable_skipped_details"]:
+            self.assertEqual(set(d), {"pid", "field", "errno", "starttime_relation"})
+            self.assertEqual(d["field"], "environ")
+            self.assertIn(d["errno"], ("EACCES", "EPERM"))
+            self.assertEqual(d["starttime_relation"], "lt_run_start_anchor")
+        for d in doc["unreadable_proc_metadata_details"]:
+            self.assertLessEqual(set(d), {"stage", "pid", "comm", "field", "errno"})
+
+    def test_s3_anchor_predating_unregistered_unreadable_is_skipped_and_reported(self):
+        with tempfile.TemporaryDirectory(prefix="wsmcp-s3-anc-pre-") as td:
+            ev, state, mock_podman = self._setup(pathlib.Path(td))
+            cand = self._spawn_nondumpable()
+            try:
+                cand_start = qv.read_proc_stat(cand.pid)[1]
+                self._wait_next_jiffy(cand_start)
+                res, doc, text = self._launch_cleanup(ev, state, mock_podman)
+                self.assertEqual(doc["run_start_anchor_status"], "verified", res.stderr)
+                self.assertEqual(res.returncode, 0, (res.stderr, doc["unreadable_proc_metadata_details"]))
+                self.assertEqual(doc["status"], "PASS")
+                self.assertEqual(doc["unreadable_proc_metadata_count"], 0)
+                mine = [d for d in doc["predating_unreadable_skipped_details"] if d["pid"] == cand.pid]
+                self.assertEqual(len(mine), 1, doc["predating_unreadable_skipped_details"])
+                self.assertEqual(mine[0]["errno"], "EACCES")
+                self.assertGreaterEqual(doc["predating_unreadable_skipped_count"], 1)
+                self._assert_bounded(doc)
+                self._assert_no_leak(text)
+                self.assertIsNone(cand.poll(), "predating unrelated process must never be signalled")
+            finally:
+                self._reap(cand)
+
+    def test_s3_anchor_postdating_unreadable_still_fails_closed(self):
+        # Real kernel ordering: candidate spawned AFTER the runner (anchor = this test process).
+        with tempfile.TemporaryDirectory(prefix="wsmcp-s3-anc-post-") as td:
+            ev, state, mock_podman = self._setup(pathlib.Path(td))
+            cand = self._spawn_nondumpable()
+            try:
+                self.assertGreaterEqual(int(qv.read_proc_stat(cand.pid)[1]), int(qv.read_proc_stat(os.getpid())[1]))
+                res = run_validator("cleanup", str(ev), str(mock_podman), str(REPO), "", "q12345678", self.TOK,
+                                    str(os.getpid()), str(ev / "events-pid.txt"), env=self._env(state))
+                text = (ev / "cleanup-status.json").read_text()
+                doc = json.loads(text)
+                self.assertEqual(doc["run_start_anchor_status"], "verified")
+                self.assertNotEqual(res.returncode, 0)
+                self.assertEqual(doc["status"], "FAIL")
+                mine = [d for d in doc["unreadable_proc_metadata_details"] if d.get("pid") == cand.pid]
+                self.assertTrue(mine)
+                self.assertEqual((mine[0]["field"], mine[0]["errno"]), ("environ", "EACCES"))
+                self.assertFalse(any(d["pid"] == cand.pid for d in doc["predating_unreadable_skipped_details"]))
+                self._assert_bounded(doc)
+                self._assert_no_leak(text)
+                self.assertIsNone(cand.poll())
+            finally:
+                self._reap(cand)
+
+    def _inproc_cleanup_with_fake_start(self, ev, state, mock_podman, cand_pid, delta):
+        """Deterministic same-jiffy boundary: report cand starttime == anchor + delta (anchor = our parent)."""
+        anchor_pid = os.getppid()
+        anchor_start = int(qv.read_proc_stat(anchor_pid)[1])
+        orig = qv._read_proc_stat_strict
+
+        def fake(pid):
+            k, v = orig(pid)
+            if pid == cand_pid and k == "ok":
+                return k, (v[0], str(anchor_start + delta), v[2])
+            return k, v
+
+        saved = {k: os.environ.get(k) for k in ("MOCK_PODMAN_STATE", "WSMCP_CLEANUP_STABILITY_SEC",
+                                                "WSMCP_CLEANUP_DEADLINE_SEC", "WSMCP_CLEANUP_DEADLINE_MONO")}
+        os.environ.update({"MOCK_PODMAN_STATE": str(state), "WSMCP_CLEANUP_STABILITY_SEC": "0.05",
+                           "WSMCP_CLEANUP_DEADLINE_SEC": "20"})
+        os.environ.pop("WSMCP_CLEANUP_DEADLINE_MONO", None)
+        qv._read_proc_stat_strict = fake
+        try:
+            rc = qv.cmd_cleanup(str(ev), str(mock_podman), str(REPO), "", "q12345678", self.TOK,
+                                str(anchor_pid), str(ev / "events-pid.txt"))
+        finally:
+            qv._read_proc_stat_strict = orig
+            for k, v in saved.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+        text = (ev / "cleanup-status.json").read_text()
+        return rc, json.loads(text), text
+
+    def test_s3_anchor_same_jiffy_and_later_unreadable_fail_closed_strict_less_than(self):
+        for delta, expect_pass in ((0, False), (1, False), (-1, True)):
+            with self.subTest(delta=delta), tempfile.TemporaryDirectory(prefix="wsmcp-s3-anc-jiffy-") as td:
+                ev, state, mock_podman = self._setup(pathlib.Path(td))
+                cand = self._spawn_nondumpable()
+                try:
+                    rc, doc, text = self._inproc_cleanup_with_fake_start(ev, state, mock_podman, cand.pid, delta)
+                    self.assertEqual(doc["run_start_anchor_status"], "verified")
+                    skipped = any(d["pid"] == cand.pid for d in doc["predating_unreadable_skipped_details"])
+                    flagged = any(d.get("pid") == cand.pid for d in doc["unreadable_proc_metadata_details"])
+                    if expect_pass:
+                        self.assertTrue(skipped and not flagged, doc)
+                    else:
+                        self.assertNotEqual(rc, 0)
+                        self.assertEqual(doc["status"], "FAIL")
+                        self.assertTrue(flagged and not skipped, doc)
+                    self._assert_bounded(doc)
+                    self._assert_no_leak(text)
+                    self.assertIsNone(cand.poll())
+                finally:
+                    self._reap(cand)
+
+    def test_s3_anchor_registered_predating_unreadable_still_fails_closed(self):
+        for where in ("active-procs.jsonl", "events-pid.txt"):
+            with self.subTest(registry=where), tempfile.TemporaryDirectory(prefix="wsmcp-s3-anc-reg-") as td:
+                ev, state, mock_podman = self._setup(pathlib.Path(td))
+                cand = self._spawn_nondumpable()
+                try:
+                    cand_start = qv.read_proc_stat(cand.pid)[1]
+                    if where == "active-procs.jsonl":
+                        (ev / where).write_text(json.dumps({"pid": cand.pid, "starttime": cand_start, "role": "gate"}) + "\n")
+                    else:
+                        (ev / where).write_text(f"{cand.pid} {cand_start}\n")
+                    self._wait_next_jiffy(cand_start)
+                    res, doc, text = self._launch_cleanup(ev, state, mock_podman)
+                    self.assertEqual(doc["run_start_anchor_status"], "verified")
+                    self.assertNotEqual(res.returncode, 0)
+                    self.assertEqual(doc["status"], "FAIL")
+                    self.assertFalse(any(d["pid"] == cand.pid for d in doc["predating_unreadable_skipped_details"]))
+                    self.assertGreaterEqual(doc["unreadable_proc_metadata_count"] + doc["unresolved_observer_records_count"], 1)
+                    self._assert_bounded(doc)
+                    self._assert_no_leak(text)
+                    self.assertIsNone(cand.poll())
+                finally:
+                    self._reap(cand)
+
+    def test_s3_anchor_unverified_runner_never_exempts_predating_unreadable(self):
+        with tempfile.TemporaryDirectory(prefix="wsmcp-s3-anc-bad-") as td0:
+            sibling = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+            try:
+                cases = (("missing", ""), ("garbage", "abc"), ("zero", "0"), ("init", "1"),
+                         ("nonexistent", str(2 ** 22 + 11)), ("non_ancestor_live", str(sibling.pid)))
+                for label, runner_arg in cases:
+                    with self.subTest(runner=label):
+                        base = pathlib.Path(td0) / label
+                        base.mkdir()
+                        ev, state, mock_podman = self._setup(base)
+                        cand = self._spawn_nondumpable()
+                        try:
+                            self._wait_next_jiffy(qv.read_proc_stat(cand.pid)[1])
+                            res, doc, text = self._launch_cleanup(ev, state, mock_podman, runner_arg=runner_arg)
+                            self.assertNotEqual(doc["run_start_anchor_status"], "verified")
+                            self.assertNotEqual(res.returncode, 0)
+                            self.assertEqual(doc["status"], "FAIL")
+                            self.assertEqual(doc["predating_unreadable_skipped_count"], 0)
+                            self.assertEqual(doc["predating_unreadable_skipped_details"], [])
+                            self.assertTrue(any(d.get("pid") == cand.pid for d in doc["unreadable_proc_metadata_details"]))
+                            self._assert_no_leak(text)
+                            self.assertIsNone(cand.poll())
+                        finally:
+                            self._reap(cand)
+                self.assertIsNone(sibling.poll())
+            finally:
+                sibling.kill()
+                sibling.wait(timeout=5)
+
+    def test_s3_anchor_unreadable_runner_or_candidate_stat_fails_closed(self):
+        anchor_pid = os.getppid()
+        orig = qv._read_proc_stat_strict
+        # (a) anchor stat unreadable => no anchor; (b) candidate stat unreadable => fail closed.
+        for label in ("runner_stat", "candidate_stat", "candidate_uid"):
+            with self.subTest(case=label), tempfile.TemporaryDirectory(prefix="wsmcp-s3-anc-stat-") as td:
+                ev, state, mock_podman = self._setup(pathlib.Path(td))
+                cand = self._spawn_nondumpable()
+                orig_uid = qv._read_proc_uid_strict
+                try:
+                    if label == "runner_stat":
+                        qv._read_proc_stat_strict = lambda pid: ("unreadable", None) if pid == anchor_pid else orig(pid)
+                        r = qv._verify_run_start_anchor(anchor_pid, os.getuid())
+                        self.assertEqual(r[0], "runner_stat_unreadable")
+                    elif label == "candidate_stat":
+                        qv._read_proc_stat_strict = lambda pid: ("unreadable", None) if pid == cand.pid else orig(pid)
+                    else:
+                        qv._read_proc_uid_strict = lambda pid: ("unreadable", None) if pid == cand.pid else orig_uid(pid)
+                    saved = {k: os.environ.get(k) for k in ("MOCK_PODMAN_STATE", "WSMCP_CLEANUP_STABILITY_SEC", "WSMCP_CLEANUP_DEADLINE_MONO")}
+                    os.environ.update({"MOCK_PODMAN_STATE": str(state), "WSMCP_CLEANUP_STABILITY_SEC": "0.05"})
+                    os.environ.pop("WSMCP_CLEANUP_DEADLINE_MONO", None)
+                    try:
+                        rc = qv.cmd_cleanup(str(ev), str(mock_podman), str(REPO), "", "q12345678", self.TOK,
+                                            str(anchor_pid), str(ev / "events-pid.txt"))
+                    finally:
+                        for k, v in saved.items():
+                            if v is None:
+                                os.environ.pop(k, None)
+                            else:
+                                os.environ[k] = v
+                finally:
+                    qv._read_proc_stat_strict = orig
+                    qv._read_proc_uid_strict = orig_uid
+                text = (ev / "cleanup-status.json").read_text()
+                doc = json.loads(text)
+                try:
+                    self.assertNotEqual(rc, 0)
+                    self.assertEqual(doc["status"], "FAIL")
+                    self.assertFalse(any(d["pid"] == cand.pid for d in doc["predating_unreadable_skipped_details"]))
+                    self._assert_no_leak(text)
+                finally:
+                    self._reap(cand)
+
+    def test_s3_anchor_exemption_is_opt_in_only_for_unscoped_sweep(self):
+        cand = self._spawn_nondumpable()
+        try:
+            start = qv.read_proc_stat(cand.pid)[1]
+            kind, _ = qv._pidfd_check_target(cand.pid, start, os.getuid(), b"t", {0, 1})
+            self.assertEqual(kind, "unreadable")
+            kind, h = qv._pidfd_check_target(cand.pid, "", os.getuid(), b"t", {0, 1}, allow_environ_denied=True)
+            self.assertEqual(kind, "environ_denied")
+            os.close(h[0])
+            self.assertEqual((h[1], h[2]), (start, "EACCES"))
+        finally:
+            self._reap(cand)
+
+
 if __name__ == "__main__":
     unittest.main()

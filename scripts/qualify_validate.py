@@ -1113,6 +1113,10 @@ def _read_proc_environ_token_strict(pid, token_bytes):
         raw = pathlib.Path(f"/proc/{pid}/environ").read_bytes()
     except (FileNotFoundError, ProcessLookupError):
         return "gone", None
+    except PermissionError as exc:
+        # Kernel ptrace-mode access denial (non-dumpable / foreign creds). Reported distinctly so the
+        # unscoped sweep MAY apply the verified run-start anchor; every other caller treats it as unreadable.
+        return "denied", errno.errorcode.get(exc.errno, "EACCES")
     except OSError as exc:
         if exc.errno in (errno.ENOENT, errno.ESRCH):
             return "gone", None
@@ -1194,8 +1198,34 @@ def _proc_comm_safe(pid):
     return "".join(ch for ch in comm[:16] if ch.isprintable())
 
 
-def _pidfd_check_target(pid, expected_start, my_uid, token_bytes, skip_pids):
-    """Open a pidfd bound to a verified run-token-bearing process; never matches cmdline substrings."""
+def _pidfd_alive_same(fd, pid, start, my_uid):
+    """Re-verify that pidfd fd still denotes the live (non-zombie) process pid with the same uid and starttime."""
+    try:
+        r, _, _ = select.select([fd], [], [], 0)
+        if r:
+            return False  # pidfd readable => the process has exited
+        fdinfo = pathlib.Path(f"/proc/self/fdinfo/{fd}").read_text()
+        pid_lines = [ln.split(":", 1)[1].strip() for ln in fdinfo.splitlines() if ln.startswith("Pid:")]
+        if not pid_lines or pid_lines[0] != str(pid):
+            return False
+    except (OSError, ValueError):
+        return False
+    uid_st, uid = _read_proc_uid_strict(pid)
+    if uid_st != "ok" or uid != my_uid:
+        return False
+    st_kind, st_val = _read_proc_stat_strict(pid)
+    if st_kind != "ok" or st_val[2] == "Z" or st_val[1] != start:
+        return False
+    return True
+
+
+def _pidfd_check_target(pid, expected_start, my_uid, token_bytes, skip_pids, allow_environ_denied=False):
+    """Open a pidfd bound to a verified run-token-bearing process; never matches cmdline substrings.
+
+    With allow_environ_denied=True (unscoped /proc sweep only), an EACCES/EPERM on environ for a process
+    whose identity is re-verified through the still-open pidfd (fdinfo Pid, uid, starttime, liveness) is
+    returned as ("environ_denied", (fd, starttime, errno_name)); the caller owns fd and decides. Without
+    the flag such a process is "unreadable" (fail closed), exactly as before."""
     if not is_valid_int(pid, 2) or pid in skip_pids:
         return "skip", None
     if not hasattr(os, "pidfd_open") or not hasattr(signal, "pidfd_send_signal"):
@@ -1250,6 +1280,11 @@ def _pidfd_check_target(pid, expected_start, my_uid, token_bytes, skip_pids):
         if tok_st == "gone":
             os.close(fd)
             return "gone", None
+        if tok_st == "denied" and allow_environ_denied:
+            if not _pidfd_alive_same(fd, pid, cur_start, my_uid):
+                os.close(fd)
+                return "unreadable", None
+            return "environ_denied", (fd, cur_start, has_tok if isinstance(has_tok, str) else "EACCES")
         if tok_st != "ok":
             os.close(fd)
             return "unreadable", None
@@ -2594,6 +2629,45 @@ def _resolve_shared_deadline(began, local_sec):
     return min(local_deadline, shared_mono), True
 
 
+def _verify_run_start_anchor(runner_pid, my_uid):
+    """Return (status, pidfd, starttime_int). status == "verified" only if runner_pid is a STRICT live
+    ancestor of this process, same uid, pinned by a pidfd whose fdinfo Pid matches, with a starttime that
+    is identical before and after the pidfd open and the ancestry walk. Anything else => no anchor."""
+    if not is_valid_int(runner_pid, 2) or runner_pid == os.getpid():
+        return "invalid_runner_pid", None, None
+    if not hasattr(os, "pidfd_open"):
+        return "pidfd_unavailable", None, None
+    st_kind, st_val = _read_proc_stat_strict(runner_pid)
+    if st_kind != "ok" or st_val[2] == "Z" or not str(st_val[1]).isdigit():
+        return "runner_stat_unreadable", None, None
+    start0 = st_val[1]
+    try:
+        fd = os.pidfd_open(runner_pid, 0)
+    except OSError:
+        return "runner_pidfd_failed", None, None
+    ok = False
+    try:
+        # Strict ancestry: walk ppid links from our parent; every hop must be readable.
+        cur, hops, is_anc = os.getppid(), 0, False
+        while cur > 1 and hops < 4096:
+            if cur == runner_pid:
+                is_anc = True
+                break
+            k, v = _read_proc_stat_strict(cur)
+            if k != "ok":
+                break
+            cur, hops = v[0], hops + 1
+        if not is_anc:
+            return "runner_not_ancestor", None, None
+        if not _pidfd_alive_same(fd, runner_pid, start0, my_uid):
+            return "runner_identity_changed", None, None
+        ok = True
+        return "verified", fd, int(start0)
+    finally:
+        if not ok:
+            os.close(fd)
+
+
 def cmd_cleanup(evidence_dir, real_podman, repo_root, worktree, run_id, run_token, runner_pid_str, events_pid_file):
     cleanup_began = time.monotonic()
     ev_fd, ev_ident, ev_err = open_verified_evidence_dir(evidence_dir)
@@ -2605,6 +2679,10 @@ def cmd_cleanup(evidence_dir, real_podman, repo_root, worktree, run_id, run_toke
     token_bytes = run_token.encode("utf-8")
     runner_pid = int(runner_pid_str) if runner_pid_str.isdigit() else 0
     skip_pids = ancestor_pids([os.getpid(), runner_pid])
+    anchor_status, anchor_fd, anchor_start = _verify_run_start_anchor(runner_pid, my_uid)
+    registered_pids = set()  # every pid named by active-procs.jsonl / events-pid.txt: never anchor-exempt
+    registry_trusted = True  # any registry read/parse failure disables all anchor exemptions
+    predating_skipped = {}  # pid -> bounded token-free diagnostic
 
     cleanup_rc = 0
     inventory_status = "OK"
@@ -2710,6 +2788,7 @@ def cmd_cleanup(evidence_dir, real_podman, repo_root, worktree, run_id, run_toke
         except OSError as exc:
             sys.stderr.write(f"FAIL: cannot safely read active-procs.jsonl: {exc}\n")
             cleanup_rc = 1
+            registry_trusted = False
             active_text = None
         if active_text:
             for line in active_text.splitlines():
@@ -2719,12 +2798,18 @@ def cmd_cleanup(evidence_dir, real_podman, repo_root, worktree, run_id, run_toke
                     rec = _json_loads_strict(line)
                 except Exception:
                     stale_or_recycled_pids += 1
+                    registry_trusted = False
                     cleanup_rc = 1
                     continue
                 if not isinstance(rec, dict):
                     stale_or_recycled_pids += 1
+                    registry_trusted = False
                     cleanup_rc = 1
                     continue
+                if is_valid_int(rec.get("pid"), 1):
+                    registered_pids.add(rec.get("pid"))
+                else:
+                    registry_trusted = False
                 register_pid_handle(rec.get("pid"), str(rec.get("starttime") or ""), is_observer_record=False)
 
         try:
@@ -2738,6 +2823,7 @@ def cmd_cleanup(evidence_dir, real_podman, repo_root, worktree, run_id, run_toke
         except OSError as exc:
             sys.stderr.write(f"FAIL: cannot safely read events_pid_file: {exc}\n")
             unresolved_observer_records += 1
+            registry_trusted = False
             cleanup_rc = 1
             ev_pid_content = None
         if ev_pid_content is not None:
@@ -2745,13 +2831,30 @@ def cmd_cleanup(evidence_dir, real_podman, repo_root, worktree, run_id, run_toke
             if content:
                 parts = content.split()
                 if len(parts) == 2 and parts[0].isdigit():
+                    registered_pids.add(int(parts[0]))
                     register_pid_handle(int(parts[0]), parts[1], is_observer_record=True)
                 else:
                     stale_or_recycled_pids += 1
                     unresolved_observer_records += 1
+                    registry_trusted = False
                     cleanup_rc = 1
 
         proc_root = pathlib.Path("/proc")
+
+        def anchor_exempts(pid, cand_start):
+            """STRICT: exempt only an unregistered process whose verified starttime < verified anchor."""
+            if anchor_status != "verified" or anchor_fd is None or not registry_trusted:
+                return False
+            if pid in registered_pids:
+                return False
+            # The anchor must still denote the same live runner at decision time.
+            if not _pidfd_alive_same(anchor_fd, runner_pid, str(anchor_start), my_uid):
+                return False
+            try:
+                cand_int = int(cand_start)
+            except (TypeError, ValueError):
+                return False
+            return cand_int < anchor_start
 
         def scan_token_handles():
             nonlocal unreadable_proc_metadata, cleanup_timed_out, cleanup_rc
@@ -2790,9 +2893,32 @@ def cmd_cleanup(evidence_dir, real_podman, repo_root, worktree, run_id, run_toke
                     continue
                 if uid != my_uid:
                     continue
-                kind, handle = _pidfd_check_target(pid, "", my_uid, token_bytes, skip_pids)
+                kind, handle = _pidfd_check_target(
+                    pid, "", my_uid, token_bytes, skip_pids, allow_environ_denied=True
+                )
                 if kind == "ok":
                     found[pid] = handle
+                elif kind == "environ_denied":
+                    d_fd, d_start, d_errno = handle
+                    try:
+                        exempt = anchor_exempts(pid, d_start) and _pidfd_alive_same(d_fd, pid, d_start, my_uid)
+                    finally:
+                        os.close(d_fd)
+                    if exempt:
+                        if pid not in predating_skipped and len(predating_skipped) < 32:
+                            predating_skipped[pid] = {
+                                "pid": pid,
+                                "field": "environ",
+                                "errno": d_errno if d_errno in ("EACCES", "EPERM") else "EACCES",
+                                "starttime_relation": "lt_run_start_anchor",
+                            }
+                        elif pid not in predating_skipped:
+                            predating_skipped.setdefault("_overflow", 0)
+                            predating_skipped["_overflow"] += 1
+                    else:
+                        unreadable_proc_metadata += 1
+                        note_unreadable("sweep", pid)
+                        cleanup_rc = 1
                 elif kind == "unreadable":
                     unreadable_proc_metadata += 1
                     note_unreadable("sweep", pid)
@@ -3068,11 +3194,17 @@ def cmd_cleanup(evidence_dir, real_podman, repo_root, worktree, run_id, run_toke
                         rec = _json_loads_strict(line)
                     except Exception:
                         final_quiescence_ok = False
+                        registry_trusted = False
                         continue
                     if not isinstance(rec, dict):
                         final_quiescence_ok = False
+                        registry_trusted = False
                         continue
                     fq_pid = rec.get("pid")
+                    if is_valid_int(fq_pid, 1):
+                        registered_pids.add(fq_pid)
+                    else:
+                        registry_trusted = False
                     if not is_valid_int(fq_pid, 2) or fq_pid in skip_pids:
                         continue
                     kind, handle = _pidfd_check_target(
@@ -3088,6 +3220,7 @@ def cmd_cleanup(evidence_dir, real_podman, repo_root, worktree, run_id, run_toke
                         note_unreadable("final_quiescence", fq_pid)
         except OSError:
             final_quiescence_ok = False
+            registry_trusted = False
             unreadable_proc_metadata += 1
         try:
             abs_ev_pid = os.path.abspath(events_pid_file) if events_pid_file else ""
@@ -3101,8 +3234,10 @@ def cmd_cleanup(evidence_dir, real_podman, repo_root, worktree, run_id, run_toke
                 parts = fq_obs.strip().split()
                 if len(parts) != 2 or not parts[0].isdigit():
                     final_quiescence_ok = False
+                    registry_trusted = False
                     unresolved_observer_records += 1
                 else:
+                    registered_pids.add(int(parts[0]))
                     kind, handle = _pidfd_check_target(
                         int(parts[0]), parts[1], my_uid, token_bytes, skip_pids
                     )
@@ -3117,6 +3252,7 @@ def cmd_cleanup(evidence_dir, real_podman, repo_root, worktree, run_id, run_toke
                         unresolved_observer_records += 1
         except OSError:
             final_quiescence_ok = False
+            registry_trusted = False
             unresolved_observer_records += 1
         unreadable_before_fq = unreadable_proc_metadata
         if time.monotonic() >= overall_deadline:
@@ -3372,6 +3508,11 @@ def cmd_cleanup(evidence_dir, real_podman, repo_root, worktree, run_id, run_toke
             "unresolved_observer_records_count": unresolved_observer_records,
             "unreadable_proc_metadata_count": unreadable_proc_metadata,
             "unreadable_proc_metadata_details": unreadable_details,
+            "run_start_anchor_status": anchor_status,
+            "predating_unreadable_skipped_count": (
+                len([k for k in predating_skipped if k != "_overflow"]) + int(predating_skipped.get("_overflow", 0))
+            ),
+            "predating_unreadable_skipped_details": [v for k, v in predating_skipped.items() if k != "_overflow"],
             "pruned_confirmed_gone_registry_entries_count": pruned_confirmed_gone_registry_entries,
             "retained_ambiguous_registry_entries_count": retained_ambiguous_registry_entries,
             "terminated_owned_pids_count": terminated_pids,
@@ -3402,6 +3543,8 @@ def cmd_cleanup(evidence_dir, real_podman, repo_root, worktree, run_id, run_toke
         return 0 if status == "PASS" else 1
     finally:
         close_all_handles()
+        if anchor_fd is not None:
+            os.close(anchor_fd)
         os.close(ev_fd)
 
 
