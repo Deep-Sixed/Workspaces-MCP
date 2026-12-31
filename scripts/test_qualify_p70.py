@@ -29,6 +29,7 @@ import pathlib
 import re
 import shlex
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -3625,8 +3626,8 @@ class TestS4EvidenceContainmentHardening(unittest.TestCase):
                 "q12345678", "tok-wt2", str(os.getpid()), str(ev / "events-pid.txt"),
                 env={**os.environ, "MOCK_PODMAN_STATE": str(state), "WSMCP_CLEANUP_STABILITY_SEC": "0.05"},
             )
-            self.assertEqual(res_ok.returncode, 0, res_ok.stderr)
             ok_doc = json.loads((ev / "cleanup-status.json").read_text())
+            self.assertEqual(res_ok.returncode, 0, res_ok.stderr + json.dumps(ok_doc, indent=1))
             self.assertEqual(ok_doc["status"], "PASS")
             self.assertIs(ok_doc["worktree_removed"], True)
             self.assertFalse(wt.exists())
@@ -3634,6 +3635,170 @@ class TestS4EvidenceContainmentHardening(unittest.TestCase):
             self.assertTrue(stale_reg.is_dir())
             self.assertEqual((stale_reg / "gitdir").read_text(), "/nonexistent/other-session/worktree/.git\n")
             self.assertEqual(canary_file.read_text(), "KEEP-ME")
+
+
+class TestS4ContainmentCoverageExtension(unittest.TestCase):
+    """Deterministic S4.2/S4.4/S4.7/S4.8/S4.9/S4.10 regressions (synthetic fixtures only)."""
+
+    @staticmethod
+    def _code_lines(path):
+        return [ln for ln in pathlib.Path(path).read_text().splitlines() if not ln.lstrip().startswith("#")]
+
+    def test_s4_7_no_global_worktree_prune_in_shell_or_python(self):
+        for path in (SCRIPTS / "qualify_p70.sh", VALIDATOR, SCRIPTS / "measure_idle.py"):
+            code = "\n".join(self._code_lines(path))
+            self.assertNotIn("worktree prune", code, str(path))
+            self.assertIsNone(re.search(r"\bgit\b[^\n]*\bprune\b", code), str(path))
+            self.assertNotIn('"prune"', code, str(path))
+            self.assertNotIn("'prune'", code, str(path))
+
+    def _ev(self, base):
+        ev = base / "anc" / "evidence"
+        ev.parent.mkdir(mode=0o700)
+        write_test_evidence_identity(ev)
+        return ev
+
+    def test_s4_2_s4_4_leaf_symlink_and_name_escape_cannot_redirect_writes(self):
+        with tempfile.TemporaryDirectory(prefix="wsmcp-s4x-leaf-") as td:
+            base = pathlib.Path(td)
+            ev = self._ev(base)
+            canary = base / "outside-canary.txt"
+            canary.write_text("CANARY\n")
+            os.symlink(canary, ev / "owned-instances.txt")
+            os.symlink(canary, ev / "g0-report.txt")
+            r1 = run_validator("append-ev", str(ev), "owned-instances.txt", "inst-x")
+            self.assertNotEqual(r1.returncode, 0)
+            r2 = subprocess.run([sys.executable, str(VALIDATOR), "write-ev", str(ev), "g0-report.txt"],
+                                input="EVIL\n", capture_output=True, text=True)
+            self.assertNotEqual(r2.returncode, 0)
+            for bad in ("../escape.txt", "sub/x.txt", "..", ".", ""):
+                r3 = subprocess.run([sys.executable, str(VALIDATOR), "write-ev", str(ev), bad],
+                                    input="EVIL\n", capture_output=True, text=True)
+                self.assertNotEqual(r3.returncode, 0, bad)
+                r4 = run_validator("append-ev", str(ev), bad, "EVIL")
+                self.assertNotEqual(r4.returncode, 0, bad)
+            self.assertEqual(canary.read_text(), "CANARY\n")
+            self.assertFalse((ev.parent / "escape.txt").exists())
+            self.assertTrue(os.path.islink(ev / "owned-instances.txt"))
+
+    def test_s4_9_retain_bin_contained_against_bin_and_ancestor_replacement(self):
+        with tempfile.TemporaryDirectory(prefix="wsmcp-s4x-bin-") as td:
+            base = pathlib.Path(td)
+            ev = self._ev(base)
+            src = base / "src-bin"
+            src.write_bytes(b"\x7fELF-synthetic")
+            # Success: retained copy is byte-identical, 0700, regular, and leaves no temp entries.
+            self.assertEqual(run_validator("retain-bin", str(ev), str(src), "mock_worker").returncode, 0)
+            kept = ev / "bin" / "mock_worker"
+            self.assertEqual(kept.read_bytes(), src.read_bytes())
+            self.assertEqual(stat.S_IMODE(os.lstat(kept).st_mode), 0o700)
+            self.assertEqual(sorted(os.listdir(ev / "bin")), ["mock_worker"])
+            # Destination name escapes refused.
+            for bad in ("../x", "a/b", "..", ""):
+                self.assertNotEqual(run_validator("retain-bin", str(ev), str(src), bad).returncode, 0, bad)
+            # Non-regular destination (symlink leaf) refused; outside target untouched.
+            canary = base / "canary-bin"
+            canary.write_bytes(b"CANARY")
+            os.symlink(canary, ev / "bin" / "linked")
+            self.assertNotEqual(run_validator("retain-bin", str(ev), str(src), "linked").returncode, 0)
+            self.assertEqual(canary.read_bytes(), b"CANARY")
+            # bin/ replaced by a symlink to a decoy directory: refused, decoy untouched.
+            decoy = base / "decoy-bin"
+            decoy.mkdir()
+            os.rename(ev / "bin", base / "bin-moved")
+            os.symlink(decoy, ev / "bin")
+            try:
+                self.assertNotEqual(run_validator("retain-bin", str(ev), str(src), "mock_worker2").returncode, 0)
+                self.assertEqual(os.listdir(decoy), [])
+            finally:
+                os.unlink(ev / "bin")
+                os.rename(base / "bin-moved", ev / "bin")
+            # Ancestor replacement: refused, decoy tree untouched.
+            anc = ev.parent
+            decoy_anc = base / "decoy-anc"
+            (decoy_anc / "evidence" / "bin").mkdir(parents=True)
+            os.rename(anc, base / "anc-moved")
+            os.symlink(decoy_anc, anc)
+            try:
+                self.assertNotEqual(run_validator("retain-bin", str(ev), str(src), "mock_worker3").returncode, 0)
+                self.assertEqual(os.listdir(decoy_anc / "evidence" / "bin"), [])
+            finally:
+                os.unlink(anc)
+                os.rename(base / "anc-moved", anc)
+
+    def test_s4_9_s4_10_inventory_capture_contained_and_fails_closed_with_diagnostics(self):
+        with tempfile.TemporaryDirectory(prefix="wsmcp-s4x-inv-") as td:
+            base = pathlib.Path(td)
+            ev = self._ev(base)
+            failing = base / "failing-podman"
+            failing.write_text("#!/bin/sh\necho 'synthetic podman failure' >&2\nexit 125\n")
+            failing.chmod(0o700)
+            res = run_validator("capture-inventory", str(ev), str(failing), "baseline-inventory.txt")
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("UNAVAILABLE", (ev / "baseline-inventory.txt").read_text())
+            self.assertIn("synthetic podman failure", (ev / "baseline-inventory.txt.stderr.log").read_text())
+            # Malformed (non-JSON) inventory is retained verbatim but never treated as a pass.
+            garbage = base / "garbage-podman"
+            garbage.write_text("#!/bin/sh\necho 'not-json'\n")
+            garbage.chmod(0o700)
+            res2 = run_validator("capture-inventory", str(ev), str(garbage), "post-inventory.txt")
+            self.assertNotEqual(res2.returncode, 0)
+            self.assertEqual((ev / "post-inventory.txt").read_text().strip(), "not-json")
+            # Ancestor replacement before capture: refused, decoy untouched.
+            ok = base / "ok-podman"
+            ok.write_text("#!/bin/sh\necho '[]'\n")
+            ok.chmod(0o700)
+            anc = ev.parent
+            decoy_anc = base / "decoy-anc"
+            (decoy_anc / "evidence").mkdir(parents=True)
+            os.rename(anc, base / "anc-moved")
+            os.symlink(decoy_anc, anc)
+            try:
+                self.assertNotEqual(run_validator("capture-inventory", str(ev), str(ok), "final-inventory.txt").returncode, 0)
+                self.assertEqual(os.listdir(decoy_anc / "evidence"), [])
+            finally:
+                os.unlink(anc)
+                os.rename(base / "anc-moved", anc)
+            self.assertEqual(run_validator("capture-inventory", str(ev), str(ok), "final-inventory.txt").returncode, 0)
+            self.assertEqual((ev / "final-inventory.txt").read_text().strip(), "[]")
+
+    def test_s4_8_scratch_creation_rejects_symlinked_or_unsafe_base_and_removal_is_confined(self):
+        import measure_idle
+
+        with tempfile.TemporaryDirectory(prefix="wsmcp-s4x-scr-") as td:
+            base = pathlib.Path(td)
+            real = base / "real-base"
+            real.mkdir(mode=0o700)
+            link = base / "link-base"
+            os.symlink(real, link)
+            with self.assertRaises(OSError):
+                measure_idle._make_scratch(str(link), "wsmcp-p-")
+            self.assertEqual(os.listdir(real), [])
+            loose = base / "loose-base"
+            loose.mkdir()
+            loose.chmod(0o777)
+            with self.assertRaises(OSError):
+                measure_idle._make_scratch(str(loose), "wsmcp-p-")
+            self.assertEqual(os.listdir(loose), [])
+            # Leaf replacement after creation: removal refuses and leaves the substituted target intact.
+            sbase = base / "sbase"
+            sroot = measure_idle._make_scratch(str(sbase), "wsmcp-p-")
+            self.assertEqual(stat.S_IMODE(os.lstat(sbase / sroot.name).st_mode), 0o700)
+            measure_idle._scratch_write_text(sroot, "keep", "x", mode=0o600)
+            victim = base / "victim"
+            victim.mkdir()
+            (victim / "precious").write_text("KEEP")
+            os.rename(sbase / sroot.name, base / "moved-leaf")
+            os.symlink(victim, sbase / sroot.name)
+            try:
+                self.assertFalse(measure_idle._remove_scratch(sroot))
+                self.assertEqual((victim / "precious").read_text(), "KEEP")
+            finally:
+                os.unlink(sbase / sroot.name)
+                os.rename(base / "moved-leaf", sbase / sroot.name)
+            self.assertTrue(measure_idle._remove_scratch(sroot))
+            self.assertFalse((sbase / sroot.name).exists())
+            self.assertTrue(sbase.is_dir())
 
 
 class TestS5NativeRecoveryCoverage(unittest.TestCase):
