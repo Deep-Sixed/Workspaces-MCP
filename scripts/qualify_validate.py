@@ -1510,7 +1510,55 @@ def cmd_append_ev(evidence_dir, name, line, unique=False):
         os.close(ev_fd)
 
 
+# Test-only seam: tests may set this to a callable(stage, bin_fd, name) to inject
+# deterministic races at "pre_replace" and "post_replace". Never set in production.
+_RETAIN_BIN_RACE_HOOK = None
+
+
+def _retain_bin_verify_anchors(ev_fd, bin_fd, canonical_ev, bin_meta):
+    if os.readlink(f"/proc/self/fd/{ev_fd}") != canonical_ev:
+        raise OSError(errno.ESTALE, "evidence dir moved during retain-bin")
+    if os.readlink(f"/proc/self/fd/{bin_fd}") != os.path.join(canonical_ev, "bin"):
+        raise OSError(errno.ESTALE, "evidence bin dir moved during retain-bin")
+    bst = os.fstat(bin_fd)
+    if bst.st_dev != bin_meta.get("dev") or bst.st_ino != bin_meta.get("ino"):
+        raise OSError(errno.ESTALE, "evidence bin dir identity mismatch during retain-bin")
+
+
+def _hash_fd(fd):
+    """SHA-256 and byte count read through an already-open fd (no pathname access)."""
+    h = hashlib.sha256()
+    total = 0
+    off = 0
+    while True:
+        chunk = os.pread(fd, 65536, off)
+        if not chunk:
+            break
+        h.update(chunk)
+        total += len(chunk)
+        off += len(chunk)
+    return h.hexdigest(), total
+
+
+def _open_anchored_regular(name, bin_fd):
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | _CLOEXEC, dir_fd=bin_fd)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(errno.EINVAL, f"retained entry is not a regular file: {name}")
+        return fd, st
+    except Exception:
+        os.close(fd)
+        raise
+
+
 def cmd_retain_bin(evidence_dir, src_path, dest_name, do_strip=False):
+    """Copy src_path into the verified evidence bin/ via anchored fds.
+
+    On success prints one JSON object on stdout with source/retained SHA-256 and
+    byte counts computed from the copied stream and the anchored retained fd, so
+    callers never need pathname-based stat/sha256sum reads of retained binaries.
+    """
     try:
         _validate_single_entry_name(dest_name)
     except ValueError as exc:
@@ -1538,6 +1586,11 @@ def cmd_retain_bin(evidence_dir, src_path, dest_name, do_strip=False):
             sys.stderr.write("FAIL: evidence dir moved before retain-bin\n")
             return 1
         try:
+            _retain_bin_verify_anchors(ev_fd, bin_fd, canonical_ev, bin_meta)
+        except OSError as exc:
+            sys.stderr.write(f"FAIL: {exc}\n")
+            return 1
+        try:
             existing = os.lstat(dest_name, dir_fd=bin_fd)
         except FileNotFoundError:
             existing = None
@@ -1545,17 +1598,24 @@ def cmd_retain_bin(evidence_dir, src_path, dest_name, do_strip=False):
             sys.stderr.write(f"FAIL: refusing to overwrite non-regular entry in bin/: {dest_name}\n")
             return 1
         tmp_fd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | _CLOEXEC, 0o700, dir_fd=bin_fd)
+        final_fd = None
+        replaced = False
         try:
+            src_hash = hashlib.sha256()
+            src_bytes = 0
             with open(src_path, "rb") as src_fh, os.fdopen(tmp_fd, "wb") as dst_fh:
                 tmp_fd = None
                 while True:
                     chunk = src_fh.read(65536)
                     if not chunk:
                         break
+                    src_hash.update(chunk)
+                    src_bytes += len(chunk)
                     dst_fh.write(chunk)
                 dst_fh.flush()
                 os.fsync(dst_fh.fileno())
                 os.fchmod(dst_fh.fileno(), 0o700)
+            source_sha256 = src_hash.hexdigest()
             final_tmp = tmp_name
             if do_strip:
                 orig_cwd = os.open(".", os.O_RDONLY | os.O_DIRECTORY | _CLOEXEC)
@@ -1578,34 +1638,67 @@ def cmd_retain_bin(evidence_dir, src_path, dest_name, do_strip=False):
                         pass
                     sys.stderr.write(f"FAIL: strip failed (exit={rc}, timed_out={timed}): {err_txt}\n")
                     return 1
-                sst = os.lstat(stripped_tmp, dir_fd=bin_fd)
-                if not stat.S_ISREG(sst.st_mode):
-                    try:
-                        os.unlink(stripped_tmp, dir_fd=bin_fd)
-                    except OSError:
-                        pass
-                    sys.stderr.write("FAIL: strip output is not a regular file\n")
-                    return 1
-                chk_fd = os.open(stripped_tmp, os.O_RDONLY | os.O_NOFOLLOW | _CLOEXEC, dir_fd=bin_fd)
-                try:
-                    os.fchmod(chk_fd, 0o700)
-                    os.fsync(chk_fd)
-                finally:
-                    os.close(chk_fd)
                 final_tmp = stripped_tmp
-            if os.readlink(f"/proc/self/fd/{ev_fd}") != canonical_ev:
-                raise OSError(errno.ESTALE, "evidence dir moved during retain-bin")
+            final_fd, fst = _open_anchored_regular(final_tmp, bin_fd)
+            os.fchmod(final_fd, 0o700)
+            os.fsync(final_fd)
+            # Verify both anchors BEFORE computing/finalizing metadata.
+            _retain_bin_verify_anchors(ev_fd, bin_fd, canonical_ev, bin_meta)
+            retained_sha256, retained_bytes = _hash_fd(final_fd)
+            fst = os.fstat(final_fd)
+            if retained_bytes != fst.st_size:
+                raise OSError(errno.EIO, "retained binary size changed while hashing")
+            if not do_strip and (retained_sha256 != source_sha256 or retained_bytes != src_bytes):
+                raise OSError(errno.EIO, "retained copy does not match copied source stream")
+            hook = _RETAIN_BIN_RACE_HOOK
+            if hook is not None:
+                hook("pre_replace", bin_fd, final_tmp)
+            # Re-verify anchors and the staged leaf immediately before os.replace.
+            _retain_bin_verify_anchors(ev_fd, bin_fd, canonical_ev, bin_meta)
+            lst = os.lstat(final_tmp, dir_fd=bin_fd)
+            if (not stat.S_ISREG(lst.st_mode) or lst.st_dev != fst.st_dev
+                    or lst.st_ino != fst.st_ino or lst.st_size != fst.st_size):
+                raise OSError(errno.ESTALE, "staged retained binary replaced before finalize")
             os.replace(final_tmp, dest_name, src_dir_fd=bin_fd, dst_dir_fd=bin_fd)
+            replaced = True
+            if hook is not None:
+                hook("post_replace", bin_fd, dest_name)
+            # Post-replace: anchors and destination inode/dev/size must still match exactly.
+            _retain_bin_verify_anchors(ev_fd, bin_fd, canonical_ev, bin_meta)
+            chk_fd, cst = _open_anchored_regular(dest_name, bin_fd)
+            try:
+                if (cst.st_dev != fst.st_dev or cst.st_ino != fst.st_ino
+                        or cst.st_size != retained_bytes):
+                    raise OSError(errno.ESTALE, "retained destination replaced after finalize")
+                if _hash_fd(chk_fd) != (retained_sha256, retained_bytes):
+                    raise OSError(errno.ESTALE, "retained destination content changed after finalize")
+            finally:
+                os.close(chk_fd)
+            sys.stdout.write(json.dumps({
+                "source_sha256": source_sha256,
+                "source_bytes": src_bytes,
+                "retained_sha256": retained_sha256,
+                "retained_bytes": retained_bytes,
+                "dest_name": dest_name,
+                "stripped": bool(do_strip),
+            }, sort_keys=True) + "\n")
+            sys.stdout.flush()
             return 0
         except Exception:
             if tmp_fd is not None:
                 os.close(tmp_fd)
-            for candidate in (tmp_name, stripped_tmp):
+            names = [tmp_name, stripped_tmp]
+            if replaced:
+                names.append(dest_name)
+            for candidate in names:
                 try:
                     os.unlink(candidate, dir_fd=bin_fd)
                 except OSError:
                     pass
             raise
+        finally:
+            if final_fd is not None:
+                os.close(final_fd)
     except (OSError, ValueError) as exc:
         sys.stderr.write(f"FAIL: retain-bin failed: {exc}\n")
         return 1

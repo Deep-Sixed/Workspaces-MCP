@@ -4571,5 +4571,155 @@ class TestS3PredatingUnreadableAnchor(unittest.TestCase):
             self._reap(cand)
 
 
+class TestS4RetainBinAnchoredMetadata(unittest.TestCase):
+    """S4: retain-bin metadata comes from anchored fds and fails closed on swaps."""
+
+    def _ev(self, base):
+        ev = base / "anc" / "evidence"
+        ev.parent.mkdir(mode=0o700)
+        write_test_evidence_identity(ev)
+        return ev
+
+    def _call(self, ev, src, name, strip=False, hook=None):
+        import contextlib, io
+        out, errb = io.StringIO(), io.StringIO()
+        old = qv._RETAIN_BIN_RACE_HOOK
+        qv._RETAIN_BIN_RACE_HOOK = hook
+        try:
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(errb):
+                rc = qv.cmd_retain_bin(str(ev), str(src), name, do_strip=strip)
+        finally:
+            qv._RETAIN_BIN_RACE_HOOK = old
+        return rc, out.getvalue(), errb.getvalue()
+
+    def test_s4_retain_bin_plain_json_matches_bytes(self):
+        with tempfile.TemporaryDirectory(prefix="wsmcp-s4m-plain-") as td:
+            base = pathlib.Path(td)
+            ev = self._ev(base)
+            src = base / "src"
+            payload = os.urandom(200000) + b"\x7fELF-synthetic"
+            src.write_bytes(payload)
+            r = run_validator("retain-bin", str(ev), str(src), "mock_worker")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            meta = json.loads(r.stdout)
+            kept = (ev / "bin" / "mock_worker").read_bytes()
+            want = hashlib.sha256(payload).hexdigest()
+            self.assertEqual(meta["source_sha256"], want)
+            self.assertEqual(meta["source_bytes"], len(payload))
+            self.assertEqual(meta["retained_sha256"], hashlib.sha256(kept).hexdigest())
+            self.assertEqual(meta["retained_sha256"], want)
+            self.assertEqual(meta["retained_bytes"], len(kept))
+            self.assertEqual(meta["dest_name"], "mock_worker")
+            self.assertIs(meta["stripped"], False)
+            self.assertEqual(sorted(os.listdir(ev / "bin")), ["mock_worker"])
+
+    def test_s4_retain_bin_strip_json_matches_stripped_bytes(self):
+        with tempfile.TemporaryDirectory(prefix="wsmcp-s4m-strip-") as td:
+            base = pathlib.Path(td)
+            ev = self._ev(base)
+            src = base / "elf"
+            src.write_bytes(pathlib.Path(sys.executable).resolve().read_bytes())
+            r = run_validator("retain-bin", "--strip", str(ev), str(src), "workspaces-mcp")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            meta = json.loads(r.stdout)
+            kept = (ev / "bin" / "workspaces-mcp").read_bytes()
+            self.assertEqual(meta["source_sha256"], sha256_of(src))
+            self.assertEqual(meta["source_bytes"], src.stat().st_size)
+            self.assertEqual(meta["retained_sha256"], hashlib.sha256(kept).hexdigest())
+            self.assertEqual(meta["retained_bytes"], len(kept))
+            self.assertIs(meta["stripped"], True)
+            self.assertEqual(stat.S_IMODE(os.lstat(ev / "bin" / "workspaces-mcp").st_mode), 0o700)
+            self.assertEqual(sorted(os.listdir(ev / "bin")), ["workspaces-mcp"])
+
+    def _race(self, stage, action, check, strip=False):
+        with tempfile.TemporaryDirectory(prefix="wsmcp-s4m-race-") as td:
+            base = pathlib.Path(td)
+            ev = self._ev(base)
+            src = base / "src"
+            if strip:
+                src.write_bytes(pathlib.Path(sys.executable).resolve().read_bytes())
+            else:
+                src.write_bytes(b"\x7fELF-genuine-payload")
+            decoy = base / "decoy"
+            ctx = {"ev": ev, "base": base, "decoy": decoy}
+
+            def hook(st, bin_fd, name):
+                if st == stage:
+                    action(ctx, bin_fd, name)
+
+            rc, out, err = self._call(ev, src, "workspaces-mcp", strip=strip, hook=hook)
+            self.assertNotEqual(rc, 0)
+            self.assertEqual(out, "", "no metadata may be emitted on failure")
+            self.assertIn("FAIL", err)
+            check(ctx)
+
+    @staticmethod
+    def _swap_bin(ctx, bin_fd, name):
+        ev = ctx["ev"]
+        os.rename(ev / "bin", ctx["base"] / "bin-moved")
+        (ev / "bin").mkdir()
+        ctx["swapped_bin"] = True
+
+    @staticmethod
+    def _swap_ancestor(ctx, bin_fd, name):
+        base = ctx["base"]
+        (ctx["decoy"] / "evidence" / "bin").mkdir(parents=True)
+        os.rename(base / "anc", base / "anc-moved")
+        os.symlink(ctx["decoy"], base / "anc")
+
+    @staticmethod
+    def _swap_leaf(ctx, bin_fd, name):
+        os.unlink(name, dir_fd=bin_fd)
+        fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o700, dir_fd=bin_fd)
+        os.write(fd, b"FORGED")
+        os.close(fd)
+
+    def test_s4_retain_bin_bin_swap_pre_and_post_replace_rejected(self):
+        for stage in ("pre_replace", "post_replace"):
+            for strip in (False, True):
+                with self.subTest(stage=stage, strip=strip):
+                    def check(ctx):
+                        self.assertEqual(os.listdir(ctx["ev"] / "bin"), [])
+                        self.assertEqual(os.listdir(ctx["base"] / "bin-moved"), [])
+                    self._race(stage, self._swap_bin, check, strip=strip)
+
+    def test_s4_retain_bin_ancestor_swap_pre_and_post_replace_rejected(self):
+        for stage in ("pre_replace", "post_replace"):
+            for strip in (False, True):
+                with self.subTest(stage=stage, strip=strip):
+                    def check(ctx):
+                        self.assertEqual(os.listdir(ctx["decoy"] / "evidence" / "bin"), [])
+                        self.assertFalse((ctx["decoy"] / "evidence" / "workspaces-mcp").exists())
+                    self._race(stage, self._swap_ancestor, check, strip=strip)
+
+    def test_s4_retain_bin_leaf_swap_pre_and_post_replace_rejected(self):
+        for stage in ("pre_replace", "post_replace"):
+            for strip in (False, True):
+                with self.subTest(stage=stage, strip=strip):
+                    def check(ctx):
+                        left = os.listdir(ctx["ev"] / "bin")
+                        self.assertNotIn("workspaces-mcp", left)
+                        for n in left:
+                            self.assertNotEqual((ctx["ev"] / "bin" / n).read_bytes(), b"\x7fELF-genuine-payload")
+                    self._race(stage, self._swap_leaf, check, strip=strip)
+
+    def test_s4_qualify_p70_g1_metadata_has_no_pathname_bin_reads(self):
+        text = (SCRIPTS / "qualify_p70.sh").read_text()
+        code = "\n".join(l for l in text.splitlines() if not l.lstrip().startswith("#"))
+        for pat in (
+            r"\bstat\b[^\n]*\$\{?STRIPPED_BIN",
+            r"sha256sum[^\n]*\$\{?STRIPPED_BIN",
+            r"sha256sum[^\n]*\$\{?RELEASE_BIN",
+            r"\bstat\b[^\n]*\$\{?RELEASE_BIN",
+            r"\bstat\b[^\n]*\$\{?EVIDENCE_DIR\}?/bin",
+            r"sha256sum[^\n]*\$\{?EVIDENCE_DIR\}?/bin",
+            r"wc -c[^\n]*\$\{?(STRIPPED_BIN|EVIDENCE_DIR\}?/bin)",
+        ):
+            self.assertIsNone(re.search(pat, code), pat)
+        self.assertRegex(code, r'RETAIN_JSON=\$\(python3 "\$VALIDATOR_BIN" retain-bin --strip')
+        blk = code[code.index("RETAIN_JSON="):code.index('write_ev_file "g1-binary-metadata.json"')]
+        self.assertIn('"$RETAIN_JSON"', blk)
+
+
 if __name__ == "__main__":
     unittest.main()

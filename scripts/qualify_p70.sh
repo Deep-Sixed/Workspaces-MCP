@@ -766,22 +766,34 @@ run_cmd g1-build 900 cargo build --release --locked --bins --examples
 RELEASE_BIN="$CARGO_TARGET_DIR/release/workspaces-mcp"
 FAKE_GOOGLE_BIN="$CARGO_TARGET_DIR/release/examples/fake_google"
 STRIPPED_BIN="$EVIDENCE_DIR/bin/workspaces-mcp"
-python3 "$VALIDATOR_BIN" retain-bin --strip "$EVIDENCE_DIR" "$RELEASE_BIN" "workspaces-mcp"
-BIN_BYTES=$(stat -c '%s' "$STRIPPED_BIN")
-BIN_SHA256=$(sha256sum "$RELEASE_BIN" | awk '{print $1}')
-STRIPPED_SHA256=$(sha256sum "$STRIPPED_BIN" | awk '{print $1}')
+# Metadata comes only from retain-bin's anchored-fd JSON (no pathname stat/sha256sum).
+RETAIN_JSON=$(python3 "$VALIDATOR_BIN" retain-bin --strip "$EVIDENCE_DIR" "$RELEASE_BIN" "workspaces-mcp")
+RETAIN_FIELDS=$(python3 -c '
+import json, re, sys
+d = json.loads(sys.argv[1])
+h = re.compile(r"^[0-9a-f]{64}$")
+assert d.get("stripped") is True and d.get("dest_name") == "workspaces-mcp"
+for k in ("source_sha256", "retained_sha256"):
+    assert isinstance(d.get(k), str) and h.match(d[k]), k
+for k in ("source_bytes", "retained_bytes"):
+    assert type(d.get(k)) is int and d[k] > 0, k
+print(d["source_sha256"], d["retained_sha256"], d["retained_bytes"])
+' "$RETAIN_JSON")
+read -r BIN_SHA256 STRIPPED_SHA256 BIN_BYTES <<<"$RETAIN_FIELDS"
 
-python3 - "$RELEASE_BIN" "$BIN_SHA256" \
-  "$STRIPPED_BIN" "$STRIPPED_SHA256" "$BIN_BYTES" <<'PY' | write_ev_file "g1-binary-metadata.json"
+python3 - "$RELEASE_BIN" "$STRIPPED_BIN" "$RETAIN_JSON" <<'PY' | write_ev_file "g1-binary-metadata.json"
 import json, sys
-rbin, rsha, sbin, ssha, sbytes = sys.argv[1:]
+rbin, sbin, raw = sys.argv[1:]
+m = json.loads(raw)
 doc = {
     "build_command": "cargo build --release --locked --bins --examples",
     "release_binary": rbin,
-    "release_binary_sha256": rsha,
+    "release_binary_sha256": m["source_sha256"],
+    "release_binary_bytes": m["source_bytes"],
     "stripped_binary": sbin,
-    "stripped_binary_sha256": ssha,
-    "stripped_binary_bytes": int(sbytes),
+    "stripped_binary_sha256": m["retained_sha256"],
+    "stripped_binary_bytes": m["retained_bytes"],
+    "metadata_source": "retain-bin anchored fd",
 }
 print(json.dumps(doc, indent=2))
 PY
